@@ -201,8 +201,6 @@ models:
     endpoint: $AC_PROVIDER_URL
     model: $model
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast
 tools:
   obo-upstream:
     kind: mcp

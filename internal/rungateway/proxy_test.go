@@ -1580,7 +1580,6 @@ func startModelGateway(t *testing.T, up *modelUpstream, agent config.AgentDef, k
 			"planner-model": {Endpoint: ts.URL, Model: "gpt-4o", APIKeyEnv: "MODEL_KEY"},
 		},
 	}
-	gw.Defaults.Model = "planner-model"
 	p := New(gw, keyRoot, broker.StaticEnv{}, nil, "")
 	var mu sync.Mutex
 	var events []engine.Event
@@ -1689,22 +1688,30 @@ func TestModelProxyRefusesUndeclaredModel(t *testing.T) {
 	}
 }
 
-func TestModelProxyUsesDefaultsModel(t *testing.T) {
+// TestModelProxyRefusesUnnamedModelWithDefault: an agent that names no model
+// has no chat door. A routed model on the gateway — even one the gateway is
+// told to treat as its default — grants it nothing.
+func TestModelProxyRefusesUnnamedModelWithDefault(t *testing.T) {
 	t.Setenv("MODEL_KEY", "sk-provider")
 	up := &modelUpstream{}
 	agent := config.AgentDef{Name: "planner", Execution: "fronted", Endpoint: "https://x"}
 	_, base, token, events := startModelGateway(t, up, agent, t.TempDir())
 
 	resp := postModel(t, base, token, `{"model":"planner-model","messages":[]}`, nil)
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d", resp.StatusCode)
+	code, got := resp.StatusCode, readBody(t, resp)
+	if code != http.StatusForbidden || got != "model not allowed\n" {
+		t.Fatalf("answer = %d %q, want 403 model not allowed", code, got)
 	}
-	if _, _, model, _, _ := up.snapshot(); model != "gpt-4o" {
-		t.Fatalf("forwarded model = %q", model)
+	if calls, _, _, _, _ := up.snapshot(); calls != 0 {
+		t.Fatalf("upstream was called %d times", calls)
 	}
-	if len(*events) != 1 || (*events)[0].Status != "succeeded" {
+	if len(*events) != 1 {
 		t.Fatalf("events = %+v", *events)
+	}
+	ev := (*events)[0]
+	if ev.Type != "model_call" || ev.Status != "refused" || ev.Model != "planner-model" ||
+		ev.Reason != `model "planner-model" is not allowed for this agent` {
+		t.Fatalf("event = %+v", ev)
 	}
 }
 
@@ -1812,7 +1819,6 @@ func TestModelProxyUpstreamUnreachableRecordsFailedEvent(t *testing.T) {
 			"planner-model": {Endpoint: closedURL, Model: "gpt-4o", APIKeyEnv: "MODEL_KEY"},
 		},
 	}
-	gw.Defaults.Model = "planner-model"
 	p := New(gw, t.TempDir(), broker.StaticEnv{}, nil, "")
 
 	var mu sync.Mutex
@@ -2422,7 +2428,6 @@ func TestModelBadRouteIsRecordedFailed(t *testing.T) {
 	gw := config.GatewayConfig{Models: map[string]config.ModelRoute{
 		"planner-model": {Endpoint: "nourl", Model: "gpt-4o", APIKeyEnv: "MODEL_KEY"},
 	}}
-	gw.Defaults.Model = "planner-model"
 	p := New(gw, t.TempDir(), broker.StaticEnv{}, nil, "")
 	rec := &eventRecorder{}
 	agent := config.AgentDef{Name: "planner", Execution: "fronted", Endpoint: "https://x", Model: "planner-model"}

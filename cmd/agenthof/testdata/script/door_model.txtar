@@ -47,5 +47,3 @@ models:
     endpoint: https://example.test/v1
     model: upstream-model
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast

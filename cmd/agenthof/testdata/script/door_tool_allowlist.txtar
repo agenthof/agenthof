@@ -74,5 +74,3 @@ tools:
     url: http://127.0.0.1:0/
     credential_source: static_env
     token_env: AGENTHOF_TOOL_TOKEN
-defaults:
-  model: fast

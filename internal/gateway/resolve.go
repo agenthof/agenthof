@@ -6,6 +6,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -31,25 +32,25 @@ type Route struct {
 func (Route) LogValue() slog.Value { return slog.StringValue("REDACTED") }
 
 // Resolve looks up the gateway route for a logical model name. An empty
-// logical name falls back to cfg.Defaults.Model. The returned route's
-// APIKey is roleKey when non-empty, otherwise the value resolved through
-// the broker for the route's configured environment variable.
+// logical name is an error: no route is ever chosen for a caller that named
+// none. The returned route's APIKey is roleKey when non-empty, otherwise the
+// value resolved through the broker for the route's configured environment
+// variable.
 func Resolve(cfg config.GatewayConfig, logical string, roleKey string) (Route, error) {
-	name := logical
-	if name == "" {
-		name = cfg.Defaults.Model
+	if logical == "" {
+		return Route{}, errors.New("no model named; a gateway route is resolved only for a named model")
 	}
 
-	route, ok := cfg.Models[name]
+	route, ok := cfg.Models[logical]
 	if !ok {
-		return Route{}, fmt.Errorf("model %q has no gateway route", name)
+		return Route{}, fmt.Errorf("model %q has no gateway route", logical)
 	}
 
 	apiKey := roleKey
 	if apiKey == "" {
 		v, err := broker.StaticEnv{}.Resolve(context.Background(), broker.CredentialRef{Source: "static_env", Grant: "", TokenEnv: route.APIKeyEnv})
 		if err != nil {
-			return Route{}, fmt.Errorf("gateway route %q: %w; no role key provisioned", name, err)
+			return Route{}, fmt.Errorf("gateway route %q: %w; no role key provisioned", logical, err)
 		}
 		apiKey = v
 	}

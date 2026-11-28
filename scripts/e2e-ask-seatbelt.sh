@@ -212,8 +212,6 @@ models:
     endpoint: http://127.0.0.1:$PROVIDER_PORT
     model: chat
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: chat
 trusted_signers:
   - {kid: $CURATOR_KID, key: $CURATOR_KEY}
 EOC

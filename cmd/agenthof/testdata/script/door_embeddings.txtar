@@ -31,7 +31,7 @@ lastrun logs-plain
 exec agenthof audit $RUNID --log-dir logs-plain
 stdout 'model embed refused — embeddings not allowed for this agent'
 grep '"type":"step_failed".*"door_calls":1' logs-plain/${RUNID}.jsonl
-# ...and for 'fast', which is both this agent's chat model and defaults.model
+# ...and for 'fast', which is this agent's chat model
 ! exec agenthof run se plain-demo --input 'embed:fast' --as tester --config config --log-dir logs-plain-fast --artifact-dir artifacts
 lastrun logs-plain-fast
 exec agenthof audit $RUNID --log-dir logs-plain-fast
@@ -84,5 +84,3 @@ models:
     endpoint: https://example.test/v1
     model: upstream-embed
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast

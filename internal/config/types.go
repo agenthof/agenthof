@@ -20,10 +20,12 @@ type AgentDef struct {
 	Name        string `yaml:"name"`
 	Description string `yaml:"description"`
 	Enabled     *bool  `yaml:"enabled"` // nil means true
-	Model       string `yaml:"model"`
+	// Model is the one logical model this agent may send to the chat route;
+	// empty means the agent has no chat door (there is no fallback).
+	Model string `yaml:"model"`
 	// EmbeddingModel is the one logical model this agent may send to the
 	// embeddings route; empty means the agent may not embed (no fallback to
-	// Model or defaults.model).
+	// Model).
 	EmbeddingModel string        `yaml:"embedding_model,omitempty"`
 	Instruction    string        `yaml:"instruction"`
 	Tools          []ToolGrant   `yaml:"tools"` // each {resource, tools: ["*"] | [a, b], mode: read-only | read-write}
@@ -437,11 +439,8 @@ type SpawnPolicy struct {
 }
 
 type GatewayConfig struct {
-	Models   map[string]ModelRoute   `yaml:"models"`
-	Tools    map[string]ToolResource `yaml:"tools"`
-	Defaults struct {
-		Model string `yaml:"model"`
-	} `yaml:"defaults"`
+	Models map[string]ModelRoute   `yaml:"models"`
+	Tools  map[string]ToolResource `yaml:"tools"`
 	// RefboxSocketDir, when set, makes the per-run gateway listen on a Unix
 	// domain socket under this directory instead of a TCP loopback port, so a
 	// refbox compartment can reach it with no network. Empty means TCP loopback
@@ -470,6 +469,32 @@ type GatewayConfig struct {
 	// is an applied, hashed, recorded act. Empty means enroll refuses every
 	// card: there is no trust by default.
 	TrustedSigners []TrustedSigner `yaml:"trusted_signers"`
+}
+
+// rawGateway is GatewayConfig without its methods, so the mapping can be
+// decoded with value.Decode without recursing back into UnmarshalYAML.
+type rawGateway GatewayConfig
+
+// UnmarshalYAML decodes gateway.yaml and rejects the retired default-model
+// block by name, whatever it holds. An agent reaches a model door only by
+// naming a model itself; a config that still carries the block is rejected at
+// apply with the replacement stated, never read with the key silently dropped
+// (yaml.v3 would otherwise ignore it). An empty file never reaches this
+// method and leaves the gateway undeclared.
+func (g *GatewayConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(value.Content); i += 2 {
+			if key := value.Content[i]; key.Value == "defaults" {
+				return fmt.Errorf("bad-gateway-config: line %d: gateway.defaults.model is retired; set model: on each agent instead", key.Line)
+			}
+		}
+	}
+	var raw rawGateway
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*g = GatewayConfig(raw)
+	return nil
 }
 
 // TrustedSigner is one curator signing key: the kid a card signature names

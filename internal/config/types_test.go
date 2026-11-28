@@ -123,8 +123,6 @@ tools:
     url: https://mcp.example.com/mcp
     credential_source: static_env
     token_env: GITHUB_MCP_TOKEN
-defaults:
-  model: fast
 `
 	var gw GatewayConfig
 	if err := yaml.Unmarshal([]byte(src), &gw); err != nil {
@@ -649,5 +647,41 @@ func TestNeedsConfirmWriteGrant(t *testing.T) {
 		if got := c.a.NeedsConfirm(); got != c.want {
 			t.Errorf("case %d: NeedsConfirm=%v want %v", i, got, c.want)
 		}
+	}
+}
+
+// TestGatewayConfigRejectsDefaultsKey: the retired gateway default-model key
+// is rejected by name at decode, whatever it holds, with the replacement
+// stated. yaml.v3 would otherwise drop an unknown key silently and the
+// operator's fallback would vanish without a word.
+func TestGatewayConfigRejectsDefaultsKey(t *testing.T) {
+	const models = "models:\n  fast: {endpoint: https://x/v1, model: m, api_key_env: K}\n"
+	for name, block := range map[string]string{
+		"model set":     "defaults:\n  model: fast\n",
+		"flow mapping":  "defaults: {model: fast}\n",
+		"empty mapping": "defaults: {}\n",
+		"null":          "defaults: ~\n",
+		"bare key":      "defaults:\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var gw GatewayConfig
+			err := yaml.Unmarshal([]byte(models+block), &gw)
+			if err == nil {
+				t.Fatalf("a gateway config with the retired key decoded: %+v", gw)
+			}
+			want := "bad-gateway-config: line 3: gateway.defaults.model is retired; set model: on each agent instead"
+			if err.Error() != want {
+				t.Fatalf("error = %q, want %q", err.Error(), want)
+			}
+		})
+	}
+
+	// Without the key the same file decodes, and every other key still lands.
+	var gw GatewayConfig
+	if err := yaml.Unmarshal([]byte(models+"step_timeout: 90s\n"), &gw); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if gw.Models["fast"].Model != "m" || gw.StepTimeout != 90*time.Second {
+		t.Fatalf("gateway = %+v", gw)
 	}
 }

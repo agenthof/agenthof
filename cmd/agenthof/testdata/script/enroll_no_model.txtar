@@ -1,5 +1,5 @@
-# A card that requests no model, on a gateway with no default model, yields an
-# agent with no model at all; enrollment says so rather than staying silent.
+# A card that requests no model yields an agent with no model at all, even on
+# a gateway that routes one; enrollment says so rather than staying silent.
 
 cardsigner cfg/gateway.yaml
 mkcard nomodel card.json
@@ -7,7 +7,11 @@ carddigest card.json DIGEST
 exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
 
 exec agenthof enroll card.json --name triage --role dev --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
-stdout 'no model \(none requested and no gateway default is configured\)'
+stdout 'no model \(none requested; the agent gets no chat door\)'
+
+exec agenthof enroll card.json --name triage --role dev --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept $DIGEST
+stdout 'enrolled "triage"'
+grep 'no model \(none requested; the agent gets no chat door\)' ctl/control.jsonl
 
 -- cfg/gateway.yaml --
 models:
