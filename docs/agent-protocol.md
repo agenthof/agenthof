@@ -89,7 +89,8 @@ both).
 
 `POST <proxy-url>/v1/chat/completions` with `Authorization: Bearer <run-token>` and an
 OpenAI-style body. Use the **logical** model name your agent is configured with (e.g.
-`fast`); an agent with no `model:` must send the gateway's `defaults.model`. **Any other
+`fast`). An agent with no `model:` reaches no chat door at all: the model door is
+default-deny, and there is no gateway-wide default model. **Any other
 name is refused with `403` and recorded as a `refused` `model_call`** — Agenthof maps the
 logical name to a provider and injects the provider key, so you cannot pick an arbitrary
 provider model here.

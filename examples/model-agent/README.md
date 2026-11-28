@@ -12,7 +12,7 @@ except itself. model-agent needs:
 
 - an OpenAI-compatible endpoint configured under `gateway.models` (a local
   LiteLLM is the usual one);
-- the agent's `model` (or `gateway.defaults.model`) set to the logical name
+- the agent's `model` set to the logical name
   this process was started with (`-model`, default `fast`);
 - a role key from `agenthof gateway provision` (run by an invoker with the
   `provision` grant, against the installed configuration) when you want LiteLLM to

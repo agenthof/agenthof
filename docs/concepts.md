@@ -51,7 +51,7 @@ as building every mode of it now:
 
 1. **Model gateway** — the door a fronted agent uses for inference. The
    agent calls the per-run listener with the run token and a logical model
-   name. Agenthof allows only that agent's effective model, injects the
+   name. Agenthof allows only the model that agent names (an agent that names none reaches no chat door), injects the
    per-role provider key (never the run token), forwards to the configured
    endpoint, and records a `model_call` whose `call_kind` says whether it was a
    chat or an embeddings call. A provisioned role key carries

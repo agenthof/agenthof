@@ -45,15 +45,17 @@ down and the token stops working.
 
 The agent sends the **logical** model name (`"model": "planner-model"`).
 That is the only name it should know. Agenthof allows the call only when
-that name equals the agent's effective model: `model` on the agent, or
-`gateway.defaults.model` when the agent's `model` is empty. Anything else is
-`403` and a `model_call` with status `refused`. The provider is not called.
+that name equals the agent's `model`. An agent with no `model` reaches no
+chat door: there is no gateway-wide default. Anything else is `403` and a
+`model_call` with status `refused`. The provider is not called.
 
-The embeddings route is authorized against the agent's `embedding_model` only.
-When it is unset the call is `403`, a `model_call` `refused` with reason
-`embeddings not allowed for this agent`, and the provider is not called. There
-is no fallback to `model` or `gateway.defaults.model`: an agent that may chat
-may not embed unless it declares an embedding model. The embedding model is an
+Both model-class doors are default-deny in the same way: an agent reaches a
+door only by naming a model of that class. The chat door is authorized against
+the agent's `model`; the embeddings route against its `embedding_model` only.
+When the relevant field is unset the call is `403`, a `model_call` `refused`
+(for embeddings, with reason `embeddings not allowed for this agent`), and the
+provider is not called. There is no fallback between the two: an agent that may
+chat may not embed unless it declares an embedding model. The embedding model is an
 ordinary entry in `gateway.models`.
 
 On a match, Agenthof resolves the logical name to a route: a provider

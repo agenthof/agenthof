@@ -76,11 +76,16 @@ only the workflows that reference it.
 
 ### `model`
 
-Optional string. The agent's effective model is this value, or
-`gateway.yaml`'s `defaults.model` when it is empty. `apply` does not check
-that the name has a route. At run time the model door allows a chat
-completion only when the agent's request names that effective model, then
-resolves it through [`models`](#models).
+Optional string. The one logical model this agent may name on the chat door.
+**Empty means the agent reaches no chat door: the door is default-deny and
+there is no gateway-wide default.** `apply` does not check that the name has a
+route. At run time the model door allows a chat completion only when the
+agent's request names this model, then resolves it through
+[`models`](#models).
+
+> **Upgrade note.** `gateway.defaults.model` is removed. A `gateway.yaml` that
+> still has a `defaults:` key is rejected at load (`apply` and run); set
+> `model:` on each agent instead.
 
 ### `grounding`
 
@@ -107,7 +112,7 @@ Two places read it, and they treat an empty value differently:
 
 Optional string. The one logical model this agent may name on
 `POST <proxy URL>v1/embeddings`. **Empty means the agent cannot embed — there
-is no fallback to `model` or to `defaults.model`.** `apply` does not check that
+is no fallback to `model`.** `apply` does not check that
 the name has a route; a missing route is a recorded `failed` call at run time.
 The name is resolved through [`models`](#models), like `model`. An enrolled
 agent has none.
@@ -570,7 +575,6 @@ budget_usd_month: 20
 |---|---|---|---|---|
 | Models | `models` | map of string → `ModelRoute` | no | — |
 | Tools | `tools` | map of string → `ToolResource` | no | — |
-| Defaults.Model | `defaults.model` | string | no | — |
 | RefboxSocketDir | `refbox_socket_dir` | string (absolute path) | no | empty (TCP loopback) |
 | SpawnSupervisor | `spawn_supervisor` | string (`unix://<absolute socket path>`) | yes when any agent declares `may_spawn`; otherwise optional (a malformed value is still rejected) | — |
 | Spawn | `spawn` | object (`max_depth`, `max_parallel`, `max_total_spawns`, `reject_cycles`) | yes when any agent declares `may_spawn`; otherwise optional (a malformed value is still rejected) | — |
@@ -862,12 +866,6 @@ trusted_signers:
     key: <base64 of your curator's 32-byte Ed25519 public key>
 ```
 
-### `defaults` / `defaults.model`
-
-`defaults` is a nested object holding one field, `model` (optional string).
-`apply` does not read it. The model door uses it as the effective model for
-an agent that leaves `model` empty (see [`model`](#model)).
-
 **Example (from `examples/config/gateway.yaml`):**
 
 ```yaml
@@ -876,8 +874,6 @@ models:
     endpoint: http://localhost:4000
     model: fast
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast
 ```
 
 **Example (illustrative, a `tools` entry for the `legacy-triage` agent
@@ -1551,7 +1547,7 @@ default is `2m` for `audit seal` and `audit restore control` and `60s` for
 | `1` | The attempt was rejected, refused, or errored — including a caller no role grants the operation (`refused`, reason `not_authorized`), an installed pointer the control ledger does not record as its last install (`refused`, reason `not_on_record`; the text names the last recorded install, or that there is none, and `config vouch` as the remedy), or an installed snapshot whose bytes do not hash as its pointer (`error`, reason `io_error`; the hatch names `installed/current`) — (a `rejected`/`refused`/`error` event was recorded); or the control ledger itself is torn or broken, in which case nothing is recorded and the command names the `agenthof audit repair control` invocation to run; or (`registry enable\|disable` only) the flip itself landed — the re-installed snapshot's pointer moved — but the append that would record it then failed — printed as `state changed; event NOT recorded` (once something is installed, `audit control` / `audit verify control` then report the pointer as not matching the last recorded install, and `run`/`serve` refuse every run and every control action is refused — recorded, `configuration not on record` — until `config vouch` puts the flipped snapshot on record, agent still disabled; a bootstrap-era flip has edited the directory instead, moved no pointer, and nothing flags it; if hashing the directory fails after that edit, the same `state changed; event NOT recorded` line is printed); or (`apply` only) the snapshot was installed and the pointer switched but the append that would record it then failed — printed as `installed; event NOT recorded` (`audit control` / `audit verify control` then report the pointer as not matching the last recorded install, and `run`/`serve` refuse every run and every control action — a re-apply included — is refused, recorded, `configuration not on record`, until `config vouch`); or (`--if-installed`) the precondition did not hold, printed and **not** recorded (checked after the vouch, so on an unvouched pointer the `not_on_record` refusal comes first); or another process holds the installed-configuration writer lock (`another agenthof process holds the installed-configuration lock; retry`), not recorded; or a control ledger whose seal is not yet rotated (`rotation_incomplete`: nothing recorded; the host's operator runs `agenthof audit seal`; `serve` answers `500`); or (`--server`) any answer other than installed, and every transport error |
 | `2` | Usage error — bad flags, or `--token` given without `AGENTHOF_OIDC_ISSUER` set; `--if-installed` not `sha256:<hex>` or `none`; `--server` without a token or without `--if-installed`; `--bundle` without `--server` |
 
-`agenthof enroll` installs a third-party agent from a signed A2A agent card, in two steps. `enroll <source> --name <n> --role <r>` verifies the card against the gateway's `trusted_signers`, then **discloses** the proposed agent, what the card requested, and the exact files it would create, and writes and records nothing. `enroll <source> ... --accept sha256:<digest>` re-fetches and re-verifies the card and, only if it is the same signed content, creates three new files under `--config` (an agent, a workflow and a dedicated role; an existing file is never overwritten) and records the enrollment on the control ledger. The digest is the SHA-256 of the card's canonical body with its `signatures` removed, so `sha256sum card.json` will not match it and a re-signed or re-formatted card keeps the same digest. The caller needs the `enroll` control grant. The agent is spawn-only: enroll does not edit any existing file, so it prints the `may_spawn` and spawn-supervisor `images:` lines for you to add by hand, then `agenthof apply`. What a card requests is a proposal, never a grant: only tools, a model and an embedding model (the `embedding` card key) the installed gateway already defines are accepted, and a card that requests a wildcard tool grant, a spawn, or an unknown tool is refused. A card with no `model` gets the gateway's `defaults.model` at the model door; enroll discloses and records that default. There is no such default for embeddings: a card with no `embedding` gets no embedding grant, so the embeddings route stays closed to that agent, and a card naming an unknown embedding model is refused. The accepted embedding model is written to the agent file as `embedding_model`. `--role` names an installed role; the new role copies that role's `allowed_groups` as a snapshot, which later edits to the source role do not follow. The card's artifact is a digest-pinned image reference, a host program (a program id plus per-platform content hashes), or both. It is enforced at launch: the spawn confiner refuses a compartment whose artifact is not the consented one (podman binds the image digest, Seatbelt the program's content hash), and the gateway independently refuses to admit a child whose measured artifact is not consented. The measured artifact is runtime-reported evidence, not proof, and is shown on the `audit` spawn line.
+`agenthof enroll` installs a third-party agent from a signed A2A agent card, in two steps. `enroll <source> --name <n> --role <r>` verifies the card against the gateway's `trusted_signers`, then **discloses** the proposed agent, what the card requested, and the exact files it would create, and writes and records nothing. `enroll <source> ... --accept sha256:<digest>` re-fetches and re-verifies the card and, only if it is the same signed content, creates three new files under `--config` (an agent, a workflow and a dedicated role; an existing file is never overwritten) and records the enrollment on the control ledger. The digest is the SHA-256 of the card's canonical body with its `signatures` removed, so `sha256sum card.json` will not match it and a re-signed or re-formatted card keeps the same digest. The caller needs the `enroll` control grant. The agent is spawn-only: enroll does not edit any existing file, so it prints the `may_spawn` and spawn-supervisor `images:` lines for you to add by hand, then `agenthof apply`. What a card requests is a proposal, never a grant: only tools, a model and an embedding model (the `embedding` card key) the installed gateway already defines are accepted, and a card that requests a wildcard tool grant, a spawn, or an unknown tool is refused. Both model-class doors are default-deny: a card with no `model` gets no chat grant, so the chat door stays closed to that agent, and a card with no `embedding` gets no embedding grant, so the embeddings route stays closed to that agent. A card naming an unknown model or embedding model is refused. The accepted embedding model is written to the agent file as `embedding_model`. `--role` names an installed role; the new role copies that role's `allowed_groups` as a snapshot, which later edits to the source role do not follow. The card's artifact is a digest-pinned image reference, a host program (a program id plus per-platform content hashes), or both. It is enforced at launch: the spawn confiner refuses a compartment whose artifact is not the consented one (podman binds the image digest, Seatbelt the program's content hash), and the gateway independently refuses to admit a child whose measured artifact is not consented. The measured artifact is runtime-reported evidence, not proof, and is shown on the `audit` spawn line.
 
 `agenthof enroll mcp <name>` is the same two-step enrollment for a local stdio MCP the operator has vetted, which carries no signed card. Without `--accept` it **discloses** the proposed tool resource (the launch command, the environment-variable names passed through, the declared egress, the read-only tools you name, and the agent `--grant` would bind) and an accept digest, and writes and records nothing. With `--accept sha256:<digest>` of that disclosed resource it validates the result in memory, then edits `gateway.yaml` — and, with `--grant <agent>`, that agent's file — in place, and records the enrollment on the control ledger (an `enroll_mcp` event naming the resource, command, environment-variable names, egress, tools, grantee, consented digest and the files written). The edit keeps existing comments and key order but re-serializes the file, so indentation and blank lines can change and the exact bytes are not preserved; an existing file keeps its permissions. The command must start with an absolute path to a pinned install; fetch-at-spawn launchers (`npx`, `uvx` and similar) are refused. `--from-paste` reads a pasted `{command, args, env}` (or one-server `mcpServers`) object on stdin and keeps only the environment-variable names, never their values. Honest limit: the command's arguments are written verbatim to the configuration and the append-only ledger, and Agenthof does not scan them, so they must not contain secrets; put secrets in environment variables, which are recorded by name only. Without `--grant` the resource is written but inert. Enrolling proposes and installs nothing: it is configuration like any other until you run `agenthof apply`, and the caller needs the `enroll` control grant. Exit codes match `enroll` above, except that validation, name-collision and busy-lock refusals print a message and are not recorded.
 
