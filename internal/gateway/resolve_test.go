@@ -9,7 +9,7 @@ import (
 )
 
 func testConfig() config.GatewayConfig {
-	cfg := config.GatewayConfig{
+	return config.GatewayConfig{
 		Models: map[string]config.ModelRoute{
 			"fast": {
 				Endpoint:  "https://gw.example.com/fast",
@@ -18,8 +18,6 @@ func testConfig() config.GatewayConfig {
 			},
 		},
 	}
-	cfg.Defaults.Model = "fast"
-	return cfg
 }
 
 func TestResolveKnownLogical(t *testing.T) {
@@ -41,16 +39,17 @@ func TestResolveKnownLogical(t *testing.T) {
 	}
 }
 
-func TestResolveEmptyLogicalUsesDefault(t *testing.T) {
+func TestResolveEmptyLogicalErrors(t *testing.T) {
 	cfg := testConfig()
 	t.Setenv("FAST_API_KEY", "env-key")
 
-	route, err := Resolve(cfg, "", "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	_, err := Resolve(cfg, "", "")
+	if err == nil {
+		t.Fatal("expected error for an empty logical model: no route is chosen for a caller that named none")
 	}
-	if route.Model != "gpt-fast" {
-		t.Fatalf("model = %q, want default route's model", route.Model)
+	want := "no model named; a gateway route is resolved only for a named model"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
 

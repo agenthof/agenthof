@@ -15,8 +15,8 @@ import (
 	"github.com/agenthof/agenthof/internal/engine"
 )
 
-// embedGateway starts a gateway routing a chat model, the defaults model and an
-// embeddings model, all at the stub.
+// embedGateway starts a gateway routing two chat models and an embeddings
+// model, all at the stub.
 func embedGateway(t *testing.T, up *modelUpstream, agent config.AgentDef) (*Gateway, string, string, *[]engine.Event) {
 	t.Helper()
 	ts := httptest.NewServer(up)
@@ -26,7 +26,6 @@ func embedGateway(t *testing.T, up *modelUpstream, agent config.AgentDef) (*Gate
 		"chat-model":    {Endpoint: ts.URL, Model: "gpt-4o-mini", APIKeyEnv: "MODEL_KEY"},
 		"embed-model":   {Endpoint: ts.URL, Model: "text-embedding-3-small", APIKeyEnv: "MODEL_KEY"},
 	}}
-	gw.Defaults.Model = "planner-model"
 	return startRoutedGateway(t, gw, agent, t.TempDir())
 }
 
@@ -264,7 +263,6 @@ func TestEmbeddingsPrefersProvisionedRoleKey(t *testing.T) {
 	gw := config.GatewayConfig{Models: map[string]config.ModelRoute{
 		"embed-model": {Endpoint: ts.URL, Model: "text-embedding-3-small", APIKeyEnv: "MODEL_KEY"},
 	}}
-	gw.Defaults.Model = "embed-model"
 	_, base, token, _ := startRoutedGateway(t, gw, embedAgent("", "embed-model"), root)
 	_ = readBody(t, postEmbed(t, base, token, `{"model":"embed-model","input":"x"}`, nil))
 	if _, auth, _, _, _ := up.snapshot(); auth != "Bearer sk-role" {

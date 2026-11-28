@@ -177,9 +177,8 @@ those that resolve to resources and models your own gateway already declares;
 an unresolved id, a wildcard tool request, or an **exec** request is refused
 or disclosed-but-not-granted rather than written, and a card that **requests a
 sub-agent (`spawn`) is refused outright**. If the card names **no model**, the
-agent is written with none and uses the gateway's default model at the model
-door — a capability the card did not ask for, so `enroll` **discloses and
-records that default** rather than letting it apply silently. **`may_spawn` is
+agent is written with none and cannot call chat: both routes of the model door
+(chat and embeddings) are default-deny, so a model is granted only when named. **`may_spawn` is
 never written from a card.** Granting a trusted agent the right to launch this
 untrusted one is a deliberate edit you make by hand: `enroll` **prints** the
 exact `may_spawn` line and the supervisor `images:` entry for you to add, and

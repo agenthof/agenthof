@@ -148,8 +148,6 @@ models:
     endpoint: http://localhost:4000
     model: fast
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast
 EOF
 cat >"$WORK/config/agents/lead.yaml" <<EOF
 name: lead

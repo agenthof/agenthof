@@ -55,8 +55,6 @@ stderr 'no signature verifies'
 -- cfg/gateway.yaml --
 models:
   fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
-defaults:
-  model: fast
 tools:
   code-search: {kind: mcp, url: https://mcp.example.internal/cs, credential_source: static_env, token_env: T, read_only_tools: [search]}
 -- cfg/agents/orch.yaml --

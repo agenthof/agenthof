@@ -526,14 +526,10 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 		return enrollRefusal(stderr, "%s", origin.Clean(err.Error()))
 	}
 	if def.Model == "" {
-		// No model requested: the model door falls back to the gateway's
-		// default, so the agent gets it. Disclose that implicit grant and
-		// record it with the rest of what the card is enrolled for.
-		if dm := instCfg.Gateway.Defaults.Model; dm != "" {
-			requested = append(requested, fmt.Sprintf("model %s (gateway default; not requested)", dm))
-		} else {
-			requested = append(requested, "no model (none requested and no gateway default is configured)")
-		}
+		// No model requested: the agent names none, so the chat route of the
+		// model door refuses it. Disclose that and record it with the rest of what the card is
+		// enrolled for.
+		requested = append(requested, "no model (none requested; the agent cannot call chat)")
 	}
 	if len(requested) > control.MaxEnrollRequested {
 		return enrollRefusal(stderr, "the card requests %d capabilities; the most one enrollment records is %d", len(requested), control.MaxEnrollRequested)

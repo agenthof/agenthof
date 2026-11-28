@@ -54,5 +54,3 @@ tools:
     credential_source: static_env
     token_env: AGENTHOF_TOOL_TOKEN
     read_only_tools: [echo]
-defaults:
-  model: fast

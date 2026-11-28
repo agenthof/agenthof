@@ -103,10 +103,9 @@ func TestValidateModelsRolesBounces(t *testing.T) {
 		t.Fatalf("codes: %v", c)
 	}
 	cfg = baseCfg()
-	cfg.Gateway.Defaults.Model = "fast"
-	cfg.Agents[0].Model = "" // empty model falls back to gateway default: legal
+	cfg.Agents[0].Model = "" // an agent that names no model cannot call chat; it still applies
 	if errs := Validate(cfg); len(errs) != 0 {
-		t.Fatalf("default-model fallback must be legal: %v", errs)
+		t.Fatalf("an agent that names no model must be legal: %v", errs)
 	}
 }
 

@@ -1,0 +1,95 @@
+# The gateway default-model block is retired: an agent reaches the model door
+# only by naming a model itself. A gateway.yaml that still carries the block —
+# holding a model, or empty — is rejected at apply when it is read, by name,
+# with the replacement stated; the key is never silently dropped. Both applies
+# run on a fresh control root, so each is a bootstrap and no control gate
+# stands before the read. The same configuration without the block applies.
+
+! exec agenthof apply --config stale --groups platform-eng
+stdout 'gateway\.yaml: bad-gateway-config: line 6: gateway\.defaults\.model is retired; set model: on each agent instead'
+! stdout 'registry ok'
+
+! exec agenthof apply --config stale-empty --groups platform-eng
+stdout 'gateway\.yaml: bad-gateway-config: line 6: gateway\.defaults\.model is retired; set model: on each agent instead'
+! stdout 'registry ok'
+
+exec agenthof apply --config migrated --groups platform-eng
+stdout 'registry ok: 1 agents, 1 workflows, 2 roles'
+
+-- stale/gateway.yaml --
+models:
+  fast:
+    endpoint: https://example.test/v1
+    model: upstream-model
+    api_key_env: AGENTHOF_GATEWAY_KEY
+defaults:
+  model: fast
+-- stale/agents/caller.yaml --
+name: caller
+instruction: call the model
+output: out
+execution: fronted
+-- stale/workflows/model-demo.yaml --
+name: model-demo
+steps:
+  - name: call
+    agent: caller
+-- stale/roles/se.yaml --
+name: se
+workflows: [model-demo]
+allowed_groups: ["*"]
+-- stale/roles/ops.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply, enable, disable, repair]
+-- stale-empty/gateway.yaml --
+models:
+  fast:
+    endpoint: https://example.test/v1
+    model: upstream-model
+    api_key_env: AGENTHOF_GATEWAY_KEY
+defaults: {}
+-- stale-empty/agents/caller.yaml --
+name: caller
+model: fast
+instruction: call the model
+output: out
+execution: fronted
+-- stale-empty/workflows/model-demo.yaml --
+name: model-demo
+steps:
+  - name: call
+    agent: caller
+-- stale-empty/roles/se.yaml --
+name: se
+workflows: [model-demo]
+allowed_groups: ["*"]
+-- stale-empty/roles/ops.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply, enable, disable, repair]
+-- migrated/gateway.yaml --
+models:
+  fast:
+    endpoint: https://example.test/v1
+    model: upstream-model
+    api_key_env: AGENTHOF_GATEWAY_KEY
+-- migrated/agents/caller.yaml --
+name: caller
+model: fast
+instruction: call the model
+output: out
+execution: fronted
+-- migrated/workflows/model-demo.yaml --
+name: model-demo
+steps:
+  - name: call
+    agent: caller
+-- migrated/roles/se.yaml --
+name: se
+workflows: [model-demo]
+allowed_groups: ["*"]
+-- migrated/roles/ops.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply, enable, disable, repair]

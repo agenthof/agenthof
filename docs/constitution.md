@@ -97,9 +97,15 @@ differently because its set is internal and fixed: `control:` is an optional
 grant over a fixed, enumerable set of control operations; it carries no widest
 marker, an absent key means no control permission (not "names none"), and a
 present-but-empty `control: []` is rejected at `apply` like any other grant
-that names none. Where a shipped shape conflicts with this rule it is retired
-by amendment — rejected at `apply` with its replacement named — never by
-silently changing what it means.
+that names none. The model gateway is default-deny at the door: an agent
+reaches a class of model — chat completions, embeddings — only by naming a
+model of that class (`model:`, `embedding_model:`); naming none is not a
+configuration error — a model is optional — the agent simply does not reach
+that door, and any call it makes there is refused and recorded, never served
+from a gateway-wide default. Where a
+shipped shape conflicts with this rule it is retired by amendment — rejected
+at `apply` with its replacement named — never by silently changing what it
+means.
 
 Schema changes must be backward compatible: additive only,
 never a breaking change to an existing field's meaning. Engine capability

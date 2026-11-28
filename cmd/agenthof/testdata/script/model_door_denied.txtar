@@ -1,0 +1,63 @@
+# The chat route of the model door is default-deny: an agent reaches a model
+# only by naming one. An agent that names no model still applies and runs, but
+# its chat call is refused at the door — for a model the gateway routes, too —
+# and the refusal is recorded and rendered by audit as the run's one door
+# call.
+
+env AGENTHOF_GATEWAY_KEY=dummy
+
+exec agenthof apply --config config --groups platform-eng
+stdout 'registry ok: 1 agents, 1 workflows, 2 roles'
+
+! exec agenthof run se model-demo --input 'model:fast' --as tester --config config --log-dir logs --artifact-dir artifacts
+stdout 'finished: failed'
+
+lastrun logs
+exec agenthof audit $RUNID --log-dir logs
+stdout 'status: failed'
+stdout 'refused: 1 refusal in this run'
+stdout 'model fast refused — model "fast" is not allowed for this agent'
+stdout 'step call \(agent caller\) failed — model door: /v1/chat/completions returned 403'
+stdout 'ledger completeness: complete \(1 door call\(s\) accounted\)'
+! stdout 'prompt'
+
+grep -count=1 '"type":"model_call"' logs/${RUNID}.jsonl
+grep '"type":"model_call".*"status":"refused"' logs/${RUNID}.jsonl
+grep '"type":"model_call".*"call_kind":"chat"' logs/${RUNID}.jsonl
+grep '"type":"step_failed".*"door_calls":1' logs/${RUNID}.jsonl
+exec agenthof audit verify $RUNID --log-dir logs
+
+# the same model-less agent, making no model call, runs to success
+exec agenthof run se model-demo --input 'hello' --as tester --config config --log-dir logs-quiet --artifact-dir artifacts
+stdout 'finished: succeeded'
+lastrun logs-quiet
+exec agenthof audit $RUNID --log-dir logs-quiet
+stdout 'status: succeeded'
+stdout 'ledger completeness: complete \(0 door call\(s\) accounted\)'
+! grep '"type":"model_call"' logs-quiet/${RUNID}.jsonl
+exec agenthof audit verify $RUNID --log-dir logs-quiet
+
+-- config/agents/caller.yaml --
+name: caller
+instruction: call the model
+output: out
+execution: fronted
+-- config/workflows/model-demo.yaml --
+name: model-demo
+steps:
+  - name: call
+    agent: caller
+-- config/roles/se.yaml --
+name: se
+workflows: [model-demo]
+allowed_groups: ["*"]
+-- config/roles/ops.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply, enable, disable, repair]
+-- config/gateway.yaml --
+models:
+  fast:
+    endpoint: https://example.test/v1
+    model: upstream-model
+    api_key_env: AGENTHOF_GATEWAY_KEY

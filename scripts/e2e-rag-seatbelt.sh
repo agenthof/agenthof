@@ -492,8 +492,6 @@ models:
     endpoint: http://127.0.0.1:$PROVIDER_PORT
     model: embed
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: chat
 tools:
   drive:
     kind: mcp

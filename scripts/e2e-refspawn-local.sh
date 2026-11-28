@@ -334,8 +334,6 @@ models:
     endpoint: http://127.0.0.1:9/v1
     model: fast
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast
 tools:
   obo-tool:
     kind: mcp

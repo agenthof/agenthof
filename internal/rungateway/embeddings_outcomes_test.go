@@ -146,7 +146,6 @@ func TestEmbeddingsUnreachableFails(t *testing.T) {
 	gw := config.GatewayConfig{Models: map[string]config.ModelRoute{
 		"embed-model": {Endpoint: closedURL, Model: "text-embedding-3-small", APIKeyEnv: "MODEL_KEY"},
 	}}
-	gw.Defaults.Model = "embed-model"
 	_, base, token, events := startRoutedGateway(t, gw, embedAgent("", "embed-model"), t.TempDir())
 	resp := postEmbed(t, base, token, embedReq, nil)
 	code := resp.StatusCode

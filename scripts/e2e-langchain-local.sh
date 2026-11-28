@@ -79,8 +79,6 @@ models:
     endpoint: http://127.0.0.1:$PORT
     model: fast
     api_key_env: AGENTHOF_GATEWAY_KEY
-defaults:
-  model: fast
 EOF
 cat >"$WORK/config/agents/lc.yaml" <<EOF
 name: lc

@@ -1580,7 +1580,6 @@ func startModelGateway(t *testing.T, up *modelUpstream, agent config.AgentDef, k
 			"planner-model": {Endpoint: ts.URL, Model: "gpt-4o", APIKeyEnv: "MODEL_KEY"},
 		},
 	}
-	gw.Defaults.Model = "planner-model"
 	p := New(gw, keyRoot, broker.StaticEnv{}, nil, "")
 	var mu sync.Mutex
 	var events []engine.Event
@@ -1689,25 +1688,6 @@ func TestModelProxyRefusesUndeclaredModel(t *testing.T) {
 	}
 }
 
-func TestModelProxyUsesDefaultsModel(t *testing.T) {
-	t.Setenv("MODEL_KEY", "sk-provider")
-	up := &modelUpstream{}
-	agent := config.AgentDef{Name: "planner", Execution: "fronted", Endpoint: "https://x"}
-	_, base, token, events := startModelGateway(t, up, agent, t.TempDir())
-
-	resp := postModel(t, base, token, `{"model":"planner-model","messages":[]}`, nil)
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-	if _, _, model, _, _ := up.snapshot(); model != "gpt-4o" {
-		t.Fatalf("forwarded model = %q", model)
-	}
-	if len(*events) != 1 || (*events)[0].Status != "succeeded" {
-		t.Fatalf("events = %+v", *events)
-	}
-}
-
 func TestModelProxyBudgetRefusalDoesNotEchoBody(t *testing.T) {
 	t.Setenv("MODEL_KEY", "sk-provider")
 	up := &modelUpstream{mode: "429"}
@@ -1812,7 +1792,6 @@ func TestModelProxyUpstreamUnreachableRecordsFailedEvent(t *testing.T) {
 			"planner-model": {Endpoint: closedURL, Model: "gpt-4o", APIKeyEnv: "MODEL_KEY"},
 		},
 	}
-	gw.Defaults.Model = "planner-model"
 	p := New(gw, t.TempDir(), broker.StaticEnv{}, nil, "")
 
 	var mu sync.Mutex
@@ -2422,7 +2401,6 @@ func TestModelBadRouteIsRecordedFailed(t *testing.T) {
 	gw := config.GatewayConfig{Models: map[string]config.ModelRoute{
 		"planner-model": {Endpoint: "nourl", Model: "gpt-4o", APIKeyEnv: "MODEL_KEY"},
 	}}
-	gw.Defaults.Model = "planner-model"
 	p := New(gw, t.TempDir(), broker.StaticEnv{}, nil, "")
 	rec := &eventRecorder{}
 	agent := config.AgentDef{Name: "planner", Execution: "fronted", Endpoint: "https://x", Model: "planner-model"}
@@ -2789,7 +2767,7 @@ func TestModelProxyRefusalAnswers(t *testing.T) {
 		}
 	})
 
-	t.Run("no model and no default", func(t *testing.T) {
+	t.Run("agent names no model", func(t *testing.T) {
 		up := &modelUpstream{}
 		ts := httptest.NewServer(up)
 		t.Cleanup(ts.Close)
@@ -2810,7 +2788,8 @@ func TestModelProxyRefusalAnswers(t *testing.T) {
 			t.Fatalf("events = %+v", *events)
 		}
 		ev := (*events)[0]
-		if ev.Type != "model_call" || ev.Status != "refused" || ev.Reason != notAllowed("planner-model") {
+		if ev.Type != "model_call" || ev.Status != "refused" || ev.Model != "planner-model" ||
+			ev.Reason != notAllowed("planner-model") {
 			t.Fatalf("event = %+v", ev)
 		}
 	})

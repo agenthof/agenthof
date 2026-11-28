@@ -941,25 +941,21 @@ const (
 	reasonUnexpectedStream     = "unexpected streaming response"
 )
 
-// chatRoute is POST /v1/chat/completions: the agent may name its own model, or
-// the configured default when it has none.
+// chatRoute is POST /v1/chat/completions: the agent may name only its own
+// model. There is no fallback, so an agent with none configured is refused for
+// every request.
 func (p *Gateway) chatRoute() v1Route {
 	return v1Route{
-		kind: "chat",
-		path: "/v1/chat/completions",
-		allowed: func(agent config.AgentDef) string {
-			if agent.Model != "" {
-				return agent.Model
-			}
-			return p.gwcfg.Defaults.Model
-		},
+		kind:        "chat",
+		path:        "/v1/chat/completions",
+		allowed:     func(agent config.AgentDef) string { return agent.Model },
 		responseCap: maxChatResponse,
 	}
 }
 
 // embeddingsRoute is POST /v1/embeddings: the agent may name only its
-// embedding_model. There is no fallback to defaults.model or the chat model, so
-// an agent with none configured is refused for every request.
+// embedding_model. There is no fallback to the chat model, so an agent with
+// none configured is refused for every request.
 func (p *Gateway) embeddingsRoute() v1Route {
 	return v1Route{
 		kind:            "embeddings",
@@ -1026,8 +1022,7 @@ func (p *Gateway) modelDoor(rt v1Route, bind engine.Binding, agent config.AgentD
 		allowed := rt.allowed(agent)
 		// An empty allowed name means the route is not granted to this agent. It
 		// is refused before any comparison, so an empty or absent request model
-		// can never equal it, and before Resolve, which maps "" to
-		// defaults.model.
+		// can never equal it.
 		if allowed == "" && rt.denyUnset != "" {
 			logger.Warn("model call refused", "reason", rt.denyUnset)
 			logical = echoed
@@ -1054,9 +1049,8 @@ func (p *Gateway) modelDoor(rt v1Route, bind engine.Binding, agent config.AgentD
 		// (".", per main), not --config. Reading from --config would miss
 		// provisioned keys and fall back to the unbudgeted env key.
 		roleKey := gateway.LoadRoleKey(p.keyRoot, bind.Role)
-		// Resolve maps an empty name to defaults.model, so it must never be
-		// reached with one; the admission checks above guarantee logical is
-		// non-empty.
+		// The admission checks above guarantee logical is non-empty and is the
+		// one model this agent names; Resolve refuses an empty name regardless.
 		route, err := gateway.Resolve(p.gwcfg, logical, roleKey)
 		if err != nil {
 			// Resolve's error names an env VARIABLE, never a value, but the
