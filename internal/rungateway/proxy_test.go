@@ -1688,33 +1688,6 @@ func TestModelProxyRefusesUndeclaredModel(t *testing.T) {
 	}
 }
 
-// TestModelProxyRefusesUnnamedModelWithDefault: an agent that names no model
-// has no chat door. A routed model on the gateway — even one the gateway is
-// told to treat as its default — grants it nothing.
-func TestModelProxyRefusesUnnamedModelWithDefault(t *testing.T) {
-	t.Setenv("MODEL_KEY", "sk-provider")
-	up := &modelUpstream{}
-	agent := config.AgentDef{Name: "planner", Execution: "fronted", Endpoint: "https://x"}
-	_, base, token, events := startModelGateway(t, up, agent, t.TempDir())
-
-	resp := postModel(t, base, token, `{"model":"planner-model","messages":[]}`, nil)
-	code, got := resp.StatusCode, readBody(t, resp)
-	if code != http.StatusForbidden || got != "model not allowed\n" {
-		t.Fatalf("answer = %d %q, want 403 model not allowed", code, got)
-	}
-	if calls, _, _, _, _ := up.snapshot(); calls != 0 {
-		t.Fatalf("upstream was called %d times", calls)
-	}
-	if len(*events) != 1 {
-		t.Fatalf("events = %+v", *events)
-	}
-	ev := (*events)[0]
-	if ev.Type != "model_call" || ev.Status != "refused" || ev.Model != "planner-model" ||
-		ev.Reason != `model "planner-model" is not allowed for this agent` {
-		t.Fatalf("event = %+v", ev)
-	}
-}
-
 func TestModelProxyBudgetRefusalDoesNotEchoBody(t *testing.T) {
 	t.Setenv("MODEL_KEY", "sk-provider")
 	up := &modelUpstream{mode: "429"}
@@ -2794,7 +2767,7 @@ func TestModelProxyRefusalAnswers(t *testing.T) {
 		}
 	})
 
-	t.Run("no model and no default", func(t *testing.T) {
+	t.Run("agent names no model", func(t *testing.T) {
 		up := &modelUpstream{}
 		ts := httptest.NewServer(up)
 		t.Cleanup(ts.Close)
@@ -2815,7 +2788,8 @@ func TestModelProxyRefusalAnswers(t *testing.T) {
 			t.Fatalf("events = %+v", *events)
 		}
 		ev := (*events)[0]
-		if ev.Type != "model_call" || ev.Status != "refused" || ev.Reason != notAllowed("planner-model") {
+		if ev.Type != "model_call" || ev.Status != "refused" || ev.Model != "planner-model" ||
+			ev.Reason != notAllowed("planner-model") {
 			t.Fatalf("event = %+v", ev)
 		}
 	})

@@ -7,11 +7,11 @@ carddigest card.json DIGEST
 exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
 
 exec agenthof enroll card.json --name triage --role dev --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
-stdout 'no model \(none requested; the agent gets no chat door\)'
+stdout 'no model \(none requested; the agent cannot call chat\)'
 
 exec agenthof enroll card.json --name triage --role dev --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept $DIGEST
 stdout 'enrolled "triage"'
-grep 'no model \(none requested; the agent gets no chat door\)' ctl/control.jsonl
+grep 'no model \(none requested; the agent cannot call chat\)' ctl/control.jsonl
 
 -- cfg/gateway.yaml --
 models:

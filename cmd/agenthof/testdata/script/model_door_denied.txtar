@@ -27,6 +27,16 @@ grep '"type":"model_call".*"call_kind":"chat"' logs/${RUNID}.jsonl
 grep '"type":"step_failed".*"door_calls":1' logs/${RUNID}.jsonl
 exec agenthof audit verify $RUNID --log-dir logs
 
+# the same model-less agent, making no model call, runs to success
+exec agenthof run se model-demo --input 'hello' --as tester --config config --log-dir logs-quiet --artifact-dir artifacts
+stdout 'finished: succeeded'
+lastrun logs-quiet
+exec agenthof audit $RUNID --log-dir logs-quiet
+stdout 'status: succeeded'
+stdout 'ledger completeness: complete \(0 door call\(s\) accounted\)'
+! grep '"type":"model_call"' logs-quiet/${RUNID}.jsonl
+exec agenthof audit verify $RUNID --log-dir logs-quiet
+
 -- config/agents/caller.yaml --
 name: caller
 instruction: call the model

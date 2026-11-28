@@ -103,7 +103,7 @@ func TestValidateModelsRolesBounces(t *testing.T) {
 		t.Fatalf("codes: %v", c)
 	}
 	cfg = baseCfg()
-	cfg.Agents[0].Model = "" // an agent that names no model has no chat door; it still applies
+	cfg.Agents[0].Model = "" // an agent that names no model cannot call chat; it still applies
 	if errs := Validate(cfg); len(errs) != 0 {
 		t.Fatalf("an agent that names no model must be legal: %v", errs)
 	}

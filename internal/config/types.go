@@ -21,7 +21,7 @@ type AgentDef struct {
 	Description string `yaml:"description"`
 	Enabled     *bool  `yaml:"enabled"` // nil means true
 	// Model is the one logical model this agent may send to the chat route;
-	// empty means the agent has no chat door (there is no fallback).
+	// empty means that route is closed to the agent (there is no fallback).
 	Model string `yaml:"model"`
 	// EmbeddingModel is the one logical model this agent may send to the
 	// embeddings route; empty means the agent may not embed (no fallback to
@@ -476,13 +476,16 @@ type GatewayConfig struct {
 type rawGateway GatewayConfig
 
 // UnmarshalYAML decodes gateway.yaml and rejects the retired default-model
-// block by name, whatever it holds. An agent reaches a model door only by
+// block by name, whatever it holds. An agent reaches the model door only by
 // naming a model itself; a config that still carries the block is rejected at
 // apply with the replacement stated, never read with the key silently dropped
 // (yaml.v3 would otherwise ignore it). An empty file never reaches this
 // method and leaves the gateway undeclared.
 func (g *GatewayConfig) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind == yaml.MappingNode {
+		// The scan is over this mapping's literal keys. A `defaults` key that
+		// arrives only through a YAML merge (`<<: *anchor`) is not seen here
+		// and is dropped by the decode below like any unknown key.
 		for i := 0; i+1 < len(value.Content); i += 2 {
 			if key := value.Content[i]; key.Value == "defaults" {
 				return fmt.Errorf("bad-gateway-config: line %d: gateway.defaults.model is retired; set model: on each agent instead", key.Line)

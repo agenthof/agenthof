@@ -6,7 +6,7 @@
 env AGENTHOF_GATEWAY_KEY=dummy
 
 exec agenthof apply --config config --groups platform-eng
-stdout 'registry ok: 2 agents, 2 workflows, 2 roles'
+stdout 'registry ok: 3 agents, 3 workflows, 2 roles'
 
 exec agenthof run se embed-demo --input 'embed:embed' --as tester --config config --log-dir logs --artifact-dir artifacts
 stdout 'finished: succeeded'
@@ -23,6 +23,17 @@ grep '"type":"model_call".*"call_kind":"embeddings"' logs/${RUNID}.jsonl
 exec agenthof investigate --run $RUNID --log-dir logs --json
 stdout '"call_kind":\s*"embeddings"'
 exec agenthof audit verify $RUNID --log-dir logs
+
+# an agent that names an embedding_model and no chat model embeds the same way
+exec agenthof run se embed-only-demo --input 'embed:embed' --as tester --config config --log-dir logs-only --artifact-dir artifacts
+stdout 'finished: succeeded'
+lastrun logs-only
+exec agenthof audit $RUNID --log-dir logs-only
+stdout 'model embed — 7 prompt tokens'
+stdout 'ledger completeness: complete \(1 door call\(s\) accounted\)'
+grep -count=1 '"type":"model_call"' logs-only/${RUNID}.jsonl
+grep '"type":"model_call".*"call_kind":"embeddings"' logs-only/${RUNID}.jsonl
+exec agenthof audit verify $RUNID --log-dir logs-only
 
 # an agent with no embedding_model is refused for a routed embedding model
 ! exec agenthof run se plain-demo --input 'embed:embed' --as tester --config config --log-dir logs-plain --artifact-dir artifacts
@@ -50,6 +61,12 @@ embedding_model: embed
 instruction: embed text
 output: out
 execution: fronted
+-- config/agents/embed-only.yaml --
+name: embed-only
+embedding_model: embed
+instruction: embed text
+output: out
+execution: fronted
 -- config/agents/plain.yaml --
 name: plain
 model: fast
@@ -61,6 +78,11 @@ name: embed-demo
 steps:
   - name: call
     agent: embedder
+-- config/workflows/embed-only-demo.yaml --
+name: embed-only-demo
+steps:
+  - name: call
+    agent: embed-only
 -- config/workflows/plain-demo.yaml --
 name: plain-demo
 steps:
@@ -68,7 +90,7 @@ steps:
     agent: plain
 -- config/roles/se.yaml --
 name: se
-workflows: [embed-demo, plain-demo]
+workflows: [embed-demo, embed-only-demo, plain-demo]
 allowed_groups: ["*"]
 -- config/roles/ops.yaml --
 name: platform-admin

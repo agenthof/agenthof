@@ -67,9 +67,10 @@ The governed core is real and runnable today:
   Agenthof does not itself cap spend. An agent with a declared
   `embedding_model` can also call `/v1/embeddings` through the same door,
   recorded as a `model_call` with prompt tokens. The gateway is default-deny
-  at the door: an agent reaches a model-class door only by naming a model of
-  that class (`model:` for chat, `embedding_model:` for embeddings); an agent
-  that names none does not reach that door — there is no gateway-wide default.
+  at the door: an agent reaches a class of model only by naming a model of
+  that class (`model:` for chat, `embedding_model:` for embeddings); for a
+  class it names none of, that route stays closed — there is no gateway-wide
+  default.
 - **Reference vector-store MCP** — `examples/memory-store` is a stdio MCP server
   (`memory_upsert`, `memory_search`) over an embedded file-backed index or
   Qdrant, fronted by `deploy/refbridge` and governed like any other tool
