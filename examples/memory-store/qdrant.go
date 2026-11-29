@@ -30,9 +30,10 @@ type qdrantBackend struct {
 	authEnv string // name of the env var holding the api key, "" for none
 	client  *http.Client
 
-	mu       sync.Mutex // guards probed and verified
-	probed   bool
-	verified map[string]int // collection -> verified vector size
+	mu          sync.Mutex // guards probed, verified and dateIndexed
+	probed      bool
+	verified    map[string]int  // collection -> verified vector size
+	dateIndexed map[string]bool // collection -> metadata.date index ensured
 }
 
 func newQdrantBackend(baseURL, authEnv string) (*qdrantBackend, error) {
@@ -68,7 +69,8 @@ func newQdrantBackend(baseURL, authEnv string) (*qdrantBackend, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		verified: map[string]int{},
+		verified:    map[string]int{},
+		dateIndexed: map[string]bool{},
 	}, nil
 }
 
@@ -277,7 +279,32 @@ func (b *qdrantBackend) Upsert(ctx context.Context, collection, id, callerID str
 	return nil
 }
 
-func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []float32, k int, _ *searchFilter) ([]Hit, error) { // TODO(Task 2/3): apply filter
+// dateKey is where a record's date lives in the Qdrant payload: the caller's
+// metadata is stored whole under "metadata".
+const dateKey = "metadata.date"
+
+// ensureDateIndex creates the datetime payload index on metadata.date. It runs
+// on the search path, not only on upsert: a read-only agent searches a
+// collection it never wrote to, so an index created at upsert time would not
+// exist for it. Qdrant's create-index is idempotent; the per-process flag only
+// saves the round trip. Callers hold b.mu.
+func (b *qdrantBackend) ensureDateIndex(ctx context.Context, collection string) error {
+	if b.dateIndexed[collection] {
+		return nil
+	}
+	status, _, err := b.do(ctx, http.MethodPut, collectionPath(collection)+"/index?wait=true",
+		map[string]any{"field_name": dateKey, "field_schema": "datetime"})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return ErrBackendUnavailable
+	}
+	b.dateIndexed[collection] = true
+	return nil
+}
+
+func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []float32, k int, filter *searchFilter) ([]Hit, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.probe(ctx); err != nil {
@@ -296,19 +323,29 @@ func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []flo
 	if size != len(vec) {
 		return nil, ErrDimensionMismatch
 	}
-	status, data, err := b.do(ctx, http.MethodPost, collectionPath(collection)+"/points/query",
-		map[string]any{
-			"query":        vec,
-			"limit":        k,
-			"with_payload": true,
-			"params":       map[string]any{"exact": true},
-		})
+	query := map[string]any{
+		"query":        vec,
+		"limit":        k,
+		"with_payload": true,
+		"params":       map[string]any{"exact": true},
+	}
+	if filter != nil && filter.Date != nil {
+		if err := b.ensureDateIndex(ctx, collection); err != nil {
+			return nil, err
+		}
+		query["filter"] = map[string]any{"must": []any{map[string]any{
+			"key":            dateKey,
+			"datetime_range": map[string]any{"gte": filter.Date.From, "lte": filter.Date.To},
+		}}}
+	}
+	status, data, err := b.do(ctx, http.MethodPost, collectionPath(collection)+"/points/query", query)
 	if err != nil {
 		return nil, err
 	}
 	switch {
 	case status == http.StatusNotFound:
 		delete(b.verified, collection)
+		delete(b.dateIndexed, collection)
 		return nil, nil
 	case status == http.StatusBadRequest && bytes.Contains(bytes.ToLower(data), []byte("dimension")):
 		return nil, ErrDimensionMismatch

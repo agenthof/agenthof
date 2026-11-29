@@ -476,3 +476,114 @@ func TestQdrantSearchBadDimensionResponse(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func dateFilter() *searchFilter {
+	return &searchFilter{Date: &dateRange{From: "2026-01-01", To: "2026-03-31"}}
+}
+
+func TestQdrantSearchAppliesDateFilter(t *testing.T) {
+	s := newQdrantStub(t)
+	b, _ := newQdrantBackend(s.srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 3, dateFilter()); err != nil {
+		t.Fatal(err)
+	}
+	req, ok := s.find("POST", "/points/query")
+	if !ok {
+		t.Fatal("no query sent")
+	}
+	var body struct {
+		Filter struct {
+			Must []struct {
+				Key           string `json:"key"`
+				DatetimeRange *struct {
+					Gte string `json:"gte"`
+					Lte string `json:"lte"`
+				} `json:"datetime_range"`
+			} `json:"must"`
+		} `json:"filter"`
+		Params map[string]any `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(req.Body), &body); err != nil {
+		t.Fatal(err)
+	}
+	m := body.Filter.Must
+	if len(m) != 1 || m[0].Key != "metadata.date" || m[0].DatetimeRange == nil ||
+		m[0].DatetimeRange.Gte != "2026-01-01" || m[0].DatetimeRange.Lte != "2026-03-31" {
+		t.Fatalf("filter: %s", req.Body)
+	}
+	if body.Params["exact"] != true {
+		t.Fatalf("exact dropped: %s", req.Body)
+	}
+}
+
+func TestQdrantSearchEnsuresDateIndexOnSearchPathOnce(t *testing.T) {
+	s := newQdrantStub(t)
+	b, _ := newQdrantBackend(s.srv.URL, "")
+	// Search only: this process never upserted, like a read-only agent.
+	for i := 0; i < 2; i++ {
+		if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := s.count("PUT", "/collections/c/index"); n != 1 {
+		t.Fatalf("index PUTs = %d, want exactly 1", n)
+	}
+	var idx recReq
+	var idxPos, firstQuery = -1, -1
+	s.mu.Lock()
+	for i, r := range s.reqs {
+		if r.Method == "PUT" && r.Path == "/collections/c/index" {
+			idx, idxPos = r, i
+		}
+		if r.Method == "POST" && strings.HasSuffix(r.Path, "/points/query") && firstQuery < 0 {
+			firstQuery = i
+		}
+	}
+	s.mu.Unlock()
+	if idxPos < 0 || idxPos > firstQuery {
+		t.Fatalf("index at %d, first query at %d", idxPos, firstQuery)
+	}
+	if idx.RawQuery != "wait=true" {
+		t.Fatalf("index query %q, want wait=true", idx.RawQuery)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(idx.Body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["field_name"] != "metadata.date" || body["field_schema"] != "datetime" {
+		t.Fatalf("index body: %s", idx.Body)
+	}
+}
+
+func TestQdrantNilFilterSendsNoFilterOrIndex(t *testing.T) {
+	s := newQdrantStub(t)
+	b, _ := newQdrantBackend(s.srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := s.find("POST", "/points/query")
+	if strings.Contains(req.Body, "filter") {
+		t.Fatalf("nil filter sent a filter: %s", req.Body)
+	}
+	if n := s.count("PUT", "/collections/c/index"); n != 0 {
+		t.Fatalf("nil filter PUT an index %d times", n)
+	}
+}
+
+func TestQdrantDateIndexFailureIsUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/":
+			_, _ = io.WriteString(w, `{"title":"qdrant"}`)
+		case r.Method == "PUT":
+			w.WriteHeader(500)
+		default:
+			_, _ = io.WriteString(w, `{"result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, _ := newQdrantBackend(srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+}
