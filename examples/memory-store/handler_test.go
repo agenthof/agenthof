@@ -23,6 +23,7 @@ type fakeBackend struct {
 	hits      []Hit
 	upserted  map[string]string // collection\x00id -> text
 	callerIDs []string
+	filters   []*searchFilter // the filter each Search call received
 }
 
 func (f *fakeBackend) Upsert(_ context.Context, collection, id, callerID string, _ []float32, text string, _ json.RawMessage) error {
@@ -37,7 +38,8 @@ func (f *fakeBackend) Upsert(_ context.Context, collection, id, callerID string,
 	return nil
 }
 
-func (f *fakeBackend) Search(_ context.Context, _ string, _ []float32, k int) ([]Hit, error) {
+func (f *fakeBackend) Search(_ context.Context, _ string, _ []float32, k int, filter *searchFilter) ([]Hit, error) {
+	f.filters = append(f.filters, filter)
 	if f.searchErr != nil {
 		return nil, f.searchErr
 	}
@@ -180,7 +182,7 @@ func TestSearchResultFieldOrder(t *testing.T) {
 
 func TestSearchEmptyResultsIsArray(t *testing.T) {
 	res := callRaw(t, "memory_search", `{"collection":"m","vector":[1,0],"k":3}`)
-	if got := string(structuredJSON(t, res)); got != `{"results":[]}` {
+	if got := string(structuredJSON(t, res)); got != `{"results":[],"count":0}` {
 		t.Fatalf("empty search must be an empty array, got %s", got)
 	}
 }
@@ -541,5 +543,81 @@ func TestVectorNormHelper(t *testing.T) {
 	}
 	if _, ok := vectorNorm([]float32{float32(math.NaN())}); ok {
 		t.Fatal("NaN component must be rejected")
+	}
+}
+
+func TestSearchValidFilterEchoed(t *testing.T) {
+	be := &fakeBackend{hits: []Hit{{ID: "a", Score: 0.5, Text: "t", Metadata: json.RawMessage(`{}`)}}}
+	res := callRawWith(t, be, "memory_search",
+		`{"collection":"m","vector":[1,0],"k":5,"filter":{"date":{"from":"2026-10-01","to":"2026-10-31"}}}`)
+	var out struct {
+		Results       []Hit         `json:"results"`
+		AppliedFilter *searchFilter `json:"applied_filter"`
+		Count         int           `json:"count"`
+	}
+	if err := json.Unmarshal(structuredJSON(t, res), &out); err != nil {
+		t.Fatal(err)
+	}
+	want := searchFilter{Date: &dateRange{From: "2026-10-01", To: "2026-10-31"}}
+	if out.AppliedFilter == nil || *out.AppliedFilter.Date != *want.Date {
+		t.Fatalf("applied_filter = %+v, want %+v", out.AppliedFilter, want)
+	}
+	if out.Count != len(out.Results) || out.Count != 1 {
+		t.Fatalf("count = %d, results = %d", out.Count, len(out.Results))
+	}
+	if len(be.filters) != 1 || be.filters[0] == nil || *be.filters[0].Date != *want.Date {
+		t.Fatalf("backend received %+v, want %+v", be.filters, want)
+	}
+}
+
+func TestSearchNoFilterNoEcho(t *testing.T) {
+	be := &fakeBackend{}
+	res := callRawWith(t, be, "memory_search", `{"collection":"m","vector":[1,0],"k":5}`)
+	if j := structuredJSON(t, res); bytes.Contains(j, []byte("applied_filter")) {
+		t.Fatalf("no filter must mean no echo: %s", j)
+	}
+	if len(be.filters) != 1 || be.filters[0] != nil {
+		t.Fatalf("backend must receive a nil filter, got %+v", be.filters)
+	}
+}
+
+func TestSearchBadFilter(t *testing.T) {
+	for _, f := range []string{
+		`{"date":{"from":"not-a-date","to":"2026-10-31"}}`,
+		`{"date":{"from":"2026-12-01","to":"2026-01-01"}}`,
+		`{"date":{"from":"2026-10-01"}}`,
+		`{"date":{}}`,
+		`{"unknown":1}`,
+		`{"date":{"from":"","to":""}}`,
+		`"x"`,
+		`[]`,
+		`{"date":{"from":"2026-01-01","to":"2026-01-31","x":1}}`,
+		`{"date":null}`,
+		`{"date":{"from":"2026-02-30","to":"2026-03-01"}}`,
+		`{"date":{"from":"2026-01-01T00:00:00Z","to":"2026-01-31"}}`,
+	} {
+		be := &fakeBackend{}
+		res := callRawWith(t, be, "memory_search", `{"collection":"m","vector":[1,0],"k":5,"filter":`+f+`}`)
+		if !res.IsError {
+			t.Fatalf("filter %s: expected an error result", f)
+		}
+		tc, ok := res.Content[0].(*mcp.TextContent)
+		if !ok || tc.Text != msgBadFilter {
+			t.Fatalf("filter %s: got %+v, want %q", f, res.Content[0], msgBadFilter)
+		}
+		if len(be.filters) != 0 {
+			t.Fatalf("filter %s: backend must not be called", f)
+		}
+	}
+}
+
+func TestSearchNullFilterIsNoFilter(t *testing.T) {
+	be := &fakeBackend{}
+	res := callRawWith(t, be, "memory_search", `{"collection":"m","vector":[1,0],"k":5,"filter":null}`)
+	if j := structuredJSON(t, res); bytes.Contains(j, []byte("applied_filter")) {
+		t.Fatalf("a null filter must not be echoed: %s", j)
+	}
+	if len(be.filters) != 1 || be.filters[0] != nil {
+		t.Fatalf("backend must receive a nil filter, got %+v", be.filters)
 	}
 }

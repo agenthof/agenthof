@@ -30,9 +30,10 @@ type qdrantBackend struct {
 	authEnv string // name of the env var holding the api key, "" for none
 	client  *http.Client
 
-	mu       sync.Mutex // guards probed and verified
-	probed   bool
-	verified map[string]int // collection -> verified vector size
+	mu          sync.Mutex // guards probed, verified and dateIndexed
+	probed      bool
+	verified    map[string]int  // collection -> verified vector size
+	dateIndexed map[string]bool // collection -> metadata.date index ensured
 }
 
 func newQdrantBackend(baseURL, authEnv string) (*qdrantBackend, error) {
@@ -68,7 +69,8 @@ func newQdrantBackend(baseURL, authEnv string) (*qdrantBackend, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		verified: map[string]int{},
+		verified:    map[string]int{},
+		dateIndexed: map[string]bool{},
 	}, nil
 }
 
@@ -266,7 +268,7 @@ func (b *qdrantBackend) Upsert(ctx context.Context, collection, id, callerID str
 		return err
 	}
 	if status == http.StatusNotFound {
-		delete(b.verified, collection) // deleted out of band: re-verify next call
+		b.forget(collection) // deleted out of band: re-verify and re-index next call
 	}
 	if status == http.StatusBadRequest && bytes.Contains(bytes.ToLower(data), []byte("dimension")) {
 		return ErrDimensionMismatch
@@ -277,7 +279,48 @@ func (b *qdrantBackend) Upsert(ctx context.Context, collection, id, callerID str
 	return nil
 }
 
-func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []float32, k int) ([]Hit, error) {
+// errCollectionGone is internal: the collection vanished between verification
+// and the index call. Search turns it into an empty result.
+var errCollectionGone = errors.New("collection gone")
+
+// dateKey is where a record's date lives in the Qdrant payload: the caller's
+// metadata is stored whole under "metadata".
+const dateKey = "metadata.date"
+
+// forget drops everything cached about a collection, so a collection deleted
+// (and possibly recreated) out of band is re-verified and re-indexed. Callers
+// hold b.mu.
+func (b *qdrantBackend) forget(collection string) {
+	delete(b.verified, collection)
+	delete(b.dateIndexed, collection)
+}
+
+// ensureDateIndex creates the datetime payload index on metadata.date. It runs
+// on the search path, not only on upsert: a read-only agent searches a
+// collection it never wrote to, so an index created at upsert time would not
+// exist for it. Qdrant's create-index is idempotent; the per-process flag only
+// saves the round trip. Callers hold b.mu.
+func (b *qdrantBackend) ensureDateIndex(ctx context.Context, collection string) error {
+	if b.dateIndexed[collection] {
+		return nil
+	}
+	status, _, err := b.do(ctx, http.MethodPut, collectionPath(collection)+"/index?wait=true",
+		map[string]any{"field_name": dateKey, "field_schema": "datetime"})
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound {
+		b.forget(collection)
+		return errCollectionGone
+	}
+	if status != http.StatusOK {
+		return ErrBackendUnavailable
+	}
+	b.dateIndexed[collection] = true
+	return nil
+}
+
+func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []float32, k int, filter *searchFilter) ([]Hit, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.probe(ctx); err != nil {
@@ -296,19 +339,34 @@ func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []flo
 	if size != len(vec) {
 		return nil, ErrDimensionMismatch
 	}
-	status, data, err := b.do(ctx, http.MethodPost, collectionPath(collection)+"/points/query",
-		map[string]any{
-			"query":        vec,
-			"limit":        k,
-			"with_payload": true,
-			"params":       map[string]any{"exact": true},
-		})
+	query := map[string]any{
+		"query":        vec,
+		"limit":        k,
+		"with_payload": true,
+		"params":       map[string]any{"exact": true},
+	}
+	if filter != nil && filter.Date != nil {
+		if err := b.ensureDateIndex(ctx, collection); errors.Is(err, errCollectionGone) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
+		query["filter"] = map[string]any{"must": []any{map[string]any{
+			"key": dateKey,
+			// The date bounds go under "range" (inclusive gte/lte, date-only
+			// strings accepted); there is no "datetime_range" key in the REST
+			// body. The datetime index is ensured above on this path for
+			// reliable, performant filtering.
+			"range": map[string]any{"gte": filter.Date.From, "lte": filter.Date.To},
+		}}}
+	}
+	status, data, err := b.do(ctx, http.MethodPost, collectionPath(collection)+"/points/query", query)
 	if err != nil {
 		return nil, err
 	}
 	switch {
 	case status == http.StatusNotFound:
-		delete(b.verified, collection)
+		b.forget(collection)
 		return nil, nil
 	case status == http.StatusBadRequest && bytes.Contains(bytes.ToLower(data), []byte("dimension")):
 		return nil, ErrDimensionMismatch

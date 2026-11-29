@@ -24,7 +24,7 @@ type Backend interface {
 	// none was sent. Backends persist callerID as its own field, never inside
 	// the caller's metadata.
 	Upsert(ctx context.Context, collection, id, callerID string, vec []float32, text string, meta json.RawMessage) error
-	Search(ctx context.Context, collection string, vec []float32, k int) ([]Hit, error)
+	Search(ctx context.Context, collection string, vec []float32, k int, filter *searchFilter) ([]Hit, error)
 }
 
 var (

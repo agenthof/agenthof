@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"regexp"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -50,6 +51,7 @@ const (
 	msgBadMetaSize    = "metadata exceeds the size limit"
 	msgBadID          = "id exceeds the size limit"
 	msgBadK           = "k must be between 1 and the maximum"
+	msgBadFilter      = "filter is not a valid date range"
 	msgDimension      = "vector dimension does not match the collection"
 	msgCollection     = "collection configuration conflict"
 	msgEntryCap       = "the store has reached its entry cap"
@@ -62,7 +64,7 @@ const (
 // result carries nothing but one of these.
 var fixedErrorStrings = []string{
 	msgBadArguments, msgBadCollection, msgNotAllowed, msgBadVector, msgBadMetadata, msgBadMetaSize, msgBadText,
-	msgBadID, msgBadK, msgDimension, msgCollection, msgEntryCap, msgStoreCorrupt,
+	msgBadID, msgBadK, msgBadFilter, msgDimension, msgCollection, msgEntryCap, msgStoreCorrupt,
 	msgUnavailable, msgInternalFailed,
 }
 
@@ -76,10 +78,50 @@ type upsertArgs struct {
 	Metadata   json.RawMessage `json:"metadata"`
 }
 
+// dateRange is an inclusive range of ISO dates (YYYY-MM-DD). The store takes
+// only a two-bounded range: both ends are required.
+type dateRange struct {
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
+}
+
+// searchFilter is the optional filter on memory_search.
+type searchFilter struct {
+	Date *dateRange `json:"date,omitempty"`
+}
+
+// searchArgs carries the filter as raw JSON so a malformed one fails with
+// msgBadFilter (a strict decode in parseFilter) rather than msgBadArguments.
 type searchArgs struct {
-	Collection string    `json:"collection"`
-	Vector     []float32 `json:"vector"`
-	K          int       `json:"k"`
+	Collection string          `json:"collection"`
+	Vector     []float32       `json:"vector"`
+	K          int             `json:"k"`
+	Filter     json.RawMessage `json:"filter,omitempty"`
+}
+
+// parseFilter strictly decodes and validates the filter. A nil result with
+// ok true means no filter was supplied.
+func parseFilter(raw json.RawMessage) (f *searchFilter, ok bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var sf searchFilter
+	if dec.Decode(&sf) != nil || dec.More() || sf.Date == nil {
+		return nil, false
+	}
+	d := sf.Date
+	if d.From == "" || d.To == "" || d.From > d.To {
+		return nil, false
+	}
+	for _, v := range []string{d.From, d.To} {
+		if _, err := time.Parse("2006-01-02", v); err != nil {
+			return nil, false
+		}
+	}
+	return &sf, true
 }
 
 type upsertResult struct {
@@ -87,7 +129,9 @@ type upsertResult struct {
 }
 
 type searchResult struct {
-	Results []Hit `json:"results"`
+	Results       []Hit         `json:"results"`
+	AppliedFilter *searchFilter `json:"applied_filter,omitempty"`
+	Count         int           `json:"count"`
 }
 
 func fail(msg string) *mcp.CallToolResult {
@@ -210,14 +254,18 @@ func searchHandler(be Backend, l Limits) mcp.ToolHandler {
 		case a.K < 1 || a.K > l.MaxK:
 			return fail(msgBadK), nil
 		}
-		hits, err := be.Search(ctx, a.Collection, a.Vector, a.K)
+		filter, ok := parseFilter(a.Filter)
+		if !ok {
+			return fail(msgBadFilter), nil
+		}
+		hits, err := be.Search(ctx, a.Collection, a.Vector, a.K, filter)
 		if err != nil {
 			return backendFailure(err), nil
 		}
 		if hits == nil {
 			hits = []Hit{}
 		}
-		return structured(searchResult{Results: hits}), nil
+		return structured(searchResult{Results: hits, AppliedFilter: filter, Count: len(hits)}), nil
 	}
 }
 
@@ -252,6 +300,19 @@ func registerTools(server *mcp.Server, be Backend, l Limits) {
 				"collection": map[string]any{"type": "string", "description": "collection name"},
 				"vector":     map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
 				"k":          map[string]any{"type": "integer"},
+				"filter": map[string]any{
+					"type":        "object",
+					"description": "optional inclusive date range; both bounds required",
+					"properties": map[string]any{
+						"date": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"from": map[string]any{"type": "string", "description": "YYYY-MM-DD"},
+								"to":   map[string]any{"type": "string", "description": "YYYY-MM-DD"},
+							},
+						},
+					},
+				},
 			},
 			"required": []string{"collection", "vector", "k"},
 		},

@@ -164,7 +164,7 @@ func TestQdrantRootProbed(t *testing.T) {
 	if err := upsertOne(b2, "c"); !errors.Is(err, ErrBackendUnavailable) {
 		t.Fatalf("non-Qdrant root: got %v", err)
 	}
-	if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1); !errors.Is(err, ErrBackendUnavailable) {
+	if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrBackendUnavailable) {
 		t.Fatalf("non-Qdrant root search: got %v", err)
 	}
 }
@@ -269,7 +269,7 @@ func TestQdrantUnknownCollectionEmpty(t *testing.T) {
 	s.searchStatus = 404
 	s.searchBody = `{"status":{"error":"Not found: Collection x doesn't exist!"}}`
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	hits, err := b.Search(context.Background(), "x", []float32{1, 0, 0}, 3)
+	hits, err := b.Search(context.Background(), "x", []float32{1, 0, 0}, 3, nil)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("hits=%v err=%v", hits, err)
 	}
@@ -278,7 +278,7 @@ func TestQdrantUnknownCollectionEmpty(t *testing.T) {
 func TestQdrantCollectionPathEscaped(t *testing.T) {
 	s := newQdrantStub(t)
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	if _, err := b.Search(context.Background(), "a b/c", []float32{1, 0, 0}, 1); err != nil {
+	if _, err := b.Search(context.Background(), "a b/c", []float32{1, 0, 0}, 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.find("POST", "/collections/a%20b%2Fc/points/query"); !ok {
@@ -292,7 +292,7 @@ func TestQdrantSearchRoundTrip(t *testing.T) {
 	  "payload":{"text":"hello","caller_id":"c1","metadata":{"k":"v"}}},
 	  {"id":"22222222-2222-4222-8222-222222222222","score":0.5,"payload":{"text":"bye"}}]}}`
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	hits, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 2)
+	hits, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestQdrantSearchVerifiesUncachedCollection(t *testing.T) {
 		s := newQdrantStub(t)
 		s.collectionCfg = cfg
 		b, _ := newQdrantBackend(s.srv.URL, "")
-		if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1); !errors.Is(err, ErrCollectionConfig) {
+		if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrCollectionConfig) {
 			t.Fatalf("%s: got %v, want ErrCollectionConfig", name, err)
 		}
 		if _, ok := s.find("POST", "/points/query"); ok {
@@ -351,7 +351,7 @@ func TestQdrantSearchVerifiesUncachedCollection(t *testing.T) {
 	s := newQdrantStub(t)
 	s.getStatus = 404
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	hits, err := b.Search(context.Background(), "missing", []float32{1, 0, 0}, 1)
+	hits, err := b.Search(context.Background(), "missing", []float32{1, 0, 0}, 1, nil)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("missing: hits=%v err=%v", hits, err)
 	}
@@ -362,14 +362,14 @@ func TestQdrantSearchVerifiesUncachedCollection(t *testing.T) {
 	s2 := newQdrantStub(t)
 	b2, _ := newQdrantBackend(s2.srv.URL, "")
 	for i := 0; i < 2; i++ {
-		if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1); err != nil {
+		if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if s2.count("GET", "/collections/c") != 1 {
 		t.Fatal("search verification not cached")
 	}
-	if _, err := b2.Search(context.Background(), "c", []float32{1, 0}, 1); !errors.Is(err, ErrDimensionMismatch) {
+	if _, err := b2.Search(context.Background(), "c", []float32{1, 0}, 1, nil); !errors.Is(err, ErrDimensionMismatch) {
 		t.Fatalf("dim: got %v", err)
 	}
 }
@@ -452,7 +452,7 @@ func TestQdrantNoProxy(t *testing.T) {
 func TestQdrantSearchSends(t *testing.T) {
 	s := newQdrantStub(t)
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	if _, err := b.Search(context.Background(), "c", []float32{0.5, 0.25, 1}, 4); err != nil {
+	if _, err := b.Search(context.Background(), "c", []float32{0.5, 0.25, 1}, 4, nil); err != nil {
 		t.Fatal(err)
 	}
 	req, _ := s.find("POST", "/points/query")
@@ -472,7 +472,266 @@ func TestQdrantSearchBadDimensionResponse(t *testing.T) {
 	s.searchStatus = 400
 	s.searchBody = `{"status":{"error":"Wrong input: Vector dimension error: expected dim: 3, got 2"}}`
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1); !errors.Is(err, ErrDimensionMismatch) {
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrDimensionMismatch) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func dateFilter() *searchFilter {
+	return &searchFilter{Date: &dateRange{From: "2026-01-01", To: "2026-03-31"}}
+}
+
+func TestQdrantSearchAppliesDateFilter(t *testing.T) {
+	s := newQdrantStub(t)
+	b, _ := newQdrantBackend(s.srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 3, dateFilter()); err != nil {
+		t.Fatal(err)
+	}
+	req, ok := s.find("POST", "/points/query")
+	if !ok {
+		t.Fatal("no query sent")
+	}
+	var body struct {
+		Filter struct {
+			Must []struct {
+				Key   string `json:"key"`
+				Range *struct {
+					Gte string `json:"gte"`
+					Lte string `json:"lte"`
+				} `json:"range"`
+			} `json:"must"`
+		} `json:"filter"`
+		Params map[string]any `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(req.Body), &body); err != nil {
+		t.Fatal(err)
+	}
+	m := body.Filter.Must
+	if len(m) != 1 || m[0].Key != "metadata.date" || m[0].Range == nil ||
+		m[0].Range.Gte != "2026-01-01" || m[0].Range.Lte != "2026-03-31" {
+		t.Fatalf("filter: %s", req.Body)
+	}
+	if body.Params["exact"] != true {
+		t.Fatalf("exact dropped: %s", req.Body)
+	}
+}
+
+func TestQdrantSearchEnsuresDateIndexOnSearchPathOnce(t *testing.T) {
+	s := newQdrantStub(t)
+	b, _ := newQdrantBackend(s.srv.URL, "")
+	// Search only: this process never upserted, like a read-only agent.
+	for i := 0; i < 2; i++ {
+		if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := s.count("PUT", "/collections/c/index"); n != 1 {
+		t.Fatalf("index PUTs = %d, want exactly 1", n)
+	}
+	var idx recReq
+	var idxPos, firstQuery = -1, -1
+	s.mu.Lock()
+	for i, r := range s.reqs {
+		if r.Method == "PUT" && r.Path == "/collections/c/index" {
+			idx, idxPos = r, i
+		}
+		if r.Method == "POST" && strings.HasSuffix(r.Path, "/points/query") && firstQuery < 0 {
+			firstQuery = i
+		}
+	}
+	s.mu.Unlock()
+	if idxPos < 0 || idxPos > firstQuery {
+		t.Fatalf("index at %d, first query at %d", idxPos, firstQuery)
+	}
+	if idx.RawQuery != "wait=true" {
+		t.Fatalf("index query %q, want wait=true", idx.RawQuery)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(idx.Body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["field_name"] != "metadata.date" || body["field_schema"] != "datetime" {
+		t.Fatalf("index body: %s", idx.Body)
+	}
+}
+
+func TestQdrantNilFilterSendsNoFilterOrIndex(t *testing.T) {
+	s := newQdrantStub(t)
+	b, _ := newQdrantBackend(s.srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := s.find("POST", "/points/query")
+	if strings.Contains(req.Body, "filter") {
+		t.Fatalf("nil filter sent a filter: %s", req.Body)
+	}
+	if n := s.count("PUT", "/collections/c/index"); n != 0 {
+		t.Fatalf("nil filter PUT an index %d times", n)
+	}
+}
+
+func TestQdrantDateIndexFailureIsUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/":
+			_, _ = io.WriteString(w, `{"title":"qdrant"}`)
+		case r.Method == "PUT":
+			w.WriteHeader(500)
+		default:
+			_, _ = io.WriteString(w, `{"result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, _ := newQdrantBackend(srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// goneStub is a Qdrant fake whose collection can be "deleted out of band":
+// while gone is set, the named routes answer 404. It counts collection reads
+// and index PUTs.
+type goneStub struct {
+	mu                 sync.Mutex
+	goneQuery, goneIdx bool
+	gonePoints         bool
+	gets, idxPuts      int
+	srv                *httptest.Server
+}
+
+func newGoneStub(t *testing.T) *goneStub {
+	t.Helper()
+	g := &goneStub{}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		p := r.URL.Path
+		switch {
+		case p == "/":
+			_, _ = io.WriteString(w, `{"title":"qdrant"}`)
+		case strings.HasSuffix(p, "/points/query"):
+			if g.goneQuery {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"result":{"points":[]}}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(p, "/index"):
+			g.idxPuts++
+			if g.goneIdx {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"result":true}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(p, "/points"):
+			if g.gonePoints {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"result":{}}`)
+		case r.Method == http.MethodGet:
+			g.gets++
+			_, _ = io.WriteString(w, `{"result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+		default:
+			_, _ = io.WriteString(w, `{"result":{}}`)
+		}
+	}))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *goneStub) set(f func()) { g.mu.Lock(); f(); g.mu.Unlock() }
+
+func (g *goneStub) counts() (gets, idxPuts int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gets, g.idxPuts
+}
+
+func cachedState(b *qdrantBackend, coll string) (verified, indexed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, verified = b.verified[coll]
+	return verified, b.dateIndexed[coll]
+}
+
+func TestQdrantQuery404EvictsAndReindexes(t *testing.T) {
+	g := newGoneStub(t)
+	b, _ := newQdrantBackend(g.srv.URL, "")
+	search := func() ([]Hit, error) {
+		return b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter())
+	}
+	if _, err := search(); err != nil {
+		t.Fatal(err)
+	}
+	if v, i := cachedState(b, "c"); !v || !i {
+		t.Fatalf("after first search verified=%v indexed=%v, want both", v, i)
+	}
+	g.set(func() { g.goneQuery = true })
+	hits, err := search()
+	if err != nil || hits != nil {
+		t.Fatalf("query 404: got %v, %v, want nil, nil", hits, err)
+	}
+	if v, i := cachedState(b, "c"); v || i {
+		t.Fatalf("query 404 left verified=%v indexed=%v, want both evicted", v, i)
+	}
+	g.set(func() { g.goneQuery = false }) // recreated out of band
+	if _, err := search(); err != nil {
+		t.Fatal(err)
+	}
+	if gets, puts := g.counts(); gets != 2 || puts != 2 {
+		t.Fatalf("collection reads=%d index PUTs=%d, want 2 and 2 (re-verified, re-indexed)", gets, puts)
+	}
+}
+
+func TestQdrantIndexPut404IsEmptyAndEvicts(t *testing.T) {
+	g := newGoneStub(t)
+	b, _ := newQdrantBackend(g.srv.URL, "")
+	g.set(func() { g.goneIdx = true })
+	hits, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter())
+	if err != nil || hits != nil {
+		t.Fatalf("index 404: got %v, %v, want nil, nil", hits, err)
+	}
+	if v, i := cachedState(b, "c"); v || i {
+		t.Fatalf("index 404 left verified=%v indexed=%v, want both evicted", v, i)
+	}
+	g.set(func() { g.goneIdx = false })
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); err != nil {
+		t.Fatalf("stuck after recreation: %v", err)
+	}
+}
+
+func TestQdrantIndexPutFailureIsNotCached(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/":
+			_, _ = io.WriteString(w, `{"title":"qdrant"}`)
+		case r.Method == "PUT":
+			w.WriteHeader(500)
+		default:
+			_, _ = io.WriteString(w, `{"result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, _ := newQdrantBackend(srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	if _, i := cachedState(b, "c"); i {
+		t.Fatal("a failed index PUT must not set the indexed flag")
+	}
+}
+
+func TestQdrantUpsert404EvictsBothCaches(t *testing.T) {
+	g := newGoneStub(t)
+	b, _ := newQdrantBackend(g.srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); err != nil {
+		t.Fatal(err)
+	}
+	g.set(func() { g.gonePoints = true })
+	if err := upsertOne(b, "c"); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	if v, i := cachedState(b, "c"); v || i {
+		t.Fatalf("upsert 404 left verified=%v indexed=%v, want both evicted", v, i)
 	}
 }

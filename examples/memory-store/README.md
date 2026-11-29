@@ -10,8 +10,21 @@ speaks MCP over stdio and exposes two tools:
   re-indexing the same chunk overwrites it, otherwise a random UUID. Your
   original `id` is not returned.
 - `memory_search` — return the `k` stored chunks nearest to a query vector
-  (`collection`, `vector`, `k`), each as `{id, score, text, metadata}` (`id`
-  being the derived UUID above).
+  (`collection`, `vector`, `k`, and an optional `filter`). The result is
+  `{results, count, applied_filter}`: `results` holds the chunks, each as
+  `{id, score, text, metadata}` (`id` being the derived UUID above); `count` is
+  the number returned; `applied_filter` echoes the filter the store applied and
+  is present only when a filter was given.
+
+  The one supported filter is a date range,
+  `"filter": {"date": {"from": "2026-03-01", "to": "2026-03-31"}}`. Both bounds
+  are required and inclusive, as ISO `YYYY-MM-DD` dates (`from` must not be
+  after `to`). The filter is applied before the top-`k` cut, so you get the `k`
+  nearest chunks within the range. It matches the `date` key of a chunk's
+  metadata; a chunk with no `date`, or an empty one, is excluded whenever a
+  filter is given (and returned as usual without one). Anything else in
+  `filter` (an unknown key, a missing bound, a malformed or impossible date)
+  is refused with the single fixed error `filter is not a valid date range`.
 
 It is a **reference payload**, not a product. A production operator brings their
 own vector-store MCP server. The `memory_*` tool names are this server's
@@ -148,10 +161,12 @@ macOS, `egress.allow` is declared, not enforced: the bridge runs on the host.
 
 **2. The ledger records a bounded preview of search results.** The tool door
 keeps a prefix of about 200 runes of each tool result. For `memory_search` that
-is the raw result JSON, which leads with the MCP envelope, then each result's
-`id` and `metadata` keys (the gateway re-serializes the decoded result with
-keys in alphabetical order, so the preview order is id, metadata, score, text,
-not the server's struct order). A retrieved record's text therefore usually falls
+is the raw result JSON, which leads with the MCP envelope, then the structured
+result's `applied_filter` (when a filter was given) and `count`, then each
+result's `id` and `metadata` keys (the gateway re-serializes the decoded result
+with keys in alphabetical order, so the preview order is applied_filter, count,
+results, and within a result id, metadata, score, text, not the server's struct
+order). A retrieved record's text therefore usually falls
 past the cut, but a record with short metadata can bring the start of
 a field into the prefix. So the ledger holds a bounded preview that may include
 the start of a retrieved record; it is neither "the text is logged" nor "never
@@ -168,6 +183,26 @@ bridge and one resource per set of collections, each started with its own
 resources granted to one agent expose the same `memory_*` tool names, which
 collide and cause the step to be refused, so grant an agent one memory
 resource.
+
+**4. The date filter has limits.**
+
+- **On Qdrant, a filtered search writes schema.** The first filtered
+  `memory_search` against a collection makes the store create a datetime payload
+  index on `metadata.date` on the Qdrant server. That is a schema write issued by
+  a tool annotated read-only and listed under `read_only_tools`, so the Qdrant
+  API key must be one permitted to create indexes. The call does not change any
+  stored memory; the index is the store's own optimization, but it is a write
+  the read-only label does not reveal.
+- **Only canonical dates are filterable.** A stored `date` is matched only when
+  it is a string of the form `YYYY-MM-DD` under the exact key `date`. Other
+  shapes (RFC 3339 datetimes, arrays, numbers, other key spellings) are
+  backend-dependent and may be matched differently by the embedded and Qdrant
+  backends; treat them as unfilterable. The store does not reject them at
+  upsert.
+- **A first filtered search on a large existing collection can time out.** It
+  builds the index while holding the store's lock, under a 30-second client
+  timeout. The index creation is idempotent, so retrying succeeds once it
+  completes.
 
 ## Running it standalone
 

@@ -50,6 +50,10 @@ func stubGateway(t *testing.T, calls *stubCalls) string {
 			calls.mu.Lock()
 			calls.search = append(calls.search, a)
 			calls.mu.Unlock()
+			if a["filter"] != nil {
+				return &mcp.CallToolResult{StructuredContent: json.RawMessage(
+					`{"applied_filter":{"date":{"from":"2026-03-01","to":"2026-03-31"}},"count":1,"results":[{"id":"abc123","score":0.5,"text":"t","metadata":{}}]}`)}, nil
+			}
 			return &mcp.CallToolResult{StructuredContent: json.RawMessage(
 				`{"results":[{"id":"abc123","score":0.5,"text":"t","metadata":{}},{"id":"def456","score":0.25,"text":"u","metadata":{"a":1}}]}`)}, nil
 		})
@@ -152,5 +156,22 @@ func TestStepFailureReasonsAreFixed(t *testing.T) {
 	out = step(t, testScript, "")
 	if out.Success || out.Reason != reasonNoProxy {
 		t.Fatalf("missing proxy: %+v", out)
+	}
+}
+
+func TestRunScriptSurfacesAppliedFilterEcho(t *testing.T) {
+	calls := &stubCalls{}
+	sock := stubGateway(t, calls)
+	sc, err := parseScript(`{"searches":[{"collection":"notes","vector":[1,0,0],"k":2,` +
+		`"filter":{"date":{"from":"2026-03-01","to":"2026-03-31"}}}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runScript(context.Background(), "unix://"+sock, "run-token-test", sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "filter 2026-03-01..2026-03-31 count 1\nhit abc123 0.5000"; out != want {
+		t.Fatalf("artifact = %q, want %q", out, want)
 	}
 }
