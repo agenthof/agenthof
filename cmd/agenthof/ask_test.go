@@ -527,6 +527,18 @@ func TestDecideConfirm(t *testing.T) {
 			confirmDecision{confirm: true, reason: reasonExec, viaSpawn: true, role: "r-kid", workflow: "kid"}},
 		{"write outranks exec on one agent", []config.AgentDef{{Name: "lead", Grounding: "grounded", Tools: rw, Exec: ex}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonWrite}},
 		{"exec outranks ungrounded on one agent", []config.AgentDef{{Name: "lead", Exec: ex}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonExec}},
+		{"write child outranks leaf-own exec",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", Exec: ex, MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Tools: rw}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, reason: reasonWrite, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+		{"exec child outranks leaf-own grounding",
+			[]config.AgentDef{{Name: "lead", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Exec: ex}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, reason: reasonExec, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+		{"leaf-own exec outranks ungrounded child",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", Exec: ex, MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid"}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, reason: reasonExec}},
 		{"write outranks leaf-own grounding",
 			[]config.AgentDef{{Name: "lead", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Tools: rw}},
 			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
@@ -734,16 +746,16 @@ func TestConfirmExecWording(t *testing.T) {
 		return e
 	}
 	e = leafOwn(true, "n\n")
-	if !strings.Contains(e.msg.String(), "Run dev/generic-chat? It "+execWhy+".") {
-		t.Fatalf("leaf-own exec prompt: %q", e.msg.String())
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "Run dev/generic-chat? It "+execWhy+".") {
+		t.Fatalf("leaf-own exec prompt: code=%d spawned=%q msg=%q", e.code, e.sp.role, e.msg.String())
 	}
 	e = leafOwn(false, "")
-	if e.code != 1 || e.out.Len() != 0 || !strings.Contains(e.msg.String(), "dev/generic-chat "+execWhy+" and there is no terminal to confirm on; re-run with --yes") {
+	if e.code != 1 || e.sp.role != "" || e.out.Len() != 0 || !strings.Contains(e.msg.String(), "dev/generic-chat "+execWhy+" and there is no terminal to confirm on; re-run with --yes") {
 		t.Fatalf("leaf-own exec non-interactive: code=%d msg=%q out=%q", e.code, e.msg.String(), e.out.String())
 	}
 	e = leafOwn(true, "")
-	if !strings.Contains(e.msg.String(), "no confirmation available: this run "+execWhy+", so it needs --yes") {
-		t.Fatalf("leaf-own exec closed input: %q", e.msg.String())
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "no confirmation available: this run "+execWhy+", so it needs --yes") {
+		t.Fatalf("leaf-own exec closed input: code=%d spawned=%q msg=%q", e.code, e.sp.role, e.msg.String())
 	}
 }
 

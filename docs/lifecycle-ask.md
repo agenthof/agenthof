@@ -66,7 +66,7 @@ receipt go to stderr, so a piped `ask … | …` carries the answer alone.
       │                       └─ answer read from the artifact store by digest: a pick, or null
       ▼
   6. Act on the pick       null / off-menu ──► print what I can do (succeed)
-      │                     on-menu, not grounded, can write, or can run exec commands (or can spawn an agent that does) ──► confirm (or --yes), else stop
+      │                     on-menu, not grounded, can write, or can run allowlisted exec commands (or can spawn an agent that does) ──► confirm (or --yes), else stop
       │ confirmed
       ▼
   7. Run the agent         spawn the leaf as a governed child  ──►  read its answer from the store by digest
@@ -187,8 +187,8 @@ directly or through an agent it spawns; this cannot be undone`, `... which can r
 allowlisted commands through its exec runtime, directly or through an agent it
 spawns`, or `... which can give an ungrounded answer, directly or through an agent
 it spawns`. When the chosen agent itself can run commands, the question reads
-`Run role/workflow? It can run allowlisted commands through its exec runtime.` With no terminal to ask on and no
-`--yes`, the pick is refused with a message telling you to re-run with `--yes` —
+`Run role/workflow? It can run allowlisted commands through its exec runtime.`
+With no terminal to ask on and no `--yes`, the pick is refused with a message telling you to re-run with `--yes` —
 consent is never assumed from a closed input. A terminal whose input is closed
 is refused the same way, and the message names the reason the question was
 asked: the write when the workflow (or a helper it can spawn) can write, the exec

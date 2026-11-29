@@ -659,8 +659,9 @@ type servedLeaf struct {
 }
 
 // dispatchPick acts on the classifier's pick: it must be one of the offered
-// menu entries, a pick that is ungrounded, holds a read-write tool grant, declares
-// an exec grant, or can reach such an agent through may_spawn is confirmed, the leaf is spawned through the spawn gate, and its answer is
+// menu entries; a pick that is ungrounded, holds a read-write tool grant,
+// declares an exec grant, or can reach such an agent through may_spawn is
+// confirmed; the leaf is spawned through the spawn gate, and its answer is
 // read from the store by digest and printed. A leaf run that was started is
 // recorded for the receipt whether or not it answered. It returns the run's
 // final status, reason and exit code.
