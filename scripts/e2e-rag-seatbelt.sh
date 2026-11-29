@@ -42,7 +42,7 @@
 #               reads each note, parses the date from its "Meeting notes - <date>"
 #               header, chunks, embeds each chunk and memory_upserts it with stable
 #               id "<driveDocId>#<chunkIndex>" and {source, chunk_index, date}. The
-#               artifact is "indexed N chunks (M undated)" with M=0; N is checked
+#               artifact is "indexed N chunks (M undated, K skipped)" with M=0, K=1 (an unreadable note is skipped); N is checked
 #               against the store, the ledger and the provider's embeddings log;
 #               without --yes the write is refused (the confirm gate);
 #   (idempotent) a second ingest leaves the identical id SET and count; a search
@@ -676,8 +676,8 @@ start_provider 1 "$WORK/ing1.jsonl"
 ask "index my meeting notes $NONCE" --yes
 ran_ok rag-ingest
 INGEST_LEDGER="$LEAF_LEDGER"
-printf '%s\n' "$ASK_OUT" | grep -Eq '^indexed [0-9]+ chunks \(0 undated\)$' || { echo "stdout: $ASK_OUT"; fail "the ingest artifact is not exactly \"indexed N chunks (0 undated)\" (all three notes are dated, so M=0)"; }
-N="$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated)$/\1/p')"
+printf '%s\n' "$ASK_OUT" | grep -Eq '^indexed [0-9]+ chunks \(0 undated, 1 skipped\)$' || { echo "stdout: $ASK_OUT"; fail "the ingest artifact is not exactly \"indexed N chunks (0 undated, 1 skipped)\" (all three readable notes are dated, so M=0; the unreadable note is skipped, so K=1)"; }
+N="$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')"
 STORE_N="$(check store-report "$STORE_FILE" "$WORK/ids.json" "$P_ENT" "$P_JWT" "$P_OFF")" || fail "the store does not hold what the contract says (ids, metadata, dates, sizes)"
 [ "$STORE_N" = "$N" ] || fail "the artifact says $N chunks but the store holds $STORE_N"
 [ "$(tool_ok "$INGEST_LEDGER" memory_upsert)" = "$N" ] || fail "the ingest ledger does not show $N succeeded memory_upsert calls"
@@ -686,13 +686,13 @@ STORE_N="$(check store-report "$STORE_FILE" "$WORK/ids.json" "$P_ENT" "$P_JWT" "
 grep -q '"runtime_attestation":{"runtime":"refbridge"' "$INGEST_LEDGER" || fail "the ingest tool_calls carry no refbridge attestation"
 check emb-covers "$WORK/ing1.jsonl" "$STORE_FILE" || fail "an ingested chunk was not embedded through the provider"
 if grep -q "^  rag-ingest:" "$WORK/ask.err"; then fail "the receipt prints a provenance line for rag-ingest, which makes no chat call"; fi
-echo "ingest: indexed $N chunks (0 undated) from note-3/4/5, ids <doc>#<index>, dated, embedded, contained — ok"
+echo "ingest: indexed $N chunks (0 undated, 1 skipped) from note-3/4/5 (the unreadable broken note was skipped, not indexed), ids <doc>#<index>, dated, embedded, contained — ok"
 
 # ----------------------------------------------------------------- idempotency
 start_provider 1 "$WORK/ing2.jsonl"
 ask "index my meeting notes $NONCE" --yes
 ran_ok rag-ingest
-[ "$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated)$/\1/p')" = "$N" ] || fail "the second ingest did not index the same $N chunks"
+[ "$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')" = "$N" ] || fail "the second ingest did not index the same $N chunks"
 [ "$(check same-ids "$STORE_FILE" "$WORK/ids.json")" = "$N" ] || fail "the second ingest changed the id set"
 echo "idempotency: two ingests leave the identical $N-id set — ok"
 

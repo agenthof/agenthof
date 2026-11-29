@@ -42,6 +42,7 @@ var notes = []note{
 	{"note-3", "Entitlements sync", entitlementsNote},
 	{"note-4", "Token handling sync", tokenNote},
 	{"note-5", "Offsite logistics sync", offsiteNote},
+	{errorPrefix + "brokensync", "Broken sync note", "unreadable fixture; never read"},
 }
 
 // The dated notes below are shaped like a sanitised meeting-notes export: a
