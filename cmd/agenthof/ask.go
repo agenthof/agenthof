@@ -530,22 +530,33 @@ func confirm(ctx context.Context, w io.Writer, r io.Reader, yes bool, prompt, wh
 	return false, nil
 }
 
+// confirmReason names why a run needs confirming. The empty value is only the
+// "no confirmation needed" decision; every confirm carries one of these.
+type confirmReason string
+
+const (
+	reasonWrite     confirmReason = "write"     // an irreversible write
+	reasonExec      confirmReason = "exec"      // can run allowlisted commands through its exec runtime
+	reasonGrounding confirmReason = "grounding" // an answer not declared grounded (also the fail-closed reason)
+)
+
 // confirmDecision is the result of walking a leaf workflow's reachable
 // spawn tree for the confirm gate.
 type confirmDecision struct {
-	confirm  bool   // the run must be confirmed
-	write    bool   // the named reason is an irreversible write (write wording)
-	viaSpawn bool   // the named reason is a spawned child, not a leaf-own step
-	role     string // viaSpawn only: first-hop spawn-target role to name
-	workflow string // viaSpawn only: first-hop spawn-target workflow to name
+	confirm  bool          // the run must be confirmed
+	reason   confirmReason // why: write outranks exec, which outranks grounding
+	viaSpawn bool          // the named reason is a spawned child, not a leaf-own step
+	role     string        // viaSpawn only: first-hop spawn-target role to name
+	workflow string        // viaSpawn only: first-hop spawn-target workflow to name
 }
 
 // decideConfirm walks the leaf workflow's own steps and everything they may
 // spawn, transitively, and decides whether the run must be confirmed: some
 // reachable agent holds a read-write tool grant (a write) or is not declared
-// grounded. A write outranks a grounding reason; each reason names the nearest
-// trigger and, for a spawned one, the first direct spawn target on its path.
-// A missing workflow or agent fails closed as a grounding reason. The two
+// grounded, or declares an exec grant. A write outranks an exec reason, which
+// outranks a grounding reason; each reason names the nearest trigger and, for
+// a spawned one, the first direct spawn target on its path. A missing workflow
+// or agent fails closed as a grounding reason. The two
 // fail-closed branches inside the walk (a missing agent, a missing spawn-target
 // workflow) are defensive: registry.Validate rejects both today, so a built
 // registry cannot reach them, and they stay as a fail-safe for the consent gate
@@ -554,7 +565,7 @@ type confirmDecision struct {
 func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 	wf, ok := reg.Workflow(workflow)
 	if !ok || len(wf.Steps) == 0 {
-		return confirmDecision{confirm: true}
+		return confirmDecision{confirm: true, reason: reasonGrounding}
 	}
 	type frame struct{ agent, hopRole, hopWF string } // hop empty => leaf-own
 	var queue []frame
@@ -562,12 +573,12 @@ func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 		queue = append(queue, frame{agent: st.Agent})
 	}
 	visited := map[string]bool{}
-	var firstWrite, firstGround *confirmDecision
-	record := func(dst **confirmDecision, write bool, f frame) {
+	var firstWrite, firstExec, firstGround *confirmDecision
+	record := func(dst **confirmDecision, reason confirmReason, f frame) {
 		if *dst != nil {
 			return
 		}
-		d := confirmDecision{confirm: true, write: write, viaSpawn: f.hopWF != "", role: f.hopRole, workflow: f.hopWF}
+		d := confirmDecision{confirm: true, reason: reason, viaSpawn: f.hopWF != "", role: f.hopRole, workflow: f.hopWF}
 		*dst = &d
 	}
 	for len(queue) > 0 {
@@ -579,13 +590,16 @@ func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 		visited[f.agent] = true
 		a, ok := reg.Agent(f.agent)
 		if !ok {
-			record(&firstGround, false, f) // fail closed
+			record(&firstGround, reasonGrounding, f) // fail closed
 			continue
 		}
-		if a.HoldsReadWriteToolGrant() {
-			record(&firstWrite, true, f)
-		} else if a.NeedsConfirm() {
-			record(&firstGround, false, f)
+		switch {
+		case a.HoldsReadWriteToolGrant():
+			record(&firstWrite, reasonWrite, f)
+		case a.Exec.Declared():
+			record(&firstExec, reasonExec, f)
+		case a.NeedsConfirm(): // write and exec are both false here: the grounding check
+			record(&firstGround, reasonGrounding, f)
 		}
 		for _, t := range a.MaySpawn {
 			hopR, hopW := f.hopRole, f.hopWF
@@ -594,7 +608,7 @@ func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 			}
 			cwf, ok := reg.Workflow(t.Workflow)
 			if !ok {
-				record(&firstGround, false, frame{hopRole: hopR, hopWF: hopW}) // fail closed
+				record(&firstGround, reasonGrounding, frame{hopRole: hopR, hopWF: hopW}) // fail closed
 				continue
 			}
 			for _, st := range cwf.Steps {
@@ -605,6 +619,8 @@ func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 	switch {
 	case firstWrite != nil:
 		return *firstWrite
+	case firstExec != nil:
+		return *firstExec
 	case firstGround != nil:
 		return *firstGround
 	default:
@@ -643,8 +659,8 @@ type servedLeaf struct {
 }
 
 // dispatchPick acts on the classifier's pick: it must be one of the offered
-// menu entries, a pick that is ungrounded, holds a read-write tool grant, or can reach
-// such an agent through may_spawn is confirmed, the leaf is spawned through the spawn gate, and its answer is
+// menu entries, a pick that is ungrounded, holds a read-write tool grant, declares
+// an exec grant, or can reach such an agent through may_spawn is confirmed, the leaf is spawned through the spawn gate, and its answer is
 // read from the store by digest and printed. A leaf run that was started is
 // recorded for the receipt whether or not it answered. It returns the run's
 // final status, reason and exit code.
@@ -677,11 +693,15 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		if !p.interactive {
 			why := "is not grounded"
 			switch {
-			case d.viaSpawn && d.write:
+			case d.viaSpawn && d.reason == reasonExec:
+				why = "can spawn " + d.role + "/" + d.workflow + ", which can run allowlisted commands through its exec runtime, directly or through an agent it spawns"
+			case d.reason == reasonExec:
+				why = "can run allowlisted commands through its exec runtime"
+			case d.viaSpawn && d.reason == reasonWrite:
 				why = "can spawn " + d.role + "/" + d.workflow + ", which can write to your store, directly or through an agent it spawns (this cannot be undone)"
 			case d.viaSpawn:
 				why = "can spawn " + d.role + "/" + d.workflow + ", which can give an ungrounded answer, directly or through an agent it spawns"
-			case d.write:
+			case d.reason == reasonWrite:
 				why = "will write to your store (this cannot be undone)"
 			}
 			_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --yes\n", p.runID, role, workflow, why)
@@ -690,13 +710,19 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
 		noInput := "this answer is not grounded"
 		switch {
-		case d.viaSpawn && d.write:
+		case d.viaSpawn && d.reason == reasonExec:
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
+			noInput = "this run can spawn an agent that can run allowlisted commands through its exec runtime"
+		case d.reason == reasonExec:
+			question = fmt.Sprintf("Run %s/%s? It can run allowlisted commands through its exec runtime.", role, workflow)
+			noInput = "this run can run allowlisted commands through its exec runtime"
+		case d.viaSpawn && d.reason == reasonWrite:
 			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
 			noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
 		case d.viaSpawn:
 			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
 			noInput = "this run can spawn an agent whose answer is not grounded"
-		case d.write:
+		case d.reason == reasonWrite:
 			question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
 			noInput = "this run will write to your store, which cannot be undone"
 		}

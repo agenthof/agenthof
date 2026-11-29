@@ -488,6 +488,7 @@ func TestDecideConfirm(t *testing.T) {
 	wf := func(name, agent string) config.WorkflowDef {
 		return config.WorkflowDef{Name: name, Steps: []config.Step{{Name: "s", Agent: agent}}}
 	}
+	ex := config.ExecConfig{Runtime: "refexec", URL: "unix:///run/agenthof-exec/refexec.sock", Timeout: 30 * time.Second, Allow: []config.ExecEntry{{Exe: "cat"}}}
 	tgt := func(n string) config.SpawnTarget { return config.SpawnTarget{Role: "r-" + n, Workflow: n} }
 	leafWF := wf("leaf", "lead")
 
@@ -498,31 +499,38 @@ func TestDecideConfirm(t *testing.T) {
 		want   confirmDecision
 	}{
 		{"leaf-own grounded", []config.AgentDef{{Name: "lead", Grounding: "grounded"}}, []config.WorkflowDef{leafWF}, confirmDecision{}},
-		{"leaf-own ungrounded", []config.AgentDef{{Name: "lead"}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true}},
-		{"leaf-own write", []config.AgentDef{{Name: "lead", Grounding: "grounded", Tools: rw}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, write: true}},
+		{"leaf-own ungrounded", []config.AgentDef{{Name: "lead"}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonGrounding}},
+		{"leaf-own write", []config.AgentDef{{Name: "lead", Grounding: "grounded", Tools: rw}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonWrite}},
 		{"second step ungrounded",
 			[]config.AgentDef{{Name: "lead", Grounding: "grounded"}, {Name: "g2"}},
 			[]config.WorkflowDef{{Name: "leaf", Steps: []config.Step{{Name: "a", Agent: "lead"}, {Name: "b", Agent: "g2"}}}},
-			confirmDecision{confirm: true}},
+			confirmDecision{confirm: true, reason: reasonGrounding}},
 		{"spawned ungrounded child",
 			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid"}},
 			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
-			confirmDecision{confirm: true, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+			confirmDecision{confirm: true, reason: reasonGrounding, viaSpawn: true, role: "r-kid", workflow: "kid"}},
 		{"spawned writing child",
 			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Tools: rw}},
 			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
-			confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+			confirmDecision{confirm: true, reason: reasonWrite, viaSpawn: true, role: "r-kid", workflow: "kid"}},
 		{"transitive writer names the first hop",
 			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("mid")}}, {Name: "mid", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("deep")}}, {Name: "deep", Grounding: "grounded", Tools: rw}},
 			[]config.WorkflowDef{leafWF, wf("mid", "mid"), wf("deep", "deep")},
-			confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-mid", workflow: "mid"}},
+			confirmDecision{confirm: true, reason: reasonWrite, viaSpawn: true, role: "r-mid", workflow: "mid"}},
 		{"grounded-only cycle",
 			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("leaf")}}},
 			[]config.WorkflowDef{leafWF}, confirmDecision{}},
+		{"leaf-own exec", []config.AgentDef{{Name: "lead", Grounding: "grounded", Exec: ex}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonExec}},
+		{"spawned exec child",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Exec: ex}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, reason: reasonExec, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+		{"write outranks exec on one agent", []config.AgentDef{{Name: "lead", Grounding: "grounded", Tools: rw, Exec: ex}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonWrite}},
+		{"exec outranks ungrounded on one agent", []config.AgentDef{{Name: "lead", Exec: ex}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, reason: reasonExec}},
 		{"write outranks leaf-own grounding",
 			[]config.AgentDef{{Name: "lead", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Tools: rw}},
 			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
-			confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+			confirmDecision{confirm: true, reason: reasonWrite, viaSpawn: true, role: "r-kid", workflow: "kid"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -546,9 +554,28 @@ func TestDecideConfirm(t *testing.T) {
 				{Name: "ww", Grounding: "grounded", Tools: rw},
 			},
 			[]config.WorkflowDef{leafWF, wf("wa", "wa"), wf("ww", "ww")})
-		want := confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-ww", workflow: "ww"}
+		want := confirmDecision{confirm: true, reason: reasonWrite, viaSpawn: true, role: "r-ww", workflow: "ww"}
 		if got := decideConfirm(reg, "leaf"); got != want {
 			t.Fatalf("diamond %v: got %+v, want %+v", order, got, want)
+		}
+	}
+
+	// The same diamond with an exec agent: the direct hop is named in both orders.
+	for _, order := range [][]string{{"ea", "ee"}, {"ee", "ea"}} {
+		var spawns []config.SpawnTarget
+		for _, n := range order {
+			spawns = append(spawns, tgt(n))
+		}
+		reg := build(t,
+			[]config.AgentDef{
+				{Name: "lead", Grounding: "grounded", MaySpawn: spawns},
+				{Name: "ea", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("ee")}},
+				{Name: "ee", Grounding: "grounded", Exec: ex},
+			},
+			[]config.WorkflowDef{leafWF, wf("ea", "ea"), wf("ee", "ee")})
+		want := confirmDecision{confirm: true, reason: reasonExec, viaSpawn: true, role: "r-ee", workflow: "ee"}
+		if got := decideConfirm(reg, "leaf"); got != want {
+			t.Fatalf("exec diamond %v: got %+v, want %+v", order, got, want)
 		}
 	}
 
@@ -556,7 +583,7 @@ func TestDecideConfirm(t *testing.T) {
 	// is rejected by registry.Build, so the walk's own fail-closed branches for
 	// them are defensive and cannot be reached through a built registry.)
 	reg := build(t, []config.AgentDef{{Name: "lead", Grounding: "grounded"}}, []config.WorkflowDef{leafWF})
-	if got := decideConfirm(reg, "no-such-workflow"); got != (confirmDecision{confirm: true}) {
+	if got := decideConfirm(reg, "no-such-workflow"); got != (confirmDecision{confirm: true, reason: reasonGrounding}) {
 		t.Fatalf("unknown workflow must need confirmation: %+v", got)
 	}
 }
@@ -648,6 +675,75 @@ func TestConfirmSpawnClosedInputNamesTheReason(t *testing.T) {
 		if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), c.want) {
 			t.Fatalf("%s: closed input must refuse with the via-spawn reason: code=%d spawned=%q msg=%q", c.name, e.code, e.sp.role, e.msg.String())
 		}
+	}
+}
+
+const execWhy = "can run allowlisted commands through its exec runtime"
+
+func TestConfirmExecWording(t *testing.T) {
+	ex := config.ExecConfig{Runtime: "refexec", URL: "unix:///run/agenthof-exec/refexec.sock", Timeout: 30 * time.Second, Allow: []config.ExecEntry{{Exe: "cat"}}}
+	kid := config.AgentDef{Grounding: "grounded", Exec: ex}
+
+	// reachable child, interactive, declined
+	e := runSpawnPick(t, kid, true, "n\n")
+	m := e.msg.String()
+	if e.code != 1 || e.sp.role != "" || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, execWhy) || !strings.Contains(m, "not run") {
+		t.Fatalf("declined exec child prompt: code=%d spawned=%q msg=%q", e.code, e.sp.role, m)
+	}
+	// reachable child, non-interactive
+	e = runSpawnPick(t, kid, false, "")
+	m = e.msg.String()
+	if e.code != 1 || e.out.Len() != 0 || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, execWhy) || !strings.Contains(m, "re-run with --yes") {
+		t.Fatalf("non-terminal exec child refusal: code=%d msg=%q", e.code, m)
+	}
+	// reachable child, closed input
+	e = runSpawnPick(t, kid, true, "")
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "no confirmation available: this run can spawn an agent that "+execWhy+", so it needs --yes") {
+		t.Fatalf("closed-input exec child: code=%d msg=%q", e.code, e.msg.String())
+	}
+
+	// leaf-own: the leaf agent "chat" itself declares exec.
+	leafOwn := func(interactive bool, input string) *pickEnv {
+		cfg := askCfg()
+		for i := range cfg.Agents {
+			if cfg.Agents[i].Name == "chat" {
+				cfg.Agents[i].Grounding = "grounded"
+				cfg.Agents[i].Exec = ex
+			}
+		}
+		reg, errs := registry.Build(cfg)
+		if len(errs) > 0 {
+			t.Fatalf("registry: %v", errs)
+		}
+		store, err := artifact.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := &pickEnv{sp: &answerSpawner{store: store, answer: "x"}, store: store}
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		orch, _ := reg.Agent(orchestratorAgent)
+		gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(e.sp)
+		menu := projectMenu(orch, reg)
+		_, _, e.code = dispatchPick(context.Background(), pickRun{
+			spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
+			reg:   reg, menu: menu, admitted: menu,
+			prompt: "hello", store: store, interactive: interactive,
+			in: strings.NewReader(input), out: &e.out, msg: &e.msg, runID: "r-orch",
+			logger: logger, served: &e.served,
+		}, "dev", "generic-chat", true)
+		return e
+	}
+	e = leafOwn(true, "n\n")
+	if !strings.Contains(e.msg.String(), "Run dev/generic-chat? It "+execWhy+".") {
+		t.Fatalf("leaf-own exec prompt: %q", e.msg.String())
+	}
+	e = leafOwn(false, "")
+	if e.code != 1 || e.out.Len() != 0 || !strings.Contains(e.msg.String(), "dev/generic-chat "+execWhy+" and there is no terminal to confirm on; re-run with --yes") {
+		t.Fatalf("leaf-own exec non-interactive: code=%d msg=%q out=%q", e.code, e.msg.String(), e.out.String())
+	}
+	e = leafOwn(true, "")
+	if !strings.Contains(e.msg.String(), "no confirmation available: this run "+execWhy+", so it needs --yes") {
+		t.Fatalf("leaf-own exec closed input: %q", e.msg.String())
 	}
 }
 
