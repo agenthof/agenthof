@@ -66,7 +66,7 @@ receipt go to stderr, so a piped `ask … | …` carries the answer alone.
       │                       └─ answer read from the artifact store by digest: a pick, or null
       ▼
   6. Act on the pick       null / off-menu ──► print what I can do (succeed)
-      │                     on-menu, not grounded or can write (or can spawn an agent that is) ──► confirm (or --yes), else stop
+      │                     on-menu, not grounded, can write, or can run exec commands (or can spawn an agent that does) ──► confirm (or --yes), else stop
       │ confirmed
       ▼
   7. Run the agent         spawn the leaf as a governed child  ──►  read its answer from the store by digest
@@ -163,12 +163,18 @@ go-ahead before it runs the agent. The test covers the picked workflow's agents
 spawn runs under the same human's go-ahead, so it is read too. An agent is waved
 through only if its configuration declares
 [`grounding: grounded`](reference/config.md#grounding) (it answers from your
-data) **and** it holds no read-write tool grant. Any other grounding (`generated`,
-`mixed`, or unset), a read-write grant, or an agent or workflow the registry
-cannot find means `ask` confirms: the answer could be the model's own invention,
-or the run could change your store and a write cannot be taken back. A grounded
-leaf that can spawn an ungrounded or writing helper therefore still confirms.
-When both kinds of reason are present, the write is the one reported.
+data), it holds no read-write tool grant, **and** it declares no `exec:` grant.
+Any other grounding (`generated`, `mixed`, or unset), a read-write grant, a
+declared `exec:` grant, or an agent or workflow the registry cannot find means
+`ask` confirms: the answer could be the model's own invention, the run could
+change your store and a write cannot be taken back, or the agent can run
+allowlisted commands through its exec runtime. A grounded leaf that can spawn an
+ungrounded, writing, or exec-capable helper therefore still confirms.
+
+When more than one reason is present, the order is write, then exec, then
+grounding, and **only the single most serious reason is named** in the prompt.
+Confirming the run covers every capability it and its reachable spawn tree hold,
+not just the one the prompt names.
 
 `--yes` skips the question. Without it, on a terminal, `ask` asks `[y/N]` and
 runs only on an explicit yes; an interrupt ends the prompt as a decline rather
@@ -177,13 +183,17 @@ to your store; this cannot be undone"). When the reason is a reachable child
 rather than the chosen agent itself, the question names the first agent the
 chosen one can spawn on the path to that reason (not necessarily the deepest
 one): `Run role/workflow? It can spawn role/workflow, which can write to your store,
-directly or through an agent it spawns; this cannot be undone`, or `... which can
-give an ungrounded answer, directly or through an agent it spawns`. With no terminal to ask on and no
+directly or through an agent it spawns; this cannot be undone`, `... which can run
+allowlisted commands through its exec runtime, directly or through an agent it
+spawns`, or `... which can give an ungrounded answer, directly or through an agent
+it spawns`. When the chosen agent itself can run commands, the question reads
+`Run role/workflow? It can run allowlisted commands through its exec runtime.` With no terminal to ask on and no
 `--yes`, the pick is refused with a message telling you to re-run with `--yes` —
 consent is never assumed from a closed input. A terminal whose input is closed
 is refused the same way, and the message names the reason the question was
-asked: the write when the workflow (or a helper it can spawn) can write, the
-ungrounded answer otherwise.
+asked: the write when the workflow (or a helper it can spawn) can write, the exec
+capability when it (or a helper) can run allowlisted commands, the ungrounded
+answer otherwise.
 
 ## Running the agent, and reading the answer
 
@@ -345,9 +355,6 @@ plainly where it is claimed.
 - **The gate does not walk the classifier's own spawn tree.** The classifier runs
   before any confirmation, so what it can spawn is bounded by its own grants and
   the spawn gate, not by a prompt.
-- **The gate does not consider `exec:` grants.** An agent that can run a command
-  (directly or through an agent it can spawn) is not confirmed on that basis
-  today; only provenance and read-write tool grants trigger the question.
 - **Grounding is an operator's declaration, not a measurement.** The confirm
   gate trusts the agent's configured `grounding`, and the receipt shows it beside
   what the ledger observed. A retrieval note shows that a read-only tool call
