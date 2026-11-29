@@ -334,8 +334,11 @@ func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []flo
 			return nil, err
 		}
 		query["filter"] = map[string]any{"must": []any{map[string]any{
-			"key":            dateKey,
-			"datetime_range": map[string]any{"gte": filter.Date.From, "lte": filter.Date.To},
+			"key": dateKey,
+			// On a datetime-indexed field Qdrant takes the date bounds under "range"
+			// (inclusive gte/lte, date-only strings accepted); there is no
+			// "datetime_range" key in the REST body.
+			"range": map[string]any{"gte": filter.Date.From, "lte": filter.Date.To},
 		}}}
 	}
 	status, data, err := b.do(ctx, http.MethodPost, collectionPath(collection)+"/points/query", query)

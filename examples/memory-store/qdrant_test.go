@@ -494,11 +494,11 @@ func TestQdrantSearchAppliesDateFilter(t *testing.T) {
 	var body struct {
 		Filter struct {
 			Must []struct {
-				Key           string `json:"key"`
-				DatetimeRange *struct {
+				Key   string `json:"key"`
+				Range *struct {
 					Gte string `json:"gte"`
 					Lte string `json:"lte"`
-				} `json:"datetime_range"`
+				} `json:"range"`
 			} `json:"must"`
 		} `json:"filter"`
 		Params map[string]any `json:"params"`
@@ -507,8 +507,8 @@ func TestQdrantSearchAppliesDateFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := body.Filter.Must
-	if len(m) != 1 || m[0].Key != "metadata.date" || m[0].DatetimeRange == nil ||
-		m[0].DatetimeRange.Gte != "2026-01-01" || m[0].DatetimeRange.Lte != "2026-03-31" {
+	if len(m) != 1 || m[0].Key != "metadata.date" || m[0].Range == nil ||
+		m[0].Range.Gte != "2026-01-01" || m[0].Range.Lte != "2026-03-31" {
 		t.Fatalf("filter: %s", req.Body)
 	}
 	if body.Params["exact"] != true {

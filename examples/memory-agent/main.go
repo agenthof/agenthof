@@ -62,6 +62,8 @@ type searchOp struct {
 	Collection string    `json:"collection"`
 	Vector     []float64 `json:"vector"`
 	K          int       `json:"k"`
+	// Filter is passed to memory_search verbatim; the store validates it.
+	Filter json.RawMessage `json:"filter,omitempty"`
 }
 
 type script struct {
@@ -188,6 +190,9 @@ func runScript(ctx context.Context, proxyURL, runToken string, s script) (string
 	}
 	for _, q := range s.Searches {
 		args := map[string]any{"collection": q.Collection, "vector": q.Vector, "k": q.K}
+		if len(bytes.TrimSpace(q.Filter)) != 0 {
+			args["filter"] = q.Filter
+		}
 		var r searchResult
 		if err := call(ctx, sess, "memory_search", args, &r); err != nil {
 			return "", err
