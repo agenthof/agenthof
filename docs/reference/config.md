@@ -104,7 +104,9 @@ Two places read it, and they treat an empty value differently:
 - **The confirm gate in `agenthof ask`** treats empty as `generated`. `ask`
   confirms before running an agent that is not `grounded` (so `generated`,
   `mixed` and unset all confirm) **or** that holds a read-write tool grant, even
-  if it is `grounded`. On a write the prompt reads "It will write to your store;
+  if it is `grounded`. It also confirms when any agent the chosen one can reach
+  through `may_spawn` is ungrounded or can write; the prompt then names the
+  reachable child it can spawn. On a write the prompt reads "It will write to your store;
   this cannot be undone"; with no terminal and no `--yes` the run is refused with
   a message saying the same. See [the ask lifecycle](../lifecycle-ask.md#the-confirmation-gate).
 - **The `ask` receipt** reports an empty value as "no provenance declared", never

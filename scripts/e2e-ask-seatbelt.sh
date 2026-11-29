@@ -484,7 +484,7 @@ cat "$WORK/ask-gate.err"
 [ "$GATE_RC" -ne 0 ] || fail "ask of a leaf that can spawn a writer, without --yes, exited 0"
 [ -z "$GATE_OUT" ] || { echo "stdout: $GATE_OUT"; fail "a refused ask printed something on stdout"; }
 grep -q "picked spawn-leaf/spawn-leaf" "$WORK/ask-gate.err" || fail "the classifier did not pick spawn-leaf/spawn-leaf"
-grep -q "can spawn writer-kid/writer-wf, which will write to your store (this cannot be undone)" "$WORK/ask-gate.err" || fail "the refusal does not name the spawned writer and its write"
+grep -q "can spawn writer-kid/writer-wf, which can write to your store, directly or through an agent it spawns" "$WORK/ask-gate.err" || fail "the refusal does not name the spawned writer and its write"
 grep -q "re-run with --yes" "$WORK/ask-gate.err" || fail "the refusal does not say to re-run with --yes"
 python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused leaf ran"
 import json, sys
@@ -501,7 +501,7 @@ DECL_RC=$?
 set -e
 [ "$DECL_RC" -ne 0 ] || fail "a declined spawn-tree prompt exited 0"
 [ -z "$DECL_OUT" ] || fail "a declined ask printed something on stdout"
-grep -q "It can spawn writer-kid/writer-wf, which will write to your store; this cannot be undone" "$WORK/ask-decl.err" || { cat "$WORK/ask-decl.err"; fail "the prompt does not name the spawned writer"; }
+grep -q "It can spawn writer-kid/writer-wf, which can write to your store, directly or through an agent it spawns; this cannot be undone" "$WORK/ask-decl.err" || { cat "$WORK/ask-decl.err"; fail "the prompt does not name the spawned writer"; }
 grep -Eq "ask r-[0-9a-f]{16}: not run" "$WORK/ask-decl.err" || fail "the declined run does not say it did not run"
 [ "$(wc -l <"$WORK/provider.jsonl" | tr -d ' ')" = 1 ] || fail "the declined run reached the provider beyond the classifier"
 echo "confirm gate: a grounded read-only leaf that can spawn a writer is refused before it runs, naming the child — ok"

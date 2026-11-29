@@ -608,7 +608,7 @@ func TestConfirmNamesSpawnedChild(t *testing.T) {
 		want string
 	}{
 		{"write", writer, "write to your store"},
-		{"grounding", config.AgentDef{}, "not grounded"},
+		{"grounding", config.AgentDef{}, "ungrounded answer"},
 	} {
 		t.Run(c.name+" interactive", func(t *testing.T) {
 			e := runSpawnPick(t, c.kid, true, "n\n")
@@ -624,6 +624,30 @@ func TestConfirmNamesSpawnedChild(t *testing.T) {
 				t.Fatalf("non-terminal refusal must name the child and reason: code=%d msg=%q out=%q", e.code, m, e.out.String())
 			}
 		})
+	}
+}
+
+func TestConfirmSpawnPickProceedsOnYes(t *testing.T) {
+	e := runSpawnPick(t, config.AgentDef{}, true, "y\n")
+	if e.code != 0 || e.sp.role != "dev" {
+		t.Fatalf("an accepted via-spawn pick must run the leaf: code=%d spawned=%q msg=%q", e.code, e.sp.role, e.msg.String())
+	}
+}
+
+func TestConfirmSpawnClosedInputNamesTheReason(t *testing.T) {
+	writer := config.AgentDef{Grounding: "grounded", Tools: []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}}
+	for _, c := range []struct {
+		name string
+		kid  config.AgentDef
+		want string
+	}{
+		{"write", writer, "no confirmation available: this run can spawn an agent that writes to your store, which cannot be undone, so it needs --yes"},
+		{"grounding", config.AgentDef{}, "no confirmation available: this run can spawn an agent whose answer is not grounded, so it needs --yes"},
+	} {
+		e := runSpawnPick(t, c.kid, true, "")
+		if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), c.want) {
+			t.Fatalf("%s: closed input must refuse with the via-spawn reason: code=%d spawned=%q msg=%q", c.name, e.code, e.sp.role, e.msg.String())
+		}
 	}
 }
 

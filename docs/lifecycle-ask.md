@@ -176,8 +176,9 @@ than blocking. When the workflow can write, the question says so ("It will write
 to your store; this cannot be undone"). When the reason is a reachable child
 rather than the chosen agent itself, the question names the first agent the
 chosen one can spawn on the path to that reason (not necessarily the deepest
-one): `It can spawn role/workflow, which will write to your store; this cannot
-be undone`, or `... whose answer is not grounded`. With no terminal to ask on and no
+one): `Run role/workflow? It can spawn role/workflow, which can write to your store,
+directly or through an agent it spawns; this cannot be undone`, or `... which can
+give an ungrounded answer, directly or through an agent it spawns`. With no terminal to ask on and no
 `--yes`, the pick is refused with a message telling you to re-run with `--yes` —
 consent is never assumed from a closed input. A terminal whose input is closed
 is refused the same way, and the message names the reason the question was
@@ -341,6 +342,12 @@ plainly where it is claimed.
   an offered menu entry; anything else is recorded as misbehaviour with a fixed
   reason and treated as "nothing fits". The classifier never widens what can
   run.
+- **The gate does not walk the classifier's own spawn tree.** The classifier runs
+  before any confirmation, so what it can spawn is bounded by its own grants and
+  the spawn gate, not by a prompt.
+- **The gate does not consider `exec:` grants.** An agent that can run a command
+  (directly or through an agent it can spawn) is not confirmed on that basis
+  today; only provenance and read-write tool grants trigger the question.
 - **Grounding is an operator's declaration, not a measurement.** The confirm
   gate trusts the agent's configured `grounding`, and the receipt shows it beside
   what the ledger observed. A retrieval note shows that a read-only tool call

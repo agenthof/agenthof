@@ -643,8 +643,8 @@ type servedLeaf struct {
 }
 
 // dispatchPick acts on the classifier's pick: it must be one of the offered
-// menu entries, a pick that is ungrounded or holds a read-write tool grant is
-// confirmed, the leaf is spawned through the spawn gate, and its answer is
+// menu entries, a pick that is ungrounded, holds a read-write tool grant, or can reach
+// such an agent through may_spawn is confirmed, the leaf is spawned through the spawn gate, and its answer is
 // read from the store by digest and printed. A leaf run that was started is
 // recorded for the receipt whether or not it answered. It returns the run's
 // final status, reason and exit code.
@@ -678,9 +678,9 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			why := "is not grounded"
 			switch {
 			case d.viaSpawn && d.write:
-				why = "can spawn " + d.role + "/" + d.workflow + ", which will write to your store (this cannot be undone)"
+				why = "can spawn " + d.role + "/" + d.workflow + ", which can write to your store, directly or through an agent it spawns (this cannot be undone)"
 			case d.viaSpawn:
-				why = "can spawn " + d.role + "/" + d.workflow + ", which is not grounded"
+				why = "can spawn " + d.role + "/" + d.workflow + ", which can give an ungrounded answer, directly or through an agent it spawns"
 			case d.write:
 				why = "will write to your store (this cannot be undone)"
 			}
@@ -691,10 +691,10 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		noInput := "this answer is not grounded"
 		switch {
 		case d.viaSpawn && d.write:
-			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which will write to your store; this cannot be undone.", role, workflow, d.role, d.workflow)
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
 			noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
 		case d.viaSpawn:
-			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, whose answer is not grounded.", role, workflow, d.role, d.workflow)
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
 			noInput = "this run can spawn an agent whose answer is not grounded"
 		case d.write:
 			question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
