@@ -130,6 +130,13 @@ type searchResult struct {
 		ID    string  `json:"id"`
 		Score float64 `json:"score"`
 	} `json:"results"`
+	Count         int `json:"count"`
+	AppliedFilter *struct {
+		Date *struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+		} `json:"date"`
+	} `json:"applied_filter"`
 }
 
 // decodeStructured reads a tool result's structured content into out. The
@@ -196,6 +203,11 @@ func runScript(ctx context.Context, proxyURL, runToken string, s script) (string
 		var r searchResult
 		if err := call(ctx, sess, "memory_search", args, &r); err != nil {
 			return "", err
+		}
+		// The store echoes the filter it applied; surfacing it lets a run prove the
+		// echo survived the gateway hop.
+		if af := r.AppliedFilter; af != nil && af.Date != nil {
+			lines = append(lines, fmt.Sprintf("filter %s..%s count %d", af.Date.From, af.Date.To, r.Count))
 		}
 		for _, h := range r.Results {
 			lines = append(lines, fmt.Sprintf("hit %s %.4f", h.ID, h.Score))

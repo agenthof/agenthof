@@ -29,8 +29,8 @@
 # five.
 #
 # The date-range filter is proved on the same two legs, in a second collection of
-# six dated and undated notes: a filtered search returns exactly the in-window
-# notes (both bounds inclusive; before, after and undated notes absent) and the
+# seven dated and undated notes: a filtered search returns exactly the in-window
+# notes (both bounds inclusive; before, after, undated and empty-dated notes absent) and the
 # two backends return the same ids. A fresh process that never upserted runs the
 # filtered search against the pre-existing collection; on Qdrant that search is
 # what creates the datetime index, observed on the server.
@@ -408,9 +408,10 @@ PY
 	[ "$(grep -c '^hit ' "$art4")" = 5 ] || fail "$name: the store holds $(grep -c '^hit ' "$art4") records, want 5 (a refused write landed?)"
 	echo "$name: the refused write left no record (five records in the store) — ok"
 
-	# c3. date-range filter. A second collection holds six notes: three inside the
+	# c3. date-range filter. A second collection holds seven notes: three inside the
 	#     window 2026-03-01..2026-03-31 (one exactly on each bound, to prove both
-	#     are inclusive), one before it, one after it, and one with NO date. The
+	#     are inclusive), one before it, one after it, one with NO date, and one with an EMPTY date (the shape the
+	#     ingest agents write today). The
 	#     writer upserts them, then the bridge (and so the store process) is
 	#     RESTARTED and a filtered search runs from a fresh process that never
 	#     upserted — the pre-existing-collection path: on Qdrant the datetime
@@ -422,7 +423,8 @@ PY
 {"collection":"dated","id":"d-to","text":"on to","vector":[1,2,0,0],"metadata":{"date":"2026-03-31","k":"to"}},
 {"collection":"dated","id":"d-before","text":"before","vector":[1,3,0,0],"metadata":{"date":"2026-02-28","k":"before"}},
 {"collection":"dated","id":"d-after","text":"after","vector":[1,4,0,0],"metadata":{"date":"2026-04-01","k":"after"}},
-{"collection":"dated","id":"d-undated","text":"undated","vector":[1,5,0,0],"metadata":{"k":"undated"}}]'
+{"collection":"dated","id":"d-undated","text":"undated","vector":[1,5,0,0],"metadata":{"k":"undated"}},
+{"collection":"dated","id":"d-empty","text":"empty date","vector":[1,6,0,0],"metadata":{"date":"","k":"empty"}}]'
 	dated="$(printf '%s' "$dated" | tr -d '\n')"
 	dbefore="$(ls "$arts")"
 	local outd
@@ -431,18 +433,20 @@ PY
 		fail "$name: the dated upsert run failed"
 	}
 	echo "$outd"
+	printf '%s\n' "$outd" >"$ldir/run7.out"
 	grep -q "finished: succeeded" <<<"$outd" || fail "$name: the dated upsert run did not succeed"
 	dnew="$(comm -13 <(printf '%s\n' "$dbefore") <(ls "$arts"))"
 	[ "$(printf '%s\n' "$dnew" | grep -c .)" = 1 ] || fail "$name: want exactly one new artifact from the dated upsert"
 	dfile="$arts/$dnew"
-	[ "$(grep -Ec '^upserted [0-9a-f-]{36}$' "$dfile")" = 6 ] || fail "$name: want six 'upserted <uuid>' lines for the dated notes"
-	local dmid dfrom dto dbef daft dund
+	[ "$(grep -Ec '^upserted [0-9a-f-]{36}$' "$dfile")" = 7 ] || fail "$name: want seven 'upserted <uuid>' lines for the dated notes"
+	local dmid dfrom dto dbef daft dund dempty
 	dmid="$(sed -n '1s/^upserted //p' "$dfile")"
 	dfrom="$(sed -n '2s/^upserted //p' "$dfile")"
 	dto="$(sed -n '3s/^upserted //p' "$dfile")"
 	dbef="$(sed -n '4s/^upserted //p' "$dfile")"
 	daft="$(sed -n '5s/^upserted //p' "$dfile")"
 	dund="$(sed -n '6s/^upserted //p' "$dfile")"
+	dempty="$(sed -n '7s/^upserted //p' "$dfile")"
 	sed -n 's/^upserted //p' "$dfile" >"$BASE/$name.dated.upserted"
 	if [ "$name" = qdrant ]; then
 		# Nothing has searched with a filter yet, so no date index exists on the
@@ -459,20 +463,24 @@ PY
 	wait "$BRIDGE_PID" >/dev/null 2>&1 || true
 	start_bridge
 
-	# filtered_hits RUN-LABEL FILTER-JSON: a reader search of the dated collection
-	# with a filter; prints the artifact's hit ids (sorted) and leaves the run
-	# output in $FOUT.
+	# filtered_hits RUN-LABEL FILTER-JSON K: a reader search of the dated collection
+	# with a filter; prints the artifact's hit ids (sorted) on stdout. The run
+	# output goes to stderr and to $ldir/RUN-LABEL.out (for the credential scan),
+	# and the artifact is copied to $ldir/RUN-LABEL.art for the caller to inspect
+	# (the function runs in a command substitution, so no variable reaches the caller).
 	filtered_hits() {
-		local before new
+		local before new FOUT
 		before="$(ls "$arts")"
 		FOUT="$(run memory-reader "{\"searches\":[{\"collection\":\"dated\",\"vector\":$QUERY,\"k\":$3,\"filter\":$2}]}" 2>"$ldir/$1.err")" || {
 			cat "$ldir/$1.err" "$ldir/bridge.err" || true
 			fail "$name: the filtered search ($1) failed"
 		}
 		echo "$FOUT" >&2
+		printf '%s\n' "$FOUT" >"$ldir/$1.out"
 		grep -q "finished: succeeded" <<<"$FOUT" || fail "$name: the filtered search ($1) did not succeed"
 		new="$(comm -13 <(printf '%s\n' "$before") <(ls "$arts"))"
 		[ "$(printf '%s\n' "$new" | grep -c .)" = 1 ] || fail "$name: want exactly one new artifact from the filtered search ($1)"
+		cp "$arts/$new" "$ldir/$1.art"
 		grep '^hit ' "$arts/$new" | sed 's/^hit \([0-9a-f-]*\) .*/\1/' | sort || true
 	}
 	local window='{"date":{"from":"2026-03-01","to":"2026-03-31"}}' got want
@@ -481,19 +489,27 @@ PY
 	[ "$got" = "$want" ] || fail "$name: filtered window returned [${got//$'\n'/ }], want exactly mid, from-bound, to-bound [${want//$'\n'/ }]"
 	printf '%s\n' "$got" >"$dated_in"
 	# falsifier: out-of-window and undated notes are absent (named explicitly).
-	for gone in "$dbef" "$daft" "$dund"; do
-		if grep -qF "$gone" <<<"$got"; then fail "$name: a note outside the window (or undated) appeared under the filter: $gone"; fi
+	for gone in "$dbef" "$daft" "$dund" "$dempty"; do
+		if grep -qF "$gone" <<<"$got"; then fail "$name: a note outside the window (or undated, or empty-dated) appeared under the filter: $gone"; fi
 	done
-	echo "$name: filtered search: the three in-window notes (both bounds inclusive); before, after and undated absent — ok"
-	# the same search, unfiltered, DOES return all six, so the absences above are the filter's doing.
+	# the applied-filter echo crossed the gateway and bridge: the agent saw it in the
+	# structured result and wrote it into the artifact.
+	[ "$(grep -c '^filter ' "$ldir/run8.art")" = 1 ] || fail "$name: want exactly one applied-filter echo line in the filtered artifact"
+	grep -qx 'filter 2026-03-01..2026-03-31 count 3' "$ldir/run8.art" ||
+		fail "$name: the filtered search's artifact lacks the applied-filter echo 'filter 2026-03-01..2026-03-31 count 3'"
+	echo "$name: filtered search: the three in-window notes (both bounds inclusive); before, after, undated and empty-dated absent — ok"
+	# the same search, unfiltered, DOES return all seven, so the absences above are the filter's doing.
 	local unf unfnew unfbefore
 	unfbefore="$(ls "$arts")"
 	outd="$(run memory-reader "{\"searches\":[{\"collection\":\"dated\",\"vector\":$QUERY,\"k\":10}]}" 2>"$ldir/run9.err")" || fail "$name: the unfiltered dated search failed"
+	printf '%s\n' "$outd" >"$ldir/run9.out"
 	unfnew="$(comm -13 <(printf '%s\n' "$unfbefore") <(ls "$arts"))"
 	[ "$(printf '%s\n' "$unfnew" | grep -c .)" = 1 ] || fail "$name: want exactly one new artifact from the unfiltered dated search"
 	unf="$(grep '^hit ' "$arts/$unfnew" | sed 's/^hit \([0-9a-f-]*\) .*/\1/' | sort)"
-	[ "$unf" = "$(sort "$BASE/$name.dated.upserted")" ] || fail "$name: the unfiltered search did not return all six dated notes"
-	echo "$name: unfiltered search returns all six, so the filter is what excluded three — ok"
+	[ "$unf" = "$(sort "$BASE/$name.dated.upserted")" ] || fail "$name: the unfiltered search did not return all seven dated notes"
+	# control: with no filter there is no echo line.
+	if grep -q '^filter ' "$arts/$unfnew"; then fail "$name: the unfiltered search's artifact carries a filter echo"; fi
+	echo "$name: unfiltered search returns all seven, so the filter is what excluded four — ok"
 	if [ "$name" = qdrant ]; then
 		curl -fsS "$QDRANT_URL/collections/dated" >"$ldir/dated-after.json" || fail "qdrant: could not read the 'dated' collection after the search"
 		python3 - "$ldir/dated-after.json" <<'PY' || fail "qdrant: the filtered search did not create the datetime index on metadata.date"
@@ -512,7 +528,7 @@ PY
 	if printf '%s\n' "$out1" "$out2" "$out3" "$out4" "$out5" "$out6" | grep -qF -- "$MEMORY_TOKEN"; then
 		fail "$name: the credential value reached agenthof's output"
 	fi
-	if grep -rqF -- "$MEMORY_TOKEN" "$logs" "$arts" "$ctl" "$ldir/bridge.err" "$ldir/agent.err" "$ldir/run1.err" "$ldir/run3.err" "$ldir/run4.err" "$ldir/run5.err" "$ldir/run6.err" "$store"; then
+	if grep -rqF -- "$MEMORY_TOKEN" "$logs" "$arts" "$ctl" "$ldir/bridge.err" "$ldir/agent.err" "$ldir/run1.err" "$ldir/run3.err" "$ldir/run4.err" "$ldir/run5.err" "$ldir/run6.err" "$ldir/run7.err" "$ldir/run8.err" "$ldir/run9.err" "$ldir/run10.err" "$ldir/run7.out" "$ldir/run8.out" "$ldir/run9.out" "$ldir/run10.out" "$store"; then
 		fail "$name: the credential value reached a ledger, artifact, log, or the store"
 	fi
 	echo "$name: the credential value is in no ledger, artifact, or log — ok"
@@ -547,7 +563,7 @@ de = [l.strip() for l in open(sys.argv[5]) if l.strip()]
 dq = [l.strip() for l in open(sys.argv[6]) if l.strip()]
 due = [l.strip() for l in open(sys.argv[7]) if l.strip()]
 duq = [l.strip() for l in open(sys.argv[8]) if l.strip()]
-assert due == duq and len(due) == 6, "dated derived ids differ: %r vs %r" % (due, duq)
+assert due == duq and len(due) == 7, "dated derived ids differ: %r vs %r" % (due, duq)
 assert de == dq and len(de) == 3, "date-filtered ids differ: %r vs %r" % (de, dq)
 assert set(de) == set(due[:3]), "date-filtered ids are not the three in-window notes: %r" % de
 print("seam: embedded and Qdrant return the same date-filtered ids %s" % de)
