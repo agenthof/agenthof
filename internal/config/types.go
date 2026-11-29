@@ -39,7 +39,8 @@ type AgentDef struct {
 	// from governed sources), "generated" (free-form model output), or
 	// "mixed" (drawn from governed sources and model knowledge). Empty is
 	// treated as "generated" by the confirm gate only (NeedsConfirm: confirm
-	// when nothing is declared); the ask receipt reports an empty grounding
+	// when nothing is declared; an exec grant or a read-write tool grant
+	// confirms whatever the grounding); the ask receipt reports an empty grounding
 	// as no declaration, never as a declared "generated".
 	Grounding  string `yaml:"grounding,omitempty"`
 	SourceFile string `yaml:"-"`
@@ -47,10 +48,10 @@ type AgentDef struct {
 
 // NeedsConfirm reports whether an answer from this agent warrants a human
 // confirmation: true unless the agent is declared "grounded", and always true
-// when it holds a read-write tool grant (a write is not reversible). An unset
-// grounding confirms.
+// when it holds a read-write tool grant (a write is not reversible) or declares
+// an exec grant (it can run allowlisted commands). An unset grounding confirms.
 func (a AgentDef) NeedsConfirm() bool {
-	return a.Grounding != "grounded" || a.HoldsReadWriteToolGrant()
+	return a.Grounding != "grounded" || a.HoldsReadWriteToolGrant() || a.Exec.Declared()
 }
 
 // HoldsReadWriteToolGrant reports whether any tool grant is mode read-write.

@@ -650,6 +650,16 @@ func TestNeedsConfirmWriteGrant(t *testing.T) {
 	}
 }
 
+func TestNeedsConfirmExec(t *testing.T) {
+	ex := ExecConfig{Runtime: "refexec", URL: "unix:///run/x.sock", Timeout: time.Second, Allow: []ExecEntry{{Exe: "cat"}}}
+	if !(AgentDef{Grounding: "grounded", Exec: ex}).NeedsConfirm() {
+		t.Error("a grounded agent with an exec grant must need confirmation")
+	}
+	if (AgentDef{Grounding: "grounded"}).NeedsConfirm() {
+		t.Error("a grounded agent with no tools and no exec must not need confirmation")
+	}
+}
+
 // TestGatewayConfigRejectsDefaultsKey: the retired gateway default-model key
 // is rejected by name at decode, whatever it holds, with the replacement
 // stated. yaml.v3 would otherwise drop an unknown key silently and the

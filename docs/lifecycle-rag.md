@@ -125,8 +125,9 @@ there is no rollback.
 The memory store's upsert tool is a write, so the agent holds a **read-write**
 tool grant. The confirmation gate in
 [`lifecycle-ask.md`](lifecycle-ask.md#the-confirmation-gate) waves an agent
-through only when it is `grounded` and holds no read-write grant; `rag-ingest`
-fails both tests. On a terminal, `ask` asks `[y/N]` and tells you the run will
+through only when it is `grounded`, holds no read-write grant, and declares no
+`exec:` grant (checked across everything it can reach through `may_spawn`);
+`rag-ingest` fails the grounding and read-write tests. On a terminal, `ask` asks `[y/N]` and tells you the run will
 write to your store and that this cannot be undone. `--yes` runs it
 non-interactively. With no terminal and no `--yes`, the pick is refused with a
 message saying so, because consent is never assumed from a closed input.
