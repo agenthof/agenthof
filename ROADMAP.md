@@ -227,8 +227,10 @@ The governed core is real and runnable today:
   install an agent you do not have to trust. The hub's first retrieval agents
   put this to work: one indexes your meeting notes into a governed memory store,
   and two answer questions from them — strictly from the notes, or from the notes
-  plus the model's own knowledge — with the write confirmed before it runs and
-  the receipt showing whether retrieval was observed behind the answer.
+  plus the model's own knowledge. A time phrase in the question ("last week",
+  "since October") narrows the search to that date range, and every answer
+  discloses the window it searched; the write is confirmed before it runs, and
+  the receipt shows whether retrieval was observed behind the answer.
   The same ceremony also brings an **operator-vetted local MCP tool resource**
   under governance (`agenthof enroll mcp`), with no signed card: it discloses
   the exact command, environment variable names, egress and read-only tools,
