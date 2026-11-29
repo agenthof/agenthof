@@ -66,7 +66,7 @@ receipt go to stderr, so a piped `ask … | …` carries the answer alone.
       │                       └─ answer read from the artifact store by digest: a pick, or null
       ▼
   6. Act on the pick       null / off-menu ──► print what I can do (succeed)
-      │                     on-menu, not grounded or can write ──► confirm (or --yes), else stop
+      │                     on-menu, not grounded or can write (or can spawn an agent that is) ──► confirm (or --yes), else stop
       │ confirmed
       ▼
   7. Run the agent         spawn the leaf as a governed child  ──►  read its answer from the store by digest
@@ -158,22 +158,32 @@ reason — never the classifier's own words — and treated as "nothing fits".
 ## The confirmation gate
 
 When the pick is on the menu, `ask` decides whether the run needs a human's
-go-ahead before it runs the agent. The test is the picked workflow's agents. An
-agent is waved through only if its configuration declares
+go-ahead before it runs the agent. The test covers the picked workflow's agents
+**and every agent they can reach through `may_spawn`**: a helper the leaf may
+spawn runs under the same human's go-ahead, so it is read too. An agent is waved
+through only if its configuration declares
 [`grounding: grounded`](reference/config.md#grounding) (it answers from your
 data) **and** it holds no read-write tool grant. Any other grounding (`generated`,
-`mixed`, or unset), a read-write grant, or an agent the registry cannot find
-means `ask` confirms: the answer could be the model's own invention, or the run
-could change your store and a write cannot be taken back.
+`mixed`, or unset), a read-write grant, or an agent or workflow the registry
+cannot find means `ask` confirms: the answer could be the model's own invention,
+or the run could change your store and a write cannot be taken back. A grounded
+leaf that can spawn an ungrounded or writing helper therefore still confirms.
+When both kinds of reason are present, the write is the one reported.
 
 `--yes` skips the question. Without it, on a terminal, `ask` asks `[y/N]` and
 runs only on an explicit yes; an interrupt ends the prompt as a decline rather
 than blocking. When the workflow can write, the question says so ("It will write
-to your store; this cannot be undone"). With no terminal to ask on and no
+to your store; this cannot be undone"). When the reason is a reachable child
+rather than the chosen agent itself, the question names the first agent the
+chosen one can spawn on the path to that reason (not necessarily the deepest
+one): `Run role/workflow? It can spawn role/workflow, which can write to your store,
+directly or through an agent it spawns; this cannot be undone`, or `... which can
+give an ungrounded answer, directly or through an agent it spawns`. With no terminal to ask on and no
 `--yes`, the pick is refused with a message telling you to re-run with `--yes` —
 consent is never assumed from a closed input. A terminal whose input is closed
 is refused the same way, and the message names the reason the question was
-asked: the write when the workflow can write, the ungrounded answer otherwise.
+asked: the write when the workflow (or a helper it can spawn) can write, the
+ungrounded answer otherwise.
 
 ## Running the agent, and reading the answer
 
@@ -332,6 +342,12 @@ plainly where it is claimed.
   an offered menu entry; anything else is recorded as misbehaviour with a fixed
   reason and treated as "nothing fits". The classifier never widens what can
   run.
+- **The gate does not walk the classifier's own spawn tree.** The classifier runs
+  before any confirmation, so what it can spawn is bounded by its own grants and
+  the spawn gate, not by a prompt.
+- **The gate does not consider `exec:` grants.** An agent that can run a command
+  (directly or through an agent it can spawn) is not confirmed on that basis
+  today; only provenance and read-write tool grants trigger the question.
 - **Grounding is an operator's declaration, not a measurement.** The confirm
   gate trusts the agent's configured `grounding`, and the receipt shows it beside
   what the ledger observed. A retrieval note shows that a read-only tool call

@@ -530,37 +530,86 @@ func confirm(ctx context.Context, w io.Writer, r io.Reader, yes bool, prompt, wh
 	return false, nil
 }
 
-// writesInWorkflow reports whether any step agent of the workflow holds a
-// read-write tool grant, i.e. running it can write to the user's store.
-func writesInWorkflow(reg *registry.Registry, workflow string) bool {
-	wf, ok := reg.Workflow(workflow)
-	if !ok {
-		return false
-	}
-	for _, st := range wf.Steps {
-		if a, ok := reg.Agent(st.Agent); ok && a.HoldsReadWriteToolGrant() {
-			return true
-		}
-	}
-	return false
+// confirmDecision is the result of walking a leaf workflow's reachable
+// spawn tree for the confirm gate.
+type confirmDecision struct {
+	confirm  bool   // the run must be confirmed
+	write    bool   // the named reason is an irreversible write (write wording)
+	viaSpawn bool   // the named reason is a spawned child, not a leaf-own step
+	role     string // viaSpawn only: first-hop spawn-target role to name
+	workflow string // viaSpawn only: first-hop spawn-target workflow to name
 }
 
-// needsConfirm reports whether the workflow must be confirmed before it runs:
-// one of its step agents is not declared grounded, or holds a read-write tool
-// grant (running it can write to the user's store). An agent it cannot find
-// counts as needing confirmation.
-func needsConfirm(reg *registry.Registry, workflow string) bool {
+// decideConfirm walks the leaf workflow's own steps and everything they may
+// spawn, transitively, and decides whether the run must be confirmed: some
+// reachable agent holds a read-write tool grant (a write) or is not declared
+// grounded. A write outranks a grounding reason; each reason names the nearest
+// trigger and, for a spawned one, the first direct spawn target on its path.
+// A missing workflow or agent fails closed as a grounding reason. The two
+// fail-closed branches inside the walk (a missing agent, a missing spawn-target
+// workflow) are defensive: registry.Validate rejects both today, so a built
+// registry cannot reach them, and they stay as a fail-safe for the consent gate
+// (do not delete them as dead code). The walk is keyed by agent, so a cycle or
+// a diamond is visited once.
+func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 	wf, ok := reg.Workflow(workflow)
 	if !ok || len(wf.Steps) == 0 {
-		return true
+		return confirmDecision{confirm: true}
 	}
+	type frame struct{ agent, hopRole, hopWF string } // hop empty => leaf-own
+	var queue []frame
 	for _, st := range wf.Steps {
-		a, ok := reg.Agent(st.Agent)
-		if !ok || a.NeedsConfirm() {
-			return true
+		queue = append(queue, frame{agent: st.Agent})
+	}
+	visited := map[string]bool{}
+	var firstWrite, firstGround *confirmDecision
+	record := func(dst **confirmDecision, write bool, f frame) {
+		if *dst != nil {
+			return
+		}
+		d := confirmDecision{confirm: true, write: write, viaSpawn: f.hopWF != "", role: f.hopRole, workflow: f.hopWF}
+		*dst = &d
+	}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		if visited[f.agent] {
+			continue
+		}
+		visited[f.agent] = true
+		a, ok := reg.Agent(f.agent)
+		if !ok {
+			record(&firstGround, false, f) // fail closed
+			continue
+		}
+		if a.HoldsReadWriteToolGrant() {
+			record(&firstWrite, true, f)
+		} else if a.NeedsConfirm() {
+			record(&firstGround, false, f)
+		}
+		for _, t := range a.MaySpawn {
+			hopR, hopW := f.hopRole, f.hopWF
+			if hopW == "" { // first direct hop from the leaf
+				hopR, hopW = t.Role, t.Workflow
+			}
+			cwf, ok := reg.Workflow(t.Workflow)
+			if !ok {
+				record(&firstGround, false, frame{hopRole: hopR, hopWF: hopW}) // fail closed
+				continue
+			}
+			for _, st := range cwf.Steps {
+				queue = append(queue, frame{agent: st.Agent, hopRole: hopR, hopWF: hopW})
+			}
 		}
 	}
-	return false
+	switch {
+	case firstWrite != nil:
+		return *firstWrite
+	case firstGround != nil:
+		return *firstGround
+	default:
+		return confirmDecision{}
+	}
 }
 
 // pickRun is everything dispatchPick needs: the spawn path, the offered and
@@ -594,8 +643,8 @@ type servedLeaf struct {
 }
 
 // dispatchPick acts on the classifier's pick: it must be one of the offered
-// menu entries, a pick that is ungrounded or holds a read-write tool grant is
-// confirmed, the leaf is spawned through the spawn gate, and its answer is
+// menu entries, a pick that is ungrounded, holds a read-write tool grant, or can reach
+// such an agent through may_spawn is confirmed, the leaf is spawned through the spawn gate, and its answer is
 // read from the store by digest and printed. A leaf run that was started is
 // recorded for the receipt whether or not it answered. It returns the run's
 // final status, reason and exit code.
@@ -620,11 +669,19 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		return "succeeded", "", 0
 	}
 	_, _ = fmt.Fprintf(p.msg, "ask %s: picked %s/%s\n", p.runID, role, workflow)
-	if !p.yes && needsConfirm(p.reg, workflow) {
-		writes := writesInWorkflow(p.reg, workflow)
+	var d confirmDecision
+	if !p.yes {
+		d = decideConfirm(p.reg, workflow)
+	}
+	if d.confirm {
 		if !p.interactive {
 			why := "is not grounded"
-			if writes {
+			switch {
+			case d.viaSpawn && d.write:
+				why = "can spawn " + d.role + "/" + d.workflow + ", which can write to your store, directly or through an agent it spawns (this cannot be undone)"
+			case d.viaSpawn:
+				why = "can spawn " + d.role + "/" + d.workflow + ", which can give an ungrounded answer, directly or through an agent it spawns"
+			case d.write:
 				why = "will write to your store (this cannot be undone)"
 			}
 			_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --yes\n", p.runID, role, workflow, why)
@@ -632,7 +689,14 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		}
 		question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
 		noInput := "this answer is not grounded"
-		if writes {
+		switch {
+		case d.viaSpawn && d.write:
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
+			noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
+		case d.viaSpawn:
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
+			noInput = "this run can spawn an agent whose answer is not grounded"
+		case d.write:
 			question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
 			noInput = "this run will write to your store, which cannot be undone"
 		}

@@ -455,26 +455,220 @@ func TestEmptyOrMissingAnswer(t *testing.T) {
 	}
 }
 
-func TestNeedsConfirmAnyStepOrUnknown(t *testing.T) {
+var memoryTools = map[string]config.ToolResource{
+	"memory": {Kind: "mcp", URL: "https://mcp.example.com/", CredentialSource: "static_env", TokenEnv: "T", ReadOnlyTools: []string{"memory_search"}},
+}
+
+func TestDecideConfirm(t *testing.T) {
+	rw := []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
+	// build makes a registry from agents and workflows; each workflow "n" is
+	// owned by a role "r-n".
+	build := func(t *testing.T, agents []config.AgentDef, wfs []config.WorkflowDef) *registry.Registry {
+		t.Helper()
+		cfg := config.Config{Gateway: config.GatewayConfig{
+			Spawn:           config.SpawnPolicy{MaxDepth: 4, MaxParallel: 2, MaxTotalSpawns: 8},
+			SpawnSupervisor: "unix:///run/agenthof-spawn/refspawn.sock",
+			Tools:           memoryTools,
+		}}
+		for _, a := range agents {
+			a.Endpoint, a.SourceFile = "https://x", "a/"+a.Name+".yaml"
+			cfg.Agents = append(cfg.Agents, a)
+		}
+		for _, w := range wfs {
+			w.SourceFile = "w/" + w.Name + ".yaml"
+			cfg.Workflows = append(cfg.Workflows, w)
+			cfg.Roles = append(cfg.Roles, config.RoleDef{Name: "r-" + w.Name, Workflows: []string{w.Name}, AllowedGroups: []string{"*"}, SourceFile: "r/" + w.Name + ".yaml"})
+		}
+		reg, errs := registry.Build(cfg)
+		if len(errs) > 0 {
+			t.Fatalf("registry: %v", errs)
+		}
+		return reg
+	}
+	wf := func(name, agent string) config.WorkflowDef {
+		return config.WorkflowDef{Name: name, Steps: []config.Step{{Name: "s", Agent: agent}}}
+	}
+	tgt := func(n string) config.SpawnTarget { return config.SpawnTarget{Role: "r-" + n, Workflow: n} }
+	leafWF := wf("leaf", "lead")
+
+	cases := []struct {
+		name   string
+		agents []config.AgentDef
+		wfs    []config.WorkflowDef
+		want   confirmDecision
+	}{
+		{"leaf-own grounded", []config.AgentDef{{Name: "lead", Grounding: "grounded"}}, []config.WorkflowDef{leafWF}, confirmDecision{}},
+		{"leaf-own ungrounded", []config.AgentDef{{Name: "lead"}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true}},
+		{"leaf-own write", []config.AgentDef{{Name: "lead", Grounding: "grounded", Tools: rw}}, []config.WorkflowDef{leafWF}, confirmDecision{confirm: true, write: true}},
+		{"second step ungrounded",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded"}, {Name: "g2"}},
+			[]config.WorkflowDef{{Name: "leaf", Steps: []config.Step{{Name: "a", Agent: "lead"}, {Name: "b", Agent: "g2"}}}},
+			confirmDecision{confirm: true}},
+		{"spawned ungrounded child",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid"}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+		{"spawned writing child",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Tools: rw}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+		{"transitive writer names the first hop",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("mid")}}, {Name: "mid", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("deep")}}, {Name: "deep", Grounding: "grounded", Tools: rw}},
+			[]config.WorkflowDef{leafWF, wf("mid", "mid"), wf("deep", "deep")},
+			confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-mid", workflow: "mid"}},
+		{"grounded-only cycle",
+			[]config.AgentDef{{Name: "lead", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("leaf")}}},
+			[]config.WorkflowDef{leafWF}, confirmDecision{}},
+		{"write outranks leaf-own grounding",
+			[]config.AgentDef{{Name: "lead", MaySpawn: []config.SpawnTarget{tgt("kid")}}, {Name: "kid", Grounding: "grounded", Tools: rw}},
+			[]config.WorkflowDef{leafWF, wf("kid", "kid")},
+			confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-kid", workflow: "kid"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := decideConfirm(build(t, c.agents, c.wfs), "leaf"); got != c.want {
+				t.Fatalf("got %+v, want %+v", got, c.want)
+			}
+		})
+	}
+
+	// A diamond: the writer is reachable directly and through another child.
+	// The direct hop is named whatever order the leaf lists its targets in.
+	for _, order := range [][]string{{"wa", "ww"}, {"ww", "wa"}} {
+		var spawns []config.SpawnTarget
+		for _, n := range order {
+			spawns = append(spawns, tgt(n))
+		}
+		reg := build(t,
+			[]config.AgentDef{
+				{Name: "lead", Grounding: "grounded", MaySpawn: spawns},
+				{Name: "wa", Grounding: "grounded", MaySpawn: []config.SpawnTarget{tgt("ww")}},
+				{Name: "ww", Grounding: "grounded", Tools: rw},
+			},
+			[]config.WorkflowDef{leafWF, wf("wa", "wa"), wf("ww", "ww")})
+		want := confirmDecision{confirm: true, write: true, viaSpawn: true, role: "r-ww", workflow: "ww"}
+		if got := decideConfirm(reg, "leaf"); got != want {
+			t.Fatalf("diamond %v: got %+v, want %+v", order, got, want)
+		}
+	}
+
+	// An unknown workflow fails closed. (A dangling spawn target or step agent
+	// is rejected by registry.Build, so the walk's own fail-closed branches for
+	// them are defensive and cannot be reached through a built registry.)
+	reg := build(t, []config.AgentDef{{Name: "lead", Grounding: "grounded"}}, []config.WorkflowDef{leafWF})
+	if got := decideConfirm(reg, "no-such-workflow"); got != (confirmDecision{confirm: true}) {
+		t.Fatalf("unknown workflow must need confirmation: %+v", got)
+	}
+}
+
+// runSpawnPick dispatches dev/generic-chat, whose agent "chat" is grounded and
+// read-only but may spawn the agent kid through kidrole/kid-wf.
+func runSpawnPick(t *testing.T, kid config.AgentDef, interactive bool, input string) *pickEnv {
+	t.Helper()
 	cfg := askCfg()
-	cfg.Agents = append(cfg.Agents,
-		config.AgentDef{Name: "g1", Endpoint: "https://x", Grounding: "grounded", SourceFile: "a/g1.yaml"},
-		config.AgentDef{Name: "g2", Endpoint: "https://x", Grounding: "generated", SourceFile: "a/g2.yaml"})
-	cfg.Workflows = append(cfg.Workflows,
-		config.WorkflowDef{Name: "two-step", SourceFile: "w/two.yaml", Steps: []config.Step{{Name: "a", Agent: "g1"}, {Name: "b", Agent: "g2"}}},
-		config.WorkflowDef{Name: "all-grounded", SourceFile: "w/ag.yaml", Steps: []config.Step{{Name: "a", Agent: "g1"}}})
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "chat" {
+			cfg.Agents[i].Grounding = "grounded"
+			cfg.Agents[i].MaySpawn = []config.SpawnTarget{{Role: "kidrole", Workflow: "kid-wf"}}
+		}
+	}
+	kid.Name, kid.Endpoint, kid.SourceFile = "kid", "https://x", "a/kid.yaml"
+	cfg.Agents = append(cfg.Agents, kid)
+	cfg.Workflows = append(cfg.Workflows, config.WorkflowDef{Name: "kid-wf", SourceFile: "w/kid.yaml", Steps: []config.Step{{Name: "s", Agent: "kid"}}})
+	cfg.Roles = append(cfg.Roles, config.RoleDef{Name: "kidrole", Workflows: []string{"kid-wf"}, AllowedGroups: []string{"*"}, SourceFile: "r/kid.yaml"})
+	cfg.Gateway.Tools = memoryTools
 	reg, errs := registry.Build(cfg)
 	if len(errs) > 0 {
 		t.Fatalf("registry: %v", errs)
 	}
-	if !needsConfirm(reg, "two-step") {
-		t.Fatal("a workflow whose second agent is ungrounded must need confirmation")
+	store, err := artifact.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if needsConfirm(reg, "all-grounded") {
-		t.Fatal("an all-grounded workflow must not need confirmation")
+	e := &pickEnv{sp: &answerSpawner{store: store, answer: "x"}, store: store}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	orch, _ := reg.Agent(orchestratorAgent)
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(e.sp)
+	menu := projectMenu(orch, reg)
+	_, _, e.code = dispatchPick(context.Background(), pickRun{
+		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
+		reg:   reg, menu: menu, admitted: menu,
+		prompt: "hello", store: store, interactive: interactive,
+		in: strings.NewReader(input), out: &e.out, msg: &e.msg, runID: "r-orch",
+		logger: logger, served: &e.served,
+	}, "dev", "generic-chat", true)
+	return e
+}
+
+func TestConfirmNamesSpawnedChild(t *testing.T) {
+	writer := config.AgentDef{Grounding: "grounded", Tools: []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}}
+	for _, c := range []struct {
+		name string
+		kid  config.AgentDef
+		want string
+	}{
+		{"write", writer, "write to your store"},
+		{"grounding", config.AgentDef{}, "ungrounded answer"},
+	} {
+		t.Run(c.name+" interactive", func(t *testing.T) {
+			e := runSpawnPick(t, c.kid, true, "n\n")
+			m := e.msg.String()
+			if e.code != 1 || e.sp.role != "" || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, c.want) || !strings.Contains(m, "not run") {
+				t.Fatalf("declined prompt must name the child and reason: code=%d spawned=%q msg=%q", e.code, e.sp.role, m)
+			}
+		})
+		t.Run(c.name+" non-interactive", func(t *testing.T) {
+			e := runSpawnPick(t, c.kid, false, "")
+			m := e.msg.String()
+			if e.code != 1 || e.sp.role != "" || e.out.Len() != 0 || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, c.want) || !strings.Contains(m, "re-run with --yes") {
+				t.Fatalf("non-terminal refusal must name the child and reason: code=%d msg=%q out=%q", e.code, m, e.out.String())
+			}
+		})
 	}
-	if !needsConfirm(reg, "no-such-workflow") {
-		t.Fatal("an unknown workflow must need confirmation")
+}
+
+func TestConfirmSpawnPickProceedsOnYes(t *testing.T) {
+	e := runSpawnPick(t, config.AgentDef{}, true, "y\n")
+	if e.code != 0 || e.sp.role != "dev" {
+		t.Fatalf("an accepted via-spawn pick must run the leaf: code=%d spawned=%q msg=%q", e.code, e.sp.role, e.msg.String())
+	}
+}
+
+func TestConfirmSpawnClosedInputNamesTheReason(t *testing.T) {
+	writer := config.AgentDef{Grounding: "grounded", Tools: []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}}
+	for _, c := range []struct {
+		name string
+		kid  config.AgentDef
+		want string
+	}{
+		{"write", writer, "no confirmation available: this run can spawn an agent that writes to your store, which cannot be undone, so it needs --yes"},
+		{"grounding", config.AgentDef{}, "no confirmation available: this run can spawn an agent whose answer is not grounded, so it needs --yes"},
+	} {
+		e := runSpawnPick(t, c.kid, true, "")
+		if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), c.want) {
+			t.Fatalf("%s: closed input must refuse with the via-spawn reason: code=%d spawned=%q msg=%q", c.name, e.code, e.sp.role, e.msg.String())
+		}
+	}
+}
+
+func TestConfirmLeafOwnWordingUnchanged(t *testing.T) {
+	e0 := runPick(t, "generated", "dev", "generic-chat", true, false, false, "", "x")
+	if !strings.Contains(e0.msg.String(), "dev/generic-chat is not grounded and there is no terminal to confirm on; re-run with --yes") {
+		t.Fatalf("leaf-own non-interactive grounding sentence changed: %q", e0.msg.String())
+	}
+	wtools := []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
+	e0 = runPickTools(t, "grounded", wtools, "dev", "generic-chat", true, false, false, "", "x")
+	if !strings.Contains(e0.msg.String(), "dev/generic-chat will write to your store (this cannot be undone) and there is no terminal to confirm on; re-run with --yes") {
+		t.Fatalf("leaf-own non-interactive write sentence changed: %q", e0.msg.String())
+	}
+	e := runPick(t, "generated", "dev", "generic-chat", true, false, true, "n\n", "x")
+	if !strings.Contains(e.msg.String(), "Run dev/generic-chat? Its answer is not grounded.") {
+		t.Fatalf("leaf-own grounding prompt changed: %q", e.msg.String())
+	}
+	tools := []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
+	e = runPickTools(t, "grounded", tools, "dev", "generic-chat", true, false, true, "n\n", "x")
+	if !strings.Contains(e.msg.String(), "Run dev/generic-chat? It will write to your store; this cannot be undone.") {
+		t.Fatalf("leaf-own write prompt changed: %q", e.msg.String())
 	}
 }
 

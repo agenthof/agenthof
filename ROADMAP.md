@@ -243,7 +243,7 @@ The governed core is real and runnable today:
   request, and runs the chosen one as a spawned child in its own compartment. It
   routes only to the orchestrator's `may_spawn` list — re-checked at the spawn
   gate, so the classifier cannot widen what runs — and runs an answer that is
-  not grounded, or that can write to your store, only after a human confirms (or
+  not grounded, or that can write to your store — directly or through an agent it can spawn — only after a human confirms (or
   `--yes`). The answer comes back read from the artifact store by digest, never
   riding a ledger, and is printed with a receipt that separates what is enforced
   by construction — the invoker, each child's containment tier and door calls
