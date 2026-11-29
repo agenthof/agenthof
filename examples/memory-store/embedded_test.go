@@ -267,3 +267,69 @@ func TestEmbeddedTwoProcessConcurrentUpsert(t *testing.T) {
 		t.Fatalf("lost updates: want %d records, got %d", 2*helperPerProc, n)
 	}
 }
+
+// seedDated stores five records whose similarity to {1,0} falls with the
+// order listed; the two best scorers (undated, empty-dated) are out of any range.
+func seedDated(t *testing.T) *embeddedBackend {
+	t.Helper()
+	be, _ := newTestBackend(t, 100)
+	for _, r := range []struct {
+		id   string
+		vec  []float32
+		meta string
+	}{
+		{"nodate", []float32{1, 0}, `{"source":"x"}`},
+		{"empty", []float32{1, 0.01}, `{"date":""}`},
+		{"d1", []float32{1, 1}, `{"date":"2026-10-01"}`},
+		{"d2", []float32{1, 2}, `{"date":"2026-10-15"}`},
+		{"d3", []float32{1, 3}, `{"date":"2026-10-31"}`},
+	} {
+		if err := be.Upsert(bg, "m", r.id, "", r.vec, r.id, json.RawMessage(r.meta)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return be
+}
+
+func hitIDs(hits []Hit) []string {
+	ids := make([]string, len(hits))
+	for i, h := range hits {
+		ids[i] = h.ID
+	}
+	return ids
+}
+
+func TestEmbeddedFilterInclusive(t *testing.T) {
+	be := seedDated(t)
+	f := &searchFilter{Date: &dateRange{From: "2026-10-01", To: "2026-10-31"}}
+	hits, err := be.Search(bg, "m", []float32{1, 0}, 10, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(hitIDs(hits)); got != "[d1 d2 d3]" {
+		t.Fatalf("ids = %s, want [d1 d2 d3] (bounds inclusive, undated and empty-dated excluded)", got)
+	}
+}
+
+func TestEmbeddedFilterThenTopK(t *testing.T) {
+	be := seedDated(t)
+	f := &searchFilter{Date: &dateRange{From: "2026-10-01", To: "2026-10-31"}}
+	hits, err := be.Search(bg, "m", []float32{1, 0}, 1, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(hitIDs(hits)); got != "[d1]" {
+		t.Fatalf("ids = %s, want [d1] (top in-range record, filter before top-k)", got)
+	}
+}
+
+func TestEmbeddedNoFilterUnchanged(t *testing.T) {
+	be := seedDated(t)
+	hits, err := be.Search(bg, "m", []float32{1, 0}, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(hitIDs(hits)); got != "[nodate empty d1 d2 d3]" {
+		t.Fatalf("ids = %s, want all five including undated", got)
+	}
+}

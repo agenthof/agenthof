@@ -213,7 +213,7 @@ func (b *embeddedBackend) Upsert(ctx context.Context, collection, id, callerID s
 	return b.save(s)
 }
 
-func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []float32, k int, _ *searchFilter) ([]Hit, error) { // TODO(Task 2/3): apply filter
+func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []float32, k int, filter *searchFilter) ([]Hit, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ErrBackendUnavailable
 	}
@@ -236,6 +236,9 @@ func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []f
 	}
 	hits := make([]Hit, 0, len(c.Records))
 	for _, r := range c.Records {
+		if filter != nil && !inDateRange(r.Meta, filter.Date) {
+			continue
+		}
 		h := Hit{ID: r.ID, Score: cosine(vec, r.Vec), Text: r.Text}
 		if r.Meta != "" {
 			h.Metadata = json.RawMessage(r.Meta)
@@ -252,6 +255,20 @@ func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []f
 		hits = hits[:k]
 	}
 	return hits, nil
+}
+
+// inDateRange reports whether the record's metadata carries a "date" within
+// the inclusive range. ISO dates order lexicographically. A record with no
+// date, an empty date, or metadata that is not an object with a string date is
+// out of range.
+func inDateRange(meta string, r *dateRange) bool {
+	var m struct {
+		Date string `json:"date"`
+	}
+	if meta == "" || json.Unmarshal([]byte(meta), &m) != nil {
+		return false
+	}
+	return m.Date != "" && m.Date >= r.From && m.Date <= r.To
 }
 
 // cosine is computed entirely in float64 so large finite float32 components
