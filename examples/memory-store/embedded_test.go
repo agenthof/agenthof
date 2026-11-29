@@ -334,10 +334,12 @@ func TestEmbeddedNoFilterUnchanged(t *testing.T) {
 	}
 }
 
-// TestEmbeddedFilterExcludesNonCanonicalDates pins parity with the Qdrant
-// backend, which reads the exact key metadata.date and indexes it as a date:
-// anything but a canonical YYYY-MM-DD string under the exact key "date" is out
-// of every range, even one it would otherwise sort into.
+// TestEmbeddedFilterExcludesNonCanonicalDates pins the embedded backend's
+// strict rule: only a canonical YYYY-MM-DD string under the exact key "date"
+// is filterable; anything else (wrong-case key, non-string, unparseable, an
+// RFC 3339 datetime, an array) is out of every range, even one it would
+// otherwise sort into. This matches Qdrant for canonical dates; other stored
+// shapes may differ between backends (see README) and are unfilterable here.
 func TestEmbeddedFilterExcludesNonCanonicalDates(t *testing.T) {
 	be, _ := newTestBackend(t, 100)
 	for _, r := range []struct{ id, meta string }{

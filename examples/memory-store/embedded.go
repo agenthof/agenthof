@@ -259,11 +259,13 @@ func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []f
 }
 
 // inDateRange reports whether the record's metadata carries a "date" within
-// the inclusive range. It mirrors the Qdrant backend's behaviour exactly: the
-// key must be exactly "date" (no case folding), its value a string that parses
-// as a canonical YYYY-MM-DD date; anything else (absent, empty, non-string,
-// unparseable, metadata that is not an object) is out of range. Valid ISO
-// dates order lexicographically.
+// the inclusive range. The key must be exactly "date" (no case folding), its
+// value a string that parses as a canonical YYYY-MM-DD date; anything else
+// (absent, empty, non-string, unparseable, metadata that is not an object) is
+// out of range. This matches the Qdrant backend for canonical YYYY-MM-DD
+// dates; other stored shapes (e.g. an RFC 3339 datetime) may differ between
+// backends and are not filterable (see examples/memory-store/README.md).
+// Valid ISO dates order lexicographically.
 func inDateRange(meta string, r *dateRange) bool {
 	var m map[string]json.RawMessage
 	if meta == "" || json.Unmarshal([]byte(meta), &m) != nil {
