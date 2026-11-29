@@ -591,6 +591,10 @@ func TestSearchBadFilter(t *testing.T) {
 		`{"date":{"from":"","to":""}}`,
 		`"x"`,
 		`[]`,
+		`{"date":{"from":"2026-01-01","to":"2026-01-31","x":1}}`,
+		`{"date":null}`,
+		`{"date":{"from":"2026-02-30","to":"2026-03-01"}}`,
+		`{"date":{"from":"2026-01-01T00:00:00Z","to":"2026-01-31"}}`,
 	} {
 		be := &fakeBackend{}
 		res := callRawWith(t, be, "memory_search", `{"collection":"m","vector":[1,0],"k":5,"filter":`+f+`}`)

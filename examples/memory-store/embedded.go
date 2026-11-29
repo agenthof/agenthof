@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // embeddedMaxEntries is the hard cap on records across all collections.
@@ -236,7 +237,7 @@ func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []f
 	}
 	hits := make([]Hit, 0, len(c.Records))
 	for _, r := range c.Records {
-		if filter != nil && !inDateRange(r.Meta, filter.Date) {
+		if filter != nil && filter.Date != nil && !inDateRange(r.Meta, filter.Date) {
 			continue
 		}
 		h := Hit{ID: r.ID, Score: cosine(vec, r.Vec), Text: r.Text}
@@ -258,17 +259,28 @@ func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []f
 }
 
 // inDateRange reports whether the record's metadata carries a "date" within
-// the inclusive range. ISO dates order lexicographically. A record with no
-// date, an empty date, or metadata that is not an object with a string date is
-// out of range.
+// the inclusive range. It mirrors the Qdrant backend's behaviour exactly: the
+// key must be exactly "date" (no case folding), its value a string that parses
+// as a canonical YYYY-MM-DD date; anything else (absent, empty, non-string,
+// unparseable, metadata that is not an object) is out of range. Valid ISO
+// dates order lexicographically.
 func inDateRange(meta string, r *dateRange) bool {
-	var m struct {
-		Date string `json:"date"`
-	}
+	var m map[string]json.RawMessage
 	if meta == "" || json.Unmarshal([]byte(meta), &m) != nil {
 		return false
 	}
-	return m.Date != "" && m.Date >= r.From && m.Date <= r.To
+	raw, ok := m["date"]
+	if !ok {
+		return false
+	}
+	var date string
+	if json.Unmarshal(raw, &date) != nil {
+		return false
+	}
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		return false
+	}
+	return date >= r.From && date <= r.To
 }
 
 // cosine is computed entirely in float64 so large finite float32 components

@@ -333,3 +333,44 @@ func TestEmbeddedNoFilterUnchanged(t *testing.T) {
 		t.Fatalf("ids = %s, want all five including undated", got)
 	}
 }
+
+// TestEmbeddedFilterExcludesNonCanonicalDates pins parity with the Qdrant
+// backend, which reads the exact key metadata.date and indexes it as a date:
+// anything but a canonical YYYY-MM-DD string under the exact key "date" is out
+// of every range, even one it would otherwise sort into.
+func TestEmbeddedFilterExcludesNonCanonicalDates(t *testing.T) {
+	be, _ := newTestBackend(t, 100)
+	for _, r := range []struct{ id, meta string }{
+		{"ok", `{"date":"2026-03-10"}`},
+		{"capital", `{"Date":"2026-03-10"}`},
+		{"upper", `{"DATE":"2026-03-10"}`},
+		{"junk", `{"date":"2026-03-15 junk"}`},
+		{"number", `{"date":123}`},
+		{"invalid", `{"date":"2026-03-99"}`},
+		{"datetime", `{"date":"2026-03-10T00:00:00Z"}`},
+		{"array", `{"date":["2026-03-10"]}`},
+	} {
+		if err := be.Upsert(bg, "m", r.id, "", []float32{1, 0}, r.id, json.RawMessage(r.meta)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := &searchFilter{Date: &dateRange{From: "2026-01-01", To: "2026-12-31"}}
+	hits, err := be.Search(bg, "m", []float32{1, 0}, 10, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(hitIDs(hits)); got != "[ok]" {
+		t.Fatalf("ids = %s, want only [ok]", got)
+	}
+}
+
+func TestEmbeddedFilterWithoutDateIsNoFilter(t *testing.T) {
+	be := seedDated(t)
+	hits, err := be.Search(bg, "m", []float32{1, 0}, 10, &searchFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 5 {
+		t.Fatalf("got %d hits, want 5", len(hits))
+	}
+}
