@@ -410,4 +410,100 @@ for c in $(field "$AL" spawn child_run_id succeeded); do
 done
 echo "ask: classifier and leaf each ran contained and hash-bound, the answer alone on stdout, audit reports the ask ledger complete, the receipt names the tier — ok"
 
+# (f) the confirm gate follows the reachable may_spawn tree. spawn-leaf is
+# grounded and read-only itself, but may spawn writer-kid, whose agent holds a
+# read-write tool grant. The classifier (always answering "1") is pointed at it
+# by listing it FIRST on the orchestrator's menu. Asked WITHOUT --yes and with
+# no terminal, ask must refuse BEFORE running anything: it names the spawned
+# child and its write, exits non-zero, prints nothing on stdout, and the
+# provider sees the classifier call only — no answering call, no leaf run.
+cat >>"$CFG/gateway.yaml" <<EOC
+tools:
+  memory:
+    kind: mcp
+    url: https://mcp.example.com/
+    credential_source: static_env
+    token_env: AGENTHOF_GATEWAY_KEY
+    read_only_tools: [memory_search]
+EOC
+cat >"$CFG/agents/spawn-leaf.yaml" <<EOC
+name: spawn-leaf
+description: answers from governed sources and may hand off to a writer
+model: chat
+instruction: Answer.
+output: output
+execution: fronted
+endpoint: unix://$SOCK_DIR/agent.sock
+grounding: grounded
+may_spawn:
+  - role: writer-kid
+    workflow: writer-wf
+EOC
+cat >"$CFG/agents/writer-kid.yaml" <<EOC
+name: writer-kid
+description: writes to the store
+model: chat
+instruction: Write.
+output: output
+execution: fronted
+endpoint: unix://$SOCK_DIR/agent.sock
+grounding: grounded
+tools:
+  - resource: memory
+    tools: ["*"]
+    mode: read-write
+EOC
+printf 'name: spawn-leaf\ndescription: answers from governed sources\nsteps:\n  - name: answer\n    agent: spawn-leaf\n' >"$CFG/workflows/spawn-leaf.yaml"
+printf 'name: writer-wf\ndescription: writes to the store\nsteps:\n  - name: write\n    agent: writer-kid\n' >"$CFG/workflows/writer-wf.yaml"
+printf 'name: spawn-leaf\ndescription: Runs spawn-leaf\nworkflows: [spawn-leaf]\nallowed_groups: ["spawn-users"]\n' >"$CFG/roles/spawn-leaf.yaml"
+printf 'name: writer-kid\ndescription: Runs writer-wf\nworkflows: [writer-wf]\nallowed_groups: ["spawn-users"]\n' >"$CFG/roles/writer-kid.yaml"
+# The orchestrator again, with spawn-leaf first so the classifier's "1" picks it.
+cat >"$CFG/agents/orchestrator.yaml" <<EOC
+name: orchestrator
+description: routes a request to the agent that answers it
+model: chat
+instruction: Route.
+output: output
+execution: fronted
+endpoint: unix://$SOCK_DIR/agent.sock
+may_spawn:
+  - role: spawn-leaf
+    workflow: spawn-leaf
+EOC
+for a in router-chat generic-chat; do enroll_allow_spawn "$CFG/agents/orchestrator.yaml" "$a"; done
+"$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out"; fail "apply of the spawn-tree config failed"; }
+
+: >"$WORK/provider.jsonl"
+SPAWN_PROMPT="what is a semaphore $NONCE"
+# stdin is an empty PIPE (a character device such as /dev/null counts as a terminal).
+set +e
+GATE_OUT="$(: | "$WORK/agenthof" ask "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "$SPAWN_PROMPT" 2>"$WORK/ask-gate.err")"
+GATE_RC=$?
+set -e
+cat "$WORK/ask-gate.err"
+[ "$GATE_RC" -ne 0 ] || fail "ask of a leaf that can spawn a writer, without --yes, exited 0"
+[ -z "$GATE_OUT" ] || { echo "stdout: $GATE_OUT"; fail "a refused ask printed something on stdout"; }
+grep -q "picked spawn-leaf/spawn-leaf" "$WORK/ask-gate.err" || fail "the classifier did not pick spawn-leaf/spawn-leaf"
+grep -q "can spawn writer-kid/writer-wf, which will write to your store (this cannot be undone)" "$WORK/ask-gate.err" || fail "the refusal does not name the spawned writer and its write"
+grep -q "re-run with --yes" "$WORK/ask-gate.err" || fail "the refusal does not say to re-run with --yes"
+python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused leaf ran"
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert len(rows) == 1 and rows[0]["model"] == "router", [r["model"] for r in rows]
+PY
+# The interactive path: /dev/null is a character device, so ask treats it as a
+# terminal that gives no answer. The prompt names the spawned child, the run is
+# declined, and nothing is answered or run.
+: >"$WORK/provider.jsonl"
+set +e
+DECL_OUT="$("$WORK/agenthof" ask "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "$SPAWN_PROMPT" 2>"$WORK/ask-decl.err" </dev/null)"
+DECL_RC=$?
+set -e
+[ "$DECL_RC" -ne 0 ] || fail "a declined spawn-tree prompt exited 0"
+[ -z "$DECL_OUT" ] || fail "a declined ask printed something on stdout"
+grep -q "It can spawn writer-kid/writer-wf, which will write to your store; this cannot be undone" "$WORK/ask-decl.err" || { cat "$WORK/ask-decl.err"; fail "the prompt does not name the spawned writer"; }
+grep -Eq "ask r-[0-9a-f]{16}: not run" "$WORK/ask-decl.err" || fail "the declined run does not say it did not run"
+[ "$(wc -l <"$WORK/provider.jsonl" | tr -d ' ')" = 1 ] || fail "the declined run reached the provider beyond the classifier"
+echo "confirm gate: a grounded read-only leaf that can spawn a writer is refused before it runs, naming the child — ok"
+
 echo "e2e-ask-seatbelt: PASS"
