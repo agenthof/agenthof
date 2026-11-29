@@ -506,4 +506,77 @@ grep -Eq "ask r-[0-9a-f]{16}: not run" "$WORK/ask-decl.err" || fail "the decline
 [ "$(wc -l <"$WORK/provider.jsonl" | tr -d ' ')" = 1 ] || fail "the declined run reached the provider beyond the classifier"
 echo "confirm gate: a grounded read-only leaf that can spawn a writer is refused before it runs, naming the child — ok"
 
+# (g) the exec reason, alone. exec-leaf is grounded and read-only, and may spawn
+# exec-kid, which is ALSO grounded and holds no write grant but declares an
+# exec: block. Nothing else about the tree warrants a confirm (no ungrounded
+# child, no write), so the exec reason is the only thing that can stop the run.
+# Asked WITHOUT --yes and with no terminal, ask refuses before running anything
+# (the exec runtime need not be reachable) and the provider sees the classifier
+# call only.
+cat >"$CFG/agents/exec-leaf.yaml" <<EOC
+name: exec-leaf
+description: answers from governed sources and may hand off to an exec agent
+model: chat
+instruction: Answer.
+output: output
+execution: fronted
+endpoint: unix://$SOCK_DIR/agent.sock
+grounding: grounded
+may_spawn:
+  - role: exec-kid
+    workflow: exec-wf
+EOC
+cat >"$CFG/agents/exec-kid.yaml" <<EOC
+name: exec-kid
+description: runs an allowlisted command
+model: chat
+instruction: Run.
+output: output
+execution: fronted
+endpoint: unix:///run/agenthof/placeholder.sock
+grounding: grounded
+exec:
+  runtime: refexec
+  url: unix:///run/agenthof-exec/placeholder.sock
+  timeout: 60s
+  allow:
+    - exe: cat
+EOC
+printf 'name: exec-leaf\ndescription: answers from governed sources\nsteps:\n  - name: answer\n    agent: exec-leaf\n' >"$CFG/workflows/exec-leaf.yaml"
+printf 'name: exec-wf\ndescription: runs an allowlisted command\nsteps:\n  - name: run\n    agent: exec-kid\n' >"$CFG/workflows/exec-wf.yaml"
+printf 'name: exec-leaf\ndescription: Runs exec-leaf\nworkflows: [exec-leaf]\nallowed_groups: ["spawn-users"]\n' >"$CFG/roles/exec-leaf.yaml"
+printf 'name: exec-kid\ndescription: Runs exec-wf\nworkflows: [exec-wf]\nallowed_groups: ["spawn-users"]\n' >"$CFG/roles/exec-kid.yaml"
+cat >"$CFG/agents/orchestrator.yaml" <<EOC
+name: orchestrator
+description: routes a request to the agent that answers it
+model: chat
+instruction: Route.
+output: output
+execution: fronted
+endpoint: unix://$SOCK_DIR/agent.sock
+may_spawn:
+  - role: exec-leaf
+    workflow: exec-leaf
+EOC
+for a in router-chat generic-chat; do enroll_allow_spawn "$CFG/agents/orchestrator.yaml" "$a"; done
+"$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out"; fail "apply of the exec-tree config failed"; }
+
+: >"$WORK/provider.jsonl"
+set +e
+EXEC_OUT="$(: | "$WORK/agenthof" ask "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "what is a mutex $NONCE" 2>"$WORK/ask-exec.err")"
+EXEC_RC=$?
+set -e
+cat "$WORK/ask-exec.err"
+[ "$EXEC_RC" -ne 0 ] || fail "ask of a leaf that can spawn an exec agent, without --yes, exited 0"
+[ -z "$EXEC_OUT" ] || { echo "stdout: $EXEC_OUT"; fail "a refused ask printed something on stdout"; }
+grep -q "picked exec-leaf/exec-leaf" "$WORK/ask-exec.err" || fail "the classifier did not pick exec-leaf/exec-leaf"
+grep -q "can spawn exec-kid/exec-wf, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns" "$WORK/ask-exec.err" || fail "the refusal does not name the spawned exec agent and its exec runtime"
+grep -q "re-run with --yes" "$WORK/ask-exec.err" || fail "the exec refusal does not say to re-run with --yes"
+python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused exec leaf ran"
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert len(rows) == 1 and rows[0]["model"] == "router", [r["model"] for r in rows]
+PY
+echo "confirm gate: a grounded read-only leaf that can spawn a grounded exec agent is refused before it runs, exec being the only reason — ok"
+
 echo "e2e-ask-seatbelt: PASS"
