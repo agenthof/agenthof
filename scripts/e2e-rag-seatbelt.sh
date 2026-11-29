@@ -42,7 +42,8 @@
 #               reads each note, parses the date from its "Meeting notes - <date>"
 #               header, chunks, embeds each chunk and memory_upserts it with stable
 #               id "<driveDocId>#<chunkIndex>" and {source, chunk_index, date}. The
-#               artifact is "indexed N chunks (M undated, K skipped)" with M=0, K=1 (an unreadable note is skipped); N is checked
+#               artifact is "indexed N chunks (M undated, K skipped)" with M=0, K=1
+#               (the unreadable note sits mid-list and is skipped); N is checked
 #               against the store, the ledger and the provider's embeddings log;
 #               without --yes the write is refused (the confirm gate);
 #   (idempotent) a second ingest leaves the identical id SET and count; a search
@@ -681,7 +682,7 @@ N="$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 und
 STORE_N="$(check store-report "$STORE_FILE" "$WORK/ids.json" "$P_ENT" "$P_JWT" "$P_OFF")" || fail "the store does not hold what the contract says (ids, metadata, dates, sizes)"
 [ "$STORE_N" = "$N" ] || fail "the artifact says $N chunks but the store holds $STORE_N"
 [ "$(tool_ok "$INGEST_LEDGER" memory_upsert)" = "$N" ] || fail "the ingest ledger does not show $N succeeded memory_upsert calls"
-[ "$(tool_ok "$INGEST_LEDGER" readGoogleDoc)" = 3 ] || fail "the ingest ledger does not show the three notes read"
+[ "$(tool_ok "$INGEST_LEDGER" readGoogleDoc)" = 3 ] || fail "the ingest ledger does not show 3 of 4 reads succeeded (the unreadable note skipped)"
 [ "$(tool_ok "$INGEST_LEDGER" search)" -ge 1 ] || fail "the ingest ledger shows no Drive search"
 grep -q '"runtime_attestation":{"runtime":"refbridge"' "$INGEST_LEDGER" || fail "the ingest tool_calls carry no refbridge attestation"
 check emb-covers "$WORK/ing1.jsonl" "$STORE_FILE" || fail "an ingested chunk was not embedded through the provider"
