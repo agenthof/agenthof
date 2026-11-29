@@ -268,7 +268,7 @@ func (b *qdrantBackend) Upsert(ctx context.Context, collection, id, callerID str
 		return err
 	}
 	if status == http.StatusNotFound {
-		delete(b.verified, collection) // deleted out of band: re-verify next call
+		b.forget(collection) // deleted out of band: re-verify and re-index next call
 	}
 	if status == http.StatusBadRequest && bytes.Contains(bytes.ToLower(data), []byte("dimension")) {
 		return ErrDimensionMismatch
@@ -279,9 +279,21 @@ func (b *qdrantBackend) Upsert(ctx context.Context, collection, id, callerID str
 	return nil
 }
 
+// errCollectionGone is internal: the collection vanished between verification
+// and the index call. Search turns it into an empty result.
+var errCollectionGone = errors.New("collection gone")
+
 // dateKey is where a record's date lives in the Qdrant payload: the caller's
 // metadata is stored whole under "metadata".
 const dateKey = "metadata.date"
+
+// forget drops everything cached about a collection, so a collection deleted
+// (and possibly recreated) out of band is re-verified and re-indexed. Callers
+// hold b.mu.
+func (b *qdrantBackend) forget(collection string) {
+	delete(b.verified, collection)
+	delete(b.dateIndexed, collection)
+}
 
 // ensureDateIndex creates the datetime payload index on metadata.date. It runs
 // on the search path, not only on upsert: a read-only agent searches a
@@ -296,6 +308,10 @@ func (b *qdrantBackend) ensureDateIndex(ctx context.Context, collection string) 
 		map[string]any{"field_name": dateKey, "field_schema": "datetime"})
 	if err != nil {
 		return err
+	}
+	if status == http.StatusNotFound {
+		b.forget(collection)
+		return errCollectionGone
 	}
 	if status != http.StatusOK {
 		return ErrBackendUnavailable
@@ -330,14 +346,17 @@ func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []flo
 		"params":       map[string]any{"exact": true},
 	}
 	if filter != nil && filter.Date != nil {
-		if err := b.ensureDateIndex(ctx, collection); err != nil {
+		if err := b.ensureDateIndex(ctx, collection); errors.Is(err, errCollectionGone) {
+			return nil, nil
+		} else if err != nil {
 			return nil, err
 		}
 		query["filter"] = map[string]any{"must": []any{map[string]any{
 			"key": dateKey,
-			// On a datetime-indexed field Qdrant takes the date bounds under "range"
-			// (inclusive gte/lte, date-only strings accepted); there is no
-			// "datetime_range" key in the REST body.
+			// The date bounds go under "range" (inclusive gte/lte, date-only
+			// strings accepted); there is no "datetime_range" key in the REST
+			// body. The datetime index is ensured above on this path for
+			// reliable, performant filtering.
 			"range": map[string]any{"gte": filter.Date.From, "lte": filter.Date.To},
 		}}}
 	}
@@ -347,8 +366,7 @@ func (b *qdrantBackend) Search(ctx context.Context, collection string, vec []flo
 	}
 	switch {
 	case status == http.StatusNotFound:
-		delete(b.verified, collection)
-		delete(b.dateIndexed, collection)
+		b.forget(collection)
 		return nil, nil
 	case status == http.StatusBadRequest && bytes.Contains(bytes.ToLower(data), []byte("dimension")):
 		return nil, ErrDimensionMismatch

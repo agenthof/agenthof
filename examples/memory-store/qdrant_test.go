@@ -587,3 +587,151 @@ func TestQdrantDateIndexFailureIsUnavailable(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// goneStub is a Qdrant fake whose collection can be "deleted out of band":
+// while gone is set, the named routes answer 404. It counts collection reads
+// and index PUTs.
+type goneStub struct {
+	mu                 sync.Mutex
+	goneQuery, goneIdx bool
+	gonePoints         bool
+	gets, idxPuts      int
+	srv                *httptest.Server
+}
+
+func newGoneStub(t *testing.T) *goneStub {
+	t.Helper()
+	g := &goneStub{}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		p := r.URL.Path
+		switch {
+		case p == "/":
+			_, _ = io.WriteString(w, `{"title":"qdrant"}`)
+		case strings.HasSuffix(p, "/points/query"):
+			if g.goneQuery {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"result":{"points":[]}}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(p, "/index"):
+			g.idxPuts++
+			if g.goneIdx {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"result":true}`)
+		case r.Method == http.MethodPut && strings.HasSuffix(p, "/points"):
+			if g.gonePoints {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `{"result":{}}`)
+		case r.Method == http.MethodGet:
+			g.gets++
+			_, _ = io.WriteString(w, `{"result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+		default:
+			_, _ = io.WriteString(w, `{"result":{}}`)
+		}
+	}))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *goneStub) set(f func()) { g.mu.Lock(); f(); g.mu.Unlock() }
+
+func (g *goneStub) counts() (gets, idxPuts int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gets, g.idxPuts
+}
+
+func cachedState(b *qdrantBackend, coll string) (verified, indexed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, verified = b.verified[coll]
+	return verified, b.dateIndexed[coll]
+}
+
+func TestQdrantQuery404EvictsAndReindexes(t *testing.T) {
+	g := newGoneStub(t)
+	b, _ := newQdrantBackend(g.srv.URL, "")
+	search := func() ([]Hit, error) {
+		return b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter())
+	}
+	if _, err := search(); err != nil {
+		t.Fatal(err)
+	}
+	if v, i := cachedState(b, "c"); !v || !i {
+		t.Fatalf("after first search verified=%v indexed=%v, want both", v, i)
+	}
+	g.set(func() { g.goneQuery = true })
+	hits, err := search()
+	if err != nil || hits != nil {
+		t.Fatalf("query 404: got %v, %v, want nil, nil", hits, err)
+	}
+	if v, i := cachedState(b, "c"); v || i {
+		t.Fatalf("query 404 left verified=%v indexed=%v, want both evicted", v, i)
+	}
+	g.set(func() { g.goneQuery = false }) // recreated out of band
+	if _, err := search(); err != nil {
+		t.Fatal(err)
+	}
+	if gets, puts := g.counts(); gets != 2 || puts != 2 {
+		t.Fatalf("collection reads=%d index PUTs=%d, want 2 and 2 (re-verified, re-indexed)", gets, puts)
+	}
+}
+
+func TestQdrantIndexPut404IsEmptyAndEvicts(t *testing.T) {
+	g := newGoneStub(t)
+	b, _ := newQdrantBackend(g.srv.URL, "")
+	g.set(func() { g.goneIdx = true })
+	hits, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter())
+	if err != nil || hits != nil {
+		t.Fatalf("index 404: got %v, %v, want nil, nil", hits, err)
+	}
+	if v, i := cachedState(b, "c"); v || i {
+		t.Fatalf("index 404 left verified=%v indexed=%v, want both evicted", v, i)
+	}
+	g.set(func() { g.goneIdx = false })
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); err != nil {
+		t.Fatalf("stuck after recreation: %v", err)
+	}
+}
+
+func TestQdrantIndexPutFailureIsNotCached(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/":
+			_, _ = io.WriteString(w, `{"title":"qdrant"}`)
+		case r.Method == "PUT":
+			w.WriteHeader(500)
+		default:
+			_, _ = io.WriteString(w, `{"result":{"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, _ := newQdrantBackend(srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	if _, i := cachedState(b, "c"); i {
+		t.Fatal("a failed index PUT must not set the indexed flag")
+	}
+}
+
+func TestQdrantUpsert404EvictsBothCaches(t *testing.T) {
+	g := newGoneStub(t)
+	b, _ := newQdrantBackend(g.srv.URL, "")
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, dateFilter()); err != nil {
+		t.Fatal(err)
+	}
+	g.set(func() { g.gonePoints = true })
+	if err := upsertOne(b, "c"); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	if v, i := cachedState(b, "c"); v || i {
+		t.Fatalf("upsert 404 left verified=%v indexed=%v, want both evicted", v, i)
+	}
+}
