@@ -172,7 +172,15 @@ class Handler(BaseHTTPRequestHandler):
                 for i, c in enumerate(script[rounds_done])]}
             finish = "tool_calls"
         else:
-            message = {"role": "assistant", "content": self.server.replies.get(body.get("model"), opts.reply)}
+            content = None
+            blob = "\n".join(m.get("content") or "" for m in messages if isinstance(m, dict))
+            for substr, text in self.server.content_replies:
+                if substr in blob:
+                    content = text
+                    break
+            if content is None:
+                content = self.server.replies.get(body.get("model"), opts.reply)
+            message = {"role": "assistant", "content": content}
             finish = "stop"
         if opts.delay > 0:
             time.sleep(opts.delay)
@@ -207,6 +215,10 @@ def parse_args(argv=None):
     p.add_argument("--log", help="append one JSON line per request to this file")
     p.add_argument("--reply-for", action="append", default=[], metavar="MODEL=TEXT",
                    help="answer a call naming MODEL with TEXT instead of --reply (repeatable)")
+    p.add_argument("--reply-when-containing", action="append", default=[], metavar="SUBSTR=TEXT",
+                   help="answer a call whose messages contain SUBSTR with TEXT, before the "
+                        "--reply-for/--reply fallback (repeatable; first match wins). Lets one "
+                        "process distinguish calls by content, e.g. an extraction prompt from an answer.")
     p.add_argument("--status", type=int, default=200, help="HTTP status to answer with; non-200 simulates a refusal")
     p.add_argument("--tool-script", help="JSON file {\"rounds\": [[{\"name\", \"arguments\"}, ...], ...]}: play a tool-calling model for requests that offer tools")
     p.add_argument("--delay", type=float, default=0.0,
@@ -251,6 +263,12 @@ def make_server(opts):
         if not sep or not model:
             raise SystemExit("fake-provider: --reply-for expects MODEL=TEXT")
         srv.replies[model] = text
+    srv.content_replies = []
+    for item in opts.reply_when_containing:
+        substr, sep, text = item.partition("=")
+        if not sep or not substr:
+            raise SystemExit("fake-provider: --reply-when-containing expects SUBSTR=TEXT")
+        srv.content_replies.append((substr, text))
     return srv, listening
 
 

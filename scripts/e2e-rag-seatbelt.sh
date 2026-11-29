@@ -50,7 +50,12 @@
 #   (falsifier 1) retrieve BEFORE ingest, on an empty store: no note text reaches
 #               the provider, in a generation request or an embedding input;
 #   (retrieve)  `ask` with the MULTI-WORD query "entitlement revocation" (note-3);
-#               operator-stamped grounded; the receipt says so;
+#               operator-stamped grounded; the receipt says so; the answer ends
+#               with "Searched all dates." when the extraction names no window;
+#   (date range) a retrieve run whose extraction returns a window spanning note-3
+#               only; the answer discloses "Searched <from>..<to>; undated notes
+#               excluded.", which prints only when the store APPLIED the filter —
+#               proving the date range flowed end-to-end, not just that it was sent;
 #   (research)  `ask` with "JWT verification" (note-4); operator-stamped mixed;
 #   (GROUNDING PROOF) the planted note-3 sentence is in the generation request
 #               the fake provider LOGGED (a non-system message), is in NO system
@@ -371,14 +376,22 @@ CANNED="answered:$NONCE"
 for p in "$P_ENT" "$P_JWT" "$P_OFF"; do
 	case "$CANNED" in *"$p"*) fail "the canned reply carries note text" ;; esac
 done
-start_provider() { # $1 = classifier pick (menu number), $2 = request log
+# The rag agents make a date-range extraction call before searching: a `chat`
+# call whose system prompt carries this phrase, which the answer prompt does not.
+# The provider routes a chat call containing it to the run's extraction reply
+# (default: no window), and every other chat call to $CANNED.
+EXTRACT_MARKER="a date range for filtering notes"
+NO_WINDOW='{"from":null,"to":null}'
+
+start_provider() { # $1 = classifier pick; $2 = request log; $3 = extraction reply (default: no window)
 	if [ -n "$PROVIDER_PID" ]; then
 		kill "$PROVIDER_PID" >/dev/null 2>&1 || true
 		wait "$PROVIDER_PID" >/dev/null 2>&1 || true
 	fi
 	: >"$2"
 	python3 scripts/fake-openai-provider.py --bind "127.0.0.1:$PROVIDER_PORT" --reply "$CANNED" \
-		--reply-for "router=$1" --log "$2" >/dev/null 2>>"$WORK/provider.err" &
+		--reply-for "router=$1" --reply-when-containing "$EXTRACT_MARKER=${3:-$NO_WINDOW}" \
+		--log "$2" >/dev/null 2>>"$WORK/provider.err" &
 	PROVIDER_PID=$!
 	for i in $(seq 1 60); do
 		curl -s -o /dev/null "http://127.0.0.1:$PROVIDER_PORT/" && return 0
@@ -695,7 +708,7 @@ echo "search: $SEARCH_OUT — ok"
 start_provider 2 "$WORK/ret.jsonl"
 ask "entitlement revocation" --yes
 ran_ok rag-retrieve
-[ "$ASK_OUT" = "$CANNED" ] || { echo "stdout: $ASK_OUT"; fail "stdout is not exactly the provider's canned answer"; }
+[ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched all dates." ] || { echo "stdout: $ASK_OUT"; fail "stdout is not the canned answer followed by the all-dates disclosure"; }
 [ "$(tool_ok "$LEAF_LEDGER" memory_search)" -ge 1 ] || fail "the retrieve ledger shows no succeeded memory_search"
 [ "$(tool_ok "$LEAF_LEDGER" readGoogleDoc)" = 0 ] || fail "the retrieve leaf read Drive directly; grounding must come from the store"
 [ "$(tool_ok "$LEAF_LEDGER" search)" = 0 ] || fail "the retrieve leaf searched Drive directly; grounding must come from the store"
@@ -708,11 +721,25 @@ grep -Fq "rag-retrieve: grounded — declared to answer from your data; retrieva
 check prove "$WORK/ret.jsonl" "$P_ENT" "$P_OFF" || fail "the grounding proof failed for the retrieve run"
 echo "retrieve: grounded answer; the note-3 sentence is in the logged generation request and no system prompt, the distractor is absent — ok"
 
+# ----------------------------------------------- retrieve with a date range
+# The extraction call returns a window spanning note-3 (2026-09-14) but not
+# note-4/5. The store echoes the applied filter, so the answer discloses the
+# narrowed window and that undated notes were excluded. The "undated notes
+# excluded" clause prints ONLY when the store actually applied the filter it was
+# sent, so this asserts the date range flowed end-to-end, not just that a filter
+# was requested.
+start_provider 2 "$WORK/ret-dated.jsonl" '{"from":"2026-09-01","to":"2026-09-15"}'
+ask "entitlement revocation" --yes
+ran_ok rag-retrieve
+[ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched 2026-09-01..2026-09-15; undated notes excluded." ] || { echo "stdout: $ASK_OUT"; fail "the dated retrieve did not disclose the filtered window (the store did not apply the filter end-to-end)"; }
+[ "$(tool_ok "$LEAF_LEDGER" memory_search)" -ge 1 ] || fail "the dated retrieve ledger shows no succeeded memory_search"
+echo "retrieve (dated): the window 2026-09-01..2026-09-15 was applied and disclosed, undated excluded — ok"
+
 # --------------------------------------------------------- research (mixed)
 start_provider 3 "$WORK/res.jsonl"
 ask "JWT verification" --yes
 ran_ok rag-research
-[ "$ASK_OUT" = "$CANNED" ] || { echo "stdout: $ASK_OUT"; fail "research stdout is not exactly the provider's canned answer"; }
+[ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched all dates." ] || { echo "stdout: $ASK_OUT"; fail "research stdout is not the canned answer followed by the all-dates disclosure"; }
 [ "$(tool_ok "$LEAF_LEDGER" memory_search)" -ge 1 ] || fail "the research ledger shows no succeeded memory_search"
 [ "$(tool_ok "$LEAF_LEDGER" readGoogleDoc)" = 0 ] || fail "the research leaf read Drive directly; grounding must come from the store"
 [ "$(tool_ok "$LEAF_LEDGER" search)" = 0 ] || fail "the research leaf searched Drive directly; grounding must come from the store"

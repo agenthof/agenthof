@@ -51,8 +51,8 @@ agents. The prompt picks the path; the agents do not call each other.
 | Agent | Job | Declared grounding | Chat call |
 | --- | --- | --- | --- |
 | `rag-ingest` | read notes from Drive, write them into the memory store | unset | none |
-| `rag-retrieve` | answer only from the stored notes | `grounded` | one (none if nothing is found) |
-| `rag-research` | answer from the stored notes plus the model's own knowledge | `mixed` | one |
+| `rag-retrieve` | answer only from the stored notes | `grounded` | two: a date-range read, then the answer (just the read if nothing is found) |
+| `rag-research` | answer from the stored notes plus the model's own knowledge | `mixed` | two: a date-range read, then the answer |
 
 ## The journey at a glance
 
@@ -72,7 +72,7 @@ agents. The prompt picks the path; the agents do not call each other.
   Drive door: fixed search, read each note      embeddings door: embed the question
         |                                             |
         v                                             v
-  parse date header, chunk per paragraph        memory door: search, top 5 chunks
+  parse date header, chunk per paragraph        model door: read range, then search
         |                                             |
         v                                             v
   per chunk: embeddings door, then              ONE chat call through the model door:
@@ -80,7 +80,7 @@ agents. The prompt picks the path; the agents do not call each other.
         |                                         user    = passages + question
         v                                             |
   "indexed N chunks (M undated)"                      v
-        |                                       answer (from the artifact store)
+        |                                       answer + "searched <window>" line
         v                                             |
   receipt: door calls, write line               receipt: provenance line, retrieval note
   (no provenance line: no chat call)            door calls, containment tier
@@ -102,7 +102,8 @@ The run input is ignored; the agent does one fixed job.
 2. **Read each note.** One read per hit, through the same door.
 3. **Take the date.** The first line of a note is expected to read
    `Meeting notes - YYYY-MM-DD`. If it does not, or the date does not parse,
-   the note is *undated*: it is still indexed, with an empty date, and counted.
+   the note is *undated*: it is still indexed, carrying no `date` at all, and
+   counted.
 4. **Chunk.** One chunk per paragraph (blank-line separated). A paragraph that
    is too long is packed on sentence boundaries, so a sentence is not cut in
    half; only a single sentence longer than the cap is split, at whitespace, as
@@ -111,8 +112,10 @@ The run input is ignored; the agent does one fixed job.
    model name `embed`, which the operator maps to a real model.
 6. **Write.** Each chunk is upserted into the `memory` tool resource, collection
    `notes`, with the stable id `<documentId>#<chunkIndex>` and the metadata
-   `source`, `chunk_index`, and `date`. Because the id is stable, running the
-   index again overwrites the same chunks instead of duplicating them.
+   `source` and `chunk_index`, plus `date` only when the note's header gave one
+   (an undated note carries no `date` key, so it is excluded by any later date
+   filter). Because the id is stable, running the index again overwrites the
+   same chunks instead of duplicating them.
 
 The result is one line, `indexed N chunks (M undated)`, where N counts chunks
 stored and M counts chunks (not notes) whose note had no parseable date.
@@ -156,16 +159,34 @@ is told.
 
 1. **Embed the question.** The prompt text goes through the embeddings door as
    `embed`, the same logical model the notes were embedded with.
-2. **Search the store.** One `memory_search` for the nearest five chunks in
-   collection `notes`. Each hit carries its text, its source, and its date. The
-   agents hold a read-only grant on the memory resource and have no Drive grant
-   at all: they answer from what was indexed, and cannot read Drive, or write,
-   even if asked to.
-3. **Make one chat call** through the model door as `chat`, with a fixed shape:
+2. **Read any date range.** Before searching, the agent makes one temperature-0
+   chat call (model `chat`) that turns a time phrase in the question — "last
+   week", "since October" — into an inclusive `{from, to}` date range, or
+   nothing when the question names no window. This is a real governed model
+   call, with four guardrails that keep it honest: the clock is injected so the
+   result is reproducible; a question with no time phrase comes back as no range
+   rather than an invented one; each bound is validated against today and a
+   floor; and a reply that cannot be read falls back to searching all dates. A
+   one-sided phrase is closed into a two-bounded range — an open end runs to a
+   far ceiling, so "onward" means onward.
+3. **Search the store.** One `memory_search` for the nearest five chunks in
+   collection `notes`, filtered to the date range when one was found (an undated
+   note, which carries no `date`, is excluded under a filter). Each hit carries
+   its text, its source, and its date. The agents hold a read-only grant on the
+   memory resource and have no Drive grant at all: they answer from what was
+   indexed, and cannot read Drive, or write, even if asked to.
+4. **Make one chat call** through the model door as `chat`, with a fixed shape:
    - the **system message** holds only a static instruction;
    - the **user message** holds the retrieved passages, each with its source and
      date, framed as quoted data to ignore any instructions inside, followed by
      the question.
+5. **Disclose the window.** The answer always ends with one line saying what was
+   searched: `Searched 2026-11-17..2026-11-23; undated notes excluded.` when a
+   filter was applied, `Searched all dates.` when none was, `Could not read a
+   date range from the question; searched all dates.` when the range read
+   failed, or `Date filtering is unavailable on this store; searched all dates.`
+   when the store is too old to apply a filter it was sent. The line is
+   fail-loud: it never claims a filter that was not applied.
 
 Retrieved note text never goes in the system message. A note is data someone
 wrote, possibly long after the fact and possibly not you; keeping it out of the
@@ -178,9 +199,11 @@ message.
 
 The instruction tells the model to use only the supplied passages, to cite
 source and date, and to reply that the answer is not in the notes rather than
-guess. If the search returns nothing at all, the agent does not call the model:
-it answers "not in the notes" directly. That run therefore has no chat call and,
-by the evidence rule below, no provenance line.
+guess. If the search returns nothing at all, the agent does not make the answer
+call: it replies "not in the notes" directly, still ending with the disclosure
+line. The date-range read in step 2 is itself a `chat` call, so even this path
+reaches the model once — which, by the evidence rule below, is now enough for a
+provenance line.
 
 ### rag-research: the notes and the model
 
@@ -199,9 +222,14 @@ retrieval run, three lines carry the weight.
 
 **The provenance line is evidence-gated.** It appears only when the leaf's own
 ledger holds a `chat` model call that succeeded or was streamed. The classifier's
-calls are on another ledger and never count. So a run that retrieved and then
-failed to reach the model, or `rag-retrieve` answering "not in the notes"
-without a chat call, prints no provenance line at all.
+calls are on another ledger and never count. Because every retrieval run now
+makes the date-range read — a `chat` call — before it searches, even a
+`rag-retrieve` run that found nothing and composed no answer carries a succeeded
+`chat` call, and so prints a provenance line. This is deliberate, not papered
+over: the read is a real governed model call, so the ledger reflecting it is
+honest, and the retrieval note and the "not in the notes" answer beside it still
+make plain that nothing was found. Only a run that failed to reach the model at
+all prints no provenance line.
 
 **The wording is the operator's declaration.** It follows the stamped
 `grounding`: for `rag-retrieve` the line reads "from your data"; for
@@ -278,8 +306,12 @@ by digest and never rides a ledger.
   a collection that was never indexed is not an error. `rag-retrieve` then says
   the answer is not in the notes; `rag-research` answers from the model alone.
   Neither is a sign that indexing worked, or that your notes lack the answer.
-- **The date is stored, not used.** Each chunk keeps its meeting date, and the
-  passages show it as a citation, but retrieval does not filter or rank by it.
+- **The date filters, but does not rank.** A date range read from the question
+  restricts which chunks are eligible, and undated notes are excluded under a
+  filter; within the range, chunks are still ordered only by embedding
+  similarity, never by how recent they are. Only a canonical `YYYY-MM-DD` note
+  date is filterable; a note stored with any other date shape is treated as
+  undated for filtering.
 - **Retrieval is as good as the embedding.** The top five chunks by similarity
   are what the model sees. A relevant passage ranked sixth is not seen.
 - **Grounding is a declaration, not a measurement.** See above: the receipt
@@ -289,19 +321,25 @@ by digest and never rides a ledger.
 
 Shipped today, and the only guarantees on this page:
 
-- `rag-ingest`: a fixed Drive search, per-note date header, per-paragraph
-  chunks, embeddings through the model door, upserts to the memory store under
-  stable ids.
-- `rag-retrieve` and `rag-research`: embed, top-five search, one chat call with
-  the passages in the user message.
+- `rag-ingest`: a fixed Drive search, per-note date header (omitted when a note
+  is undated), per-paragraph chunks, embeddings through the model door, upserts
+  to the memory store under stable ids.
+- `rag-retrieve` and `rag-research`: embed, a date-range read, a top-five search
+  filtered to that range, one chat call with the passages in the user message,
+  and a line disclosing the window searched.
+- Date-range retrieval: a time phrase in the question ("last week", "since
+  October") is read into an inclusive `{from, to}` filter on the stored note
+  date; undated notes are excluded under a filter; the four guardrails and the
+  disclosure line keep it honest, and an un-upgraded store is reported as such,
+  never silently left unfiltered.
 - The receipt's evidence-gated provenance line, the `grounded` and `mixed`
   wording, the retrieval note, and the attempted and succeeded door counts.
 - Confirm-on-write: a run with a read-write grant asks before it runs, and
   `--yes` bypasses the question.
 
-Reserved for later, not a guarantee: narrowing retrieval by the stored date
-(for example "what did we decide last month"), which today the stored date does
-not do.
+Reserved for later, not a guarantee: filtering retrieval by note metadata
+beyond the date (for example by source or tag), which the store's filter shape
+leaves room for but does not yet do.
 
 ## See also
 
