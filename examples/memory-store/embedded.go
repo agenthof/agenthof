@@ -213,7 +213,7 @@ func (b *embeddedBackend) Upsert(ctx context.Context, collection, id, callerID s
 	return b.save(s)
 }
 
-func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []float32, k int) ([]Hit, error) {
+func (b *embeddedBackend) Search(ctx context.Context, collection string, vec []float32, k int, _ *searchFilter) ([]Hit, error) { // TODO(Task 2/3): apply filter
 	if err := ctx.Err(); err != nil {
 		return nil, ErrBackendUnavailable
 	}

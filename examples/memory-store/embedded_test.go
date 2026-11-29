@@ -56,7 +56,7 @@ func TestEmbeddedUpsertSearchTopK(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	hits, err := be.Search(bg, "m", []float32{1, 0.1}, 2)
+	hits, err := be.Search(bg, "m", []float32{1, 0.1}, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestEmbeddedUpsertSearchTopK(t *testing.T) {
 	if !(hits[0].Score > hits[1].Score) || hits[0].Text != "t-a" {
 		t.Fatalf("scores not descending / text wrong: %+v", hits)
 	}
-	all, _ := be.Search(bg, "m", []float32{1, 0.1}, 10)
+	all, _ := be.Search(bg, "m", []float32{1, 0.1}, 10, nil)
 	if len(all) != 3 || all[2].ID != "c" || !(all[1].Score > all[2].Score) {
 		t.Fatalf("bad full ordering: %+v", all)
 	}
@@ -77,7 +77,7 @@ func TestEmbeddedPersistReload(t *testing.T) {
 	if err := be.Upsert(bg, "m", "a", "", []float32{1, 2}, "hello", nil); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := newEmbeddedBackend(file, 100).Search(bg, "m", []float32{1, 2}, 1)
+	hits, err := newEmbeddedBackend(file, 100).Search(bg, "m", []float32{1, 2}, 1, nil)
 	if err != nil || len(hits) != 1 || hits[0].ID != "a" || hits[0].Text != "hello" {
 		t.Fatalf("reload failed: %+v %v", hits, err)
 	}
@@ -85,7 +85,7 @@ func TestEmbeddedPersistReload(t *testing.T) {
 
 func TestEmbeddedUnknownCollectionEmpty(t *testing.T) {
 	be, _ := newTestBackend(t, 100)
-	hits, err := be.Search(bg, "never", []float32{1}, 3)
+	hits, err := be.Search(bg, "never", []float32{1}, 3, nil)
 	if err != nil || hits != nil {
 		t.Fatalf("want nil,nil got %v %v", hits, err)
 	}
@@ -99,7 +99,7 @@ func TestEmbeddedDimensionMismatch(t *testing.T) {
 	if err := be.Upsert(bg, "m", "b", "", []float32{1, 0, 0}, "x", nil); !errors.Is(err, ErrDimensionMismatch) {
 		t.Fatalf("upsert: want ErrDimensionMismatch, got %v", err)
 	}
-	if _, err := be.Search(bg, "m", []float32{1, 0, 0}, 1); !errors.Is(err, ErrDimensionMismatch) {
+	if _, err := be.Search(bg, "m", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrDimensionMismatch) {
 		t.Fatalf("search: want ErrDimensionMismatch, got %v", err)
 	}
 }
@@ -112,7 +112,7 @@ func TestEmbeddedDeterministicIDOverwrites(t *testing.T) {
 	if err := be.Upsert(bg, "m", "same", "", []float32{1, 0}, "new", nil); err != nil {
 		t.Fatal(err)
 	}
-	hits, _ := be.Search(bg, "m", []float32{1, 0}, 10)
+	hits, _ := be.Search(bg, "m", []float32{1, 0}, 10, nil)
 	if len(hits) != 1 || hits[0].Text != "new" {
 		t.Fatalf("want one record with newest text, got %+v", hits)
 	}
@@ -124,7 +124,7 @@ func TestEmbeddedCorruptFileRefused(t *testing.T) {
 	if err := os.WriteFile(file, garbage, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.Search(bg, "m", []float32{1}, 1); !errors.Is(err, ErrStoreCorrupt) {
+	if _, err := be.Search(bg, "m", []float32{1}, 1, nil); !errors.Is(err, ErrStoreCorrupt) {
 		t.Fatalf("search: want ErrStoreCorrupt, got %v", err)
 	}
 	if err := be.Upsert(bg, "m", "a", "", []float32{1}, "x", nil); !errors.Is(err, ErrStoreCorrupt) {
@@ -171,7 +171,7 @@ func TestEmbeddedMetadataByteForByteAndCallerIDDistinct(t *testing.T) {
 	if err := be.Upsert(bg, "m", "uuid-1", "caller-7", []float32{1, 0}, "x", meta); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := be.Search(bg, "m", []float32{1, 0}, 1)
+	hits, err := be.Search(bg, "m", []float32{1, 0}, 1, nil)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("%v %+v", err, hits)
 	}
@@ -198,7 +198,7 @@ func TestEmbeddedScoresFiniteForLargeComponents(t *testing.T) {
 	if err := be.Upsert(bg, "m", "a", "", []float32{big, big}, "x", nil); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := be.Search(bg, "m", []float32{big, big}, 1)
+	hits, err := be.Search(bg, "m", []float32{big, big}, 1, nil)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("%v %+v", err, hits)
 	}
@@ -214,7 +214,7 @@ func TestEmbeddedTieBreakByID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	hits, _ := be.Search(bg, "m", []float32{1, 0}, 3)
+	hits, _ := be.Search(bg, "m", []float32{1, 0}, 3, nil)
 	if len(hits) != 3 || hits[0].ID != "a" || hits[1].ID != "b" || hits[2].ID != "c" {
 		t.Fatalf("ties must order by id ascending: %+v", hits)
 	}

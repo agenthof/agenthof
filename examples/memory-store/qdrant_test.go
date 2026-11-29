@@ -164,7 +164,7 @@ func TestQdrantRootProbed(t *testing.T) {
 	if err := upsertOne(b2, "c"); !errors.Is(err, ErrBackendUnavailable) {
 		t.Fatalf("non-Qdrant root: got %v", err)
 	}
-	if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1); !errors.Is(err, ErrBackendUnavailable) {
+	if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrBackendUnavailable) {
 		t.Fatalf("non-Qdrant root search: got %v", err)
 	}
 }
@@ -269,7 +269,7 @@ func TestQdrantUnknownCollectionEmpty(t *testing.T) {
 	s.searchStatus = 404
 	s.searchBody = `{"status":{"error":"Not found: Collection x doesn't exist!"}}`
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	hits, err := b.Search(context.Background(), "x", []float32{1, 0, 0}, 3)
+	hits, err := b.Search(context.Background(), "x", []float32{1, 0, 0}, 3, nil)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("hits=%v err=%v", hits, err)
 	}
@@ -278,7 +278,7 @@ func TestQdrantUnknownCollectionEmpty(t *testing.T) {
 func TestQdrantCollectionPathEscaped(t *testing.T) {
 	s := newQdrantStub(t)
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	if _, err := b.Search(context.Background(), "a b/c", []float32{1, 0, 0}, 1); err != nil {
+	if _, err := b.Search(context.Background(), "a b/c", []float32{1, 0, 0}, 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.find("POST", "/collections/a%20b%2Fc/points/query"); !ok {
@@ -292,7 +292,7 @@ func TestQdrantSearchRoundTrip(t *testing.T) {
 	  "payload":{"text":"hello","caller_id":"c1","metadata":{"k":"v"}}},
 	  {"id":"22222222-2222-4222-8222-222222222222","score":0.5,"payload":{"text":"bye"}}]}}`
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	hits, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 2)
+	hits, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestQdrantSearchVerifiesUncachedCollection(t *testing.T) {
 		s := newQdrantStub(t)
 		s.collectionCfg = cfg
 		b, _ := newQdrantBackend(s.srv.URL, "")
-		if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1); !errors.Is(err, ErrCollectionConfig) {
+		if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrCollectionConfig) {
 			t.Fatalf("%s: got %v, want ErrCollectionConfig", name, err)
 		}
 		if _, ok := s.find("POST", "/points/query"); ok {
@@ -351,7 +351,7 @@ func TestQdrantSearchVerifiesUncachedCollection(t *testing.T) {
 	s := newQdrantStub(t)
 	s.getStatus = 404
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	hits, err := b.Search(context.Background(), "missing", []float32{1, 0, 0}, 1)
+	hits, err := b.Search(context.Background(), "missing", []float32{1, 0, 0}, 1, nil)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("missing: hits=%v err=%v", hits, err)
 	}
@@ -362,14 +362,14 @@ func TestQdrantSearchVerifiesUncachedCollection(t *testing.T) {
 	s2 := newQdrantStub(t)
 	b2, _ := newQdrantBackend(s2.srv.URL, "")
 	for i := 0; i < 2; i++ {
-		if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1); err != nil {
+		if _, err := b2.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if s2.count("GET", "/collections/c") != 1 {
 		t.Fatal("search verification not cached")
 	}
-	if _, err := b2.Search(context.Background(), "c", []float32{1, 0}, 1); !errors.Is(err, ErrDimensionMismatch) {
+	if _, err := b2.Search(context.Background(), "c", []float32{1, 0}, 1, nil); !errors.Is(err, ErrDimensionMismatch) {
 		t.Fatalf("dim: got %v", err)
 	}
 }
@@ -452,7 +452,7 @@ func TestQdrantNoProxy(t *testing.T) {
 func TestQdrantSearchSends(t *testing.T) {
 	s := newQdrantStub(t)
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	if _, err := b.Search(context.Background(), "c", []float32{0.5, 0.25, 1}, 4); err != nil {
+	if _, err := b.Search(context.Background(), "c", []float32{0.5, 0.25, 1}, 4, nil); err != nil {
 		t.Fatal(err)
 	}
 	req, _ := s.find("POST", "/points/query")
@@ -472,7 +472,7 @@ func TestQdrantSearchBadDimensionResponse(t *testing.T) {
 	s.searchStatus = 400
 	s.searchBody = `{"status":{"error":"Wrong input: Vector dimension error: expected dim: 3, got 2"}}`
 	b, _ := newQdrantBackend(s.srv.URL, "")
-	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1); !errors.Is(err, ErrDimensionMismatch) {
+	if _, err := b.Search(context.Background(), "c", []float32{1, 0, 0}, 1, nil); !errors.Is(err, ErrDimensionMismatch) {
 		t.Fatalf("got %v", err)
 	}
 }
