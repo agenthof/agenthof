@@ -160,6 +160,8 @@ jobs:
       # gitleaks CLI directly instead of the action.
       - name: gitleaks
         run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 detect --source . --config .gitleaks.toml --redact --no-banner
+      - name: license-check
+        run: scripts/license-check.sh
 
   fips:
     runs-on: ubuntu-latest
