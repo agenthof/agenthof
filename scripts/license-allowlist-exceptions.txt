@@ -1,0 +1,15 @@
+# license-allowlist-exceptions: vetted dependency-license exceptions read by
+# scripts/license-check.sh. Each non-comment line is one Go module path prefix
+# whose license go-licenses cannot classify into the permissive allow-list but a
+# human has verified as license-compatible, with the reason recorded inline:
+#
+#   <go-module-path-prefix>  # why this module is vetted-safe
+#
+# The prefix is matched as a package-path STRING prefix by go-licenses --ignore,
+# so it covers that module and everything under it (give the full host/org/repo,
+# not a bare host). Only the first field of a line is used.
+#
+# Blank lines and lines beginning with '#' are ignored. This file is empty
+# because every current dependency is permissively licensed (Apache-2.0, MIT, or
+# BSD-3-Clause). Adding a line requires a recorded reason here; never widen the
+# allow-list silently.
