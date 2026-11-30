@@ -79,7 +79,7 @@ agents. The prompt picks the path; the agents do not call each other.
   memory door upsert (stable id)                  system  = fixed instruction only
         |                                         user    = passages + question
         v                                             |
-  "indexed N chunks (M undated)"                      v
+  "indexed N chunks (M undated, K skipped)"           v
         |                                       answer + "searched <window>" line
         v                                             |
   receipt: door calls, write line               receipt: provenance line, retrieval note
@@ -99,7 +99,9 @@ The run input is ignored; the agent does one fixed job.
    resource (the query is `sync`). It expects one hit per line, a document id
    then a title. It never searches by your prompt, so a prompt cannot steer
    which documents are read.
-2. **Read each note.** One read per hit, through the same door.
+2. **Read each note.** One read per hit, through the same door. A hit the door
+   cannot read is *skipped* and counted (see the result line), not indexed, so
+   one unreadable note does not abort the whole run.
 3. **Take the date.** The first line of a note is expected to read
    `Meeting notes - YYYY-MM-DD`. If it does not, or the date does not parse,
    the note is *undated*: it is still indexed, carrying no `date` at all, and
@@ -117,11 +119,20 @@ The run input is ignored; the agent does one fixed job.
    filter). Because the id is stable, running the index again overwrites the
    same chunks instead of duplicating them.
 
-The result is one line, `indexed N chunks (M undated)`, where N counts chunks
-stored and M counts chunks (not notes) whose note had no parseable date.
+The result is one line, `indexed N chunks (M undated, K skipped)`: N counts
+chunks stored, M counts chunks (not notes) whose note had no parseable date, and
+K counts *notes* skipped — a note the door could not read, or one with no
+indexable content. Each skip's id and reason go to the agent's stderr (the
+supervisor's log), which the `ask` user does not see; an unreadable note also
+leaves a failed read in the run ledger, while an empty one leaves only a
+succeeded read.
 
-A failure ends the run with a reason, and chunks already stored stay stored:
-there is no rollback.
+A read that cannot be served is skipped, not fatal — but the run still fails
+loudly when the context is cancelled, when an embed or upsert fails, or when
+notes were found but none of them could be indexed. (An empty Drive, with no
+notes found, is not a failure: it indexes nothing and says so.) Chunks already stored stay stored: there is no
+rollback, so the chunks an earlier run stored for a note remain even on a later
+run where that note is skipped.
 
 ### Why `ask` confirms first
 
@@ -323,7 +334,10 @@ Shipped today, and the only guarantees on this page:
 
 - `rag-ingest`: a fixed Drive search, per-note date header (omitted when a note
   is undated), per-paragraph chunks, embeddings through the model door, upserts
-  to the memory store under stable ids.
+  to the memory store under stable ids, and a skip-and-count of a note that
+  cannot be read or has no indexable content (reported as `K skipped`), with the
+  run still failing loudly on a cancelled context or when notes were found but
+  none could be indexed.
 - `rag-retrieve` and `rag-research`: embed, a date-range read, a top-five search
   filtered to that range, one chat call with the passages in the user message,
   and a line disclosing the window searched.
