@@ -12,20 +12,23 @@
 //
 // Open and ReadVerify classify any damage into exactly one bucket.
 // Torn (*TornError) is only ever the FINAL record: a missing trailing
-// newline, a NUL byte in it, or a JSON syntax error (including a
+// newline, a NUL byte in it, or a JSON syntax or type error (including a
 // missing "prev", unparseable for chain purposes) — the tail of an
 // apparently interrupted write. Broken (*ChainBrokenError) is any
 // record, final or not, whose JSON parses but disagrees with the
 // chain: a wrong "prev", a "seq" breaking contiguity or the chain's
-// seq/no-seq mode, a duplicate or case-fold-colliding top-level key (or a
-// "prev"/"seq" not spelled byte-exactly) — such a record reads differently
+// seq/no-seq mode, a duplicate or case-fold-colliding top-level key, or a
+// top-level key outside lowercase [a-z0-9_] — such a record reads differently
 // to a case-sensitive auditor and is never a torn write — or (non-final
-// only) a JSON syntax error. Either way the valid prefix verified before the
+// only) a JSON syntax or type error. Either way the valid prefix verified before the
 // problem is returned with its Head, so a caller can decide how to proceed
 // (e.g. truncate a torn tail).
 //
 // Honesty limit: only damage leaving a structural or cryptographic
-// trace is detectable. Deleting whole records off the END of the file
+// trace is detectable. Top-level keys are fully guarded (canonical
+// lowercase [a-z0-9_], no duplicates or fold-collisions), but that scan is
+// top-level only: a duplicate or case/fold-variant key inside a nested
+// object (an event body) is NOT rejected. Deleting whole records off the END of the file
 // is INVISIBLE here — the truncated file is a valid, shorter chain.
 // Catching that needs a caller-held expected Head; this package keeps
 // none itself.
@@ -54,10 +57,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
-	"unicode"
 )
 
 // lockTimeout bounds how long Open(Locked) and ReadVerify(path, Locked)
@@ -198,7 +199,9 @@ func parseLineFields(raw []byte) (lineFields, error) {
 		return p, err
 	}
 	if err := checkTopLevelKeys(raw); err != nil {
-		return p, err
+		// Unmarshal already validated the syntax, so a scan failure is not a
+		// torn write; fail closed as a key violation.
+		return p, errNonCanonicalKey
 	}
 	if p.Prev == nil {
 		return p, fmt.Errorf(`missing "prev" field`)
@@ -208,28 +211,28 @@ func parseLineFields(raw []byte) (lineFields, error) {
 
 // errNonCanonicalKey marks a complete record whose top-level keys read
 // differently to this verifier than to a case-sensitive one: a duplicate key,
-// two keys that case-fold together, or a "prev"/"seq" not spelled byte-exactly.
+// or a key outside lowercase [a-z0-9_].
 var errNonCanonicalKey = errors.New("ledger: non-canonical or duplicate top-level key")
 
-// foldKey maps s to a canonical member of its Unicode simple-fold orbit, so
-// two keys share a foldKey exactly when strings.EqualFold holds between them
-// (encoding/json matches object keys by the same fold).
-func foldKey(s string) string {
-	return strings.Map(func(r rune) rune {
-		m := r
-		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-			if f < m {
-				m = f
-			}
+// canonicalKey reports whether k is non-empty and entirely [a-z0-9_].
+func canonicalKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
 		}
-		return m
-	}, s)
+	}
+	return true
 }
 
 // checkTopLevelKeys scans only the top-level keys of the JSON object raw (the
 // caller has already syntax-checked it) and returns errNonCanonicalKey on a
-// duplicate or fold-colliding key, or on a "prev"/"seq" not byte-exact. Nested
-// objects are skipped whole: only the top level carries chain fields.
+// duplicate key, or on a key that is not lowercase
+// [a-z0-9_]+ (every legitimate record's top-level tags are). Nested objects
+// are skipped whole: only the top level carries chain fields.
 func checkTopLevelKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -245,14 +248,13 @@ func checkTopLevelKeys(raw []byte) error {
 		if !ok {
 			return errNonCanonicalKey // unreachable for an object; fail closed
 		}
-		if (key != "prev" && strings.EqualFold(key, "prev")) || (key != "seq" && strings.EqualFold(key, "seq")) {
+		if !canonicalKey(key) {
 			return errNonCanonicalKey
 		}
-		fk := foldKey(key)
-		if _, dup := seen[fk]; dup {
+		if _, dup := seen[key]; dup {
 			return errNonCanonicalKey
 		}
-		seen[fk] = struct{}{}
+		seen[key] = struct{}{}
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
 			return err
