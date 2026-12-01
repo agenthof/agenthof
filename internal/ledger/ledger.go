@@ -17,7 +17,7 @@
 // apparently interrupted write. Broken (*ChainBrokenError) is any
 // record, final or not, whose JSON parses but disagrees with the
 // chain: a wrong "prev", a "seq" breaking contiguity or the chain's
-// seq/no-seq mode, a duplicate or case-fold-colliding top-level key, or a
+// seq/no-seq mode, a duplicate top-level key, or a
 // top-level key outside lowercase [a-z0-9_] — such a record reads differently
 // to a case-sensitive auditor and is never a torn write — or (non-final
 // only) a JSON syntax or type error. Either way the valid prefix verified before the
@@ -25,10 +25,13 @@
 // (e.g. truncate a torn tail).
 //
 // Honesty limit: only damage leaving a structural or cryptographic
-// trace is detectable. Top-level keys are fully guarded (canonical
-// lowercase [a-z0-9_], no duplicates or fold-collisions), but that scan is
-// top-level only: a duplicate or case/fold-variant key inside a nested
-// object (an event body) is NOT rejected. Deleting whole records off the END of the file
+// trace is detectable. Top-level keys are constrained to canonical
+// lowercase [a-z0-9_] with no duplicates, so a case or Unicode variant of
+// any top-level key is refused. Two limits remain: the scan reads DECODED
+// keys, so an escaped spelling of a canonical key still reads as that key
+// (a JSON reader agrees; only a raw-byte auditor would differ); and it is
+// top-level only — a duplicate or variant key inside a nested object (an
+// event body) is NOT rejected. Deleting whole records off the END of the file
 // is INVISIBLE here — the truncated file is a valid, shorter chain.
 // Catching that needs a caller-held expected Head; this package keeps
 // none itself.

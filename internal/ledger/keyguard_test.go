@@ -123,8 +123,8 @@ func TestAppendRefusesBadKeyAndLeavesChainUnchanged(t *testing.T) {
 	}
 	for name, bad := range badKeyRecords(h1) {
 		t.Run(name, func(t *testing.T) {
-			if err := c.Append([]byte(bad)); err == nil {
-				t.Fatal("Append accepted a bad-key record")
+			if err := c.Append([]byte(bad)); !errors.Is(err, errNonCanonicalKey) {
+				t.Fatalf("Append should reject a bad-key record with errNonCanonicalKey, got %v", err)
 			}
 			if c.Prev() != h1 || c.Count() != 1 {
 				t.Fatalf("chain mutated: prev=%s count=%d", c.Prev(), c.Count())
