@@ -1,0 +1,38 @@
+# A ledger record whose only defect is a duplicate top-level key ("prev"
+# appears twice) is reported by `audit verify` as a broken chain at that
+# line — never as clean and never as a torn tail — even though a record
+# follows it. Go's decoder keeps the last "prev", so the chain linkage is
+# otherwise valid; a case-sensitive auditor would read the first.
+
+# The same chain without the duplicate key verifies clean, so the verdict
+# below is caused by the key alone.
+exec agenthof audit verify control --control-log clean.jsonl
+stdout 'control head: seq=3 sha256=[0-9a-f]{64}'
+! stdout 'broken'
+
+! exec agenthof audit verify control --control-log control.jsonl
+stdout 'ledger chain broken at line 2'
+! stdout 'torn'
+! stdout 'control head: seq=3'
+
+# A LONE variant of a non-chain key ("Note", no lowercase twin) is refused
+# too: every top-level key must be lowercase [a-z0-9_]. The chain linkage of
+# that record is otherwise valid.
+! exec agenthof audit verify control --control-log lone.jsonl
+stdout 'ledger chain broken at line 2'
+! stdout 'torn'
+! stdout 'control head: seq=3'
+
+-- control.jsonl --
+{"prev":"","seq":1,"note":"a"}
+{"prev":"x","prev":"e15e4132789ee0bbb9554c69faa8ad5f8e43fbb17e6b3524086916b6eb37a062","seq":2,"note":"b"}
+{"prev":"e684e69717d472508ea387f621644f5a546dab0f4d08ea7174289808daec25bb","seq":3,"note":"c"}
+
+-- clean.jsonl --
+{"prev":"","seq":1,"note":"a"}
+{"prev":"e15e4132789ee0bbb9554c69faa8ad5f8e43fbb17e6b3524086916b6eb37a062","seq":2,"note":"b"}
+{"prev":"a5ca81d3d8f07c432a2648c93f36b0b82e276d04f2850e9d3ba13bffcbad6b44","seq":3,"note":"c"}
+-- lone.jsonl --
+{"prev":"","seq":1,"note":"a"}
+{"prev":"e15e4132789ee0bbb9554c69faa8ad5f8e43fbb17e6b3524086916b6eb37a062","seq":2,"Note":"b"}
+{"prev":"485e1e48c7ed0a158b03cb3bc557e47ca80d3077a493098483835d6a7972c7c4","seq":3,"note":"c"}
