@@ -17,10 +17,12 @@
 // apparently interrupted write. Broken (*ChainBrokenError) is any
 // record, final or not, whose JSON parses but disagrees with the
 // chain: a wrong "prev", a "seq" breaking contiguity or the chain's
-// seq/no-seq mode, or (non-final only) a JSON syntax error. Either way
-// the valid prefix verified before the problem is returned with its
-// Head, so a caller can decide how to proceed (e.g. truncate a torn
-// tail).
+// seq/no-seq mode, a duplicate or case-fold-colliding top-level key (or a
+// "prev"/"seq" not spelled byte-exactly) — such a record reads differently
+// to a case-sensitive auditor and is never a torn write — or (non-final
+// only) a JSON syntax error. Either way the valid prefix verified before the
+// problem is returned with its Head, so a caller can decide how to proceed
+// (e.g. truncate a torn tail).
 //
 // Honesty limit: only damage leaving a structural or cryptographic
 // trace is detectable. Deleting whole records off the END of the file
@@ -52,8 +54,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // lockTimeout bounds how long Open(Locked) and ReadVerify(path, Locked)
@@ -178,19 +182,83 @@ type lineFields struct {
 	Seq  *uint64 `json:"seq"`
 }
 
-// parseLineFields errors both on a JSON syntax error and on a
-// syntactically valid object missing "prev" — both make the line
-// unparseable for chain purposes (present-but-empty "prev" is fine;
-// that is the genesis record).
+// parseLineFields errors in three cases: a JSON syntax (or type) error; a
+// syntactically valid object missing "prev" — both make the line unparseable
+// for chain purposes (present-but-empty "prev" is fine; that is the genesis
+// record); and a top-level key violation (errNonCanonicalKey), which takes
+// precedence over a type error so a bad-key record is never mistaken for a
+// torn write.
 func parseLineFields(raw []byte) (lineFields, error) {
 	var p lineFields
 	if err := json.Unmarshal(raw, &p); err != nil {
+		var syn *json.SyntaxError
+		if !errors.As(err, &syn) && errors.Is(checkTopLevelKeys(raw), errNonCanonicalKey) {
+			return p, errNonCanonicalKey
+		}
+		return p, err
+	}
+	if err := checkTopLevelKeys(raw); err != nil {
 		return p, err
 	}
 	if p.Prev == nil {
 		return p, fmt.Errorf(`missing "prev" field`)
 	}
 	return p, nil
+}
+
+// errNonCanonicalKey marks a complete record whose top-level keys read
+// differently to this verifier than to a case-sensitive one: a duplicate key,
+// two keys that case-fold together, or a "prev"/"seq" not spelled byte-exactly.
+var errNonCanonicalKey = errors.New("ledger: non-canonical or duplicate top-level key")
+
+// foldKey maps s to a canonical member of its Unicode simple-fold orbit, so
+// two keys share a foldKey exactly when strings.EqualFold holds between them
+// (encoding/json matches object keys by the same fold).
+func foldKey(s string) string {
+	return strings.Map(func(r rune) rune {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < m {
+				m = f
+			}
+		}
+		return m
+	}, s)
+}
+
+// checkTopLevelKeys scans only the top-level keys of the JSON object raw (the
+// caller has already syntax-checked it) and returns errNonCanonicalKey on a
+// duplicate or fold-colliding key, or on a "prev"/"seq" not byte-exact. Nested
+// objects are skipped whole: only the top level carries chain fields.
+func checkTopLevelKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil // not an object; Unmarshal into the struct already decided
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return errNonCanonicalKey // unreachable for an object; fail closed
+		}
+		if (key != "prev" && strings.EqualFold(key, "prev")) || (key != "seq" && strings.EqualFold(key, "seq")) {
+			return errNonCanonicalKey
+		}
+		fk := foldKey(key)
+		if _, dup := seen[fk]; dup {
+			return errNonCanonicalKey
+		}
+		seen[fk] = struct{}{}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Open opens (creating it if needed) the ledger at path and verifies
@@ -518,6 +586,11 @@ func loadChain(r io.Reader, s Start) (records []Record, head Head, seqEstablishe
 		}
 		fields, perr := parseLineFields(ln.raw)
 		if perr != nil {
+			// A complete, newline-terminated record with bad keys is not a
+			// truncated write, even as the final line.
+			if errors.Is(perr, errNonCanonicalKey) {
+				return fail(&ChainBrokenError{Line: i + 1})
+			}
 			if isFinal {
 				return fail(&TornError{Offset: byteOffset})
 			}
