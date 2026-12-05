@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -66,7 +67,9 @@ func ParseManifest(data []byte, resolved string) (Manifest, error) {
 	if err := dec.Decode(&m); err != nil {
 		return Manifest{}, fmt.Errorf("manifest: %w", err)
 	}
-	if dec.More() {
+	// dec.More() is false before a stray ']' or '}', so it would accept
+	// {...}]; the next token must be a clean EOF (trailing whitespace is fine).
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return Manifest{}, errors.New("manifest: trailing data after the object")
 	}
 	if m.V != ManifestVersion {
