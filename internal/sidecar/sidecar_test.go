@@ -266,9 +266,21 @@ func TestTwoWritersLeaveOneWholeSidecar(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// Unlocked writers race on a read-modify-write, so lost updates may drop the
+	// surviving count well below perWriter — as few as one. The design does not
+	// promise every record survives; it promises wholeness: every read sees a
+	// complete, decodable, in-cap file (never torn or partial), so the only count
+	// bound is 1..2*perWriter, and every surviving record is byte-for-byte one of
+	// the records that was written.
 	got, found, err := sidecar.Read(p)
-	if err != nil || !found || len(got) < perWriter || len(got) > 2*perWriter {
-		t.Fatalf("sidecar not whole: %d records (want %d..%d) found=%v err=%v", len(got), perWriter, 2*perWriter, found, err)
+	if err != nil || !found || len(got) < 1 || len(got) > 2*perWriter {
+		t.Fatalf("sidecar not whole: %d records (want 1..%d) found=%v err=%v", len(got), 2*perWriter, found, err)
+	}
+	wantLine, _ := json.Marshal(rec(3))
+	for i, r := range got {
+		if gotLine, _ := json.Marshal(r); string(gotLine) != string(wantLine) {
+			t.Fatalf("record %d is corrupt, not the written record: %s", i, gotLine)
+		}
 	}
 	ents, _ := os.ReadDir(filepath.Dir(p))
 	if len(ents) != 1 {

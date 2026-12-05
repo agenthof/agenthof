@@ -170,9 +170,10 @@ func pathFault(name string, err error) error {
 // a torn line. It reads what is there first, so an unreadable existing
 // sidecar is an error, never silently replaced; a record Read would refuse
 // (over a field cap, or past MaxRecords) is refused here rather than written.
-// Append does not lock: serializing writers is the caller's job (LockPath);
-// two unlocked writers each leave a whole file, but one may lose the other's
-// record.
+// Append does not lock: serializing writers is the caller's job (LockPath).
+// Unlocked writers each leave a whole file (temp+rename, never torn), but
+// racing read-modify-writes may lose records — the surviving count can fall
+// well below what either writer appended, down to a single record.
 func Append(path, runID string, r Record) error {
 	if fault := fieldFault(r); fault != "" {
 		return fmt.Errorf("sidecar record: %s", fault)
