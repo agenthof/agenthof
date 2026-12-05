@@ -33,7 +33,9 @@ func testRecordKeys(t *testing.T, raw []byte) (keys []string, seq json.RawMessag
 			t.Fatalf("value of key %q in accepted record %q: %v", key, raw, err)
 		}
 		keys = append(keys, key)
-		if key == "seq" {
+		// A literal null decodes to an absent seq in the parser, so it is
+		// absent here too.
+		if key == "seq" && !bytes.Equal(val, []byte("null")) {
 			seq = val
 		}
 	}
@@ -59,6 +61,7 @@ func FuzzLedgerVerifyReader(f *testing.F) {
 	f.Add([]byte(r1+"\n"+`{"prev":"`+h1+`","PREV":"x","seq":2}`+"\n"), "", uint64(0))
 	f.Add([]byte(r1+"\n"+`{"prev":"`+h1+`","seq":2,"Note":"b"}`+"\n"), "", uint64(0))
 	f.Add([]byte(r2+"\n"), h1, uint64(1))
+	f.Add([]byte(`{"prev":"","seq":null}`+"\n"), "", uint64(0))
 
 	f.Fuzz(func(t *testing.T, data []byte, prev string, base uint64) {
 		s := Start{Prev: prev, Base: base}
