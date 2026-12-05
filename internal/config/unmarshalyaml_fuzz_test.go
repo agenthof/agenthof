@@ -28,7 +28,7 @@ func uyKeys(n *yaml.Node) (keys []*yaml.Node, vals []*yaml.Node, hasMerge bool) 
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k := n.Content[i]
-		if k.Tag == "!!merge" || k.Value == "<<" {
+		if k.Value == "<<" {
 			hasMerge = true
 		}
 		keys = append(keys, k)
@@ -49,6 +49,7 @@ func FuzzToolGrantUnmarshal(f *testing.F) {
 		"- a",
 		"{resource: x, tools: [a], mode: bogus}",
 		"{resource: x, tools: [a], extra: 1}",
+		"{resource: x, !!merge tools: [a], mode: read-only}", // !!merge-tagged non-<< key: ordinary, accepted
 	} {
 		f.Add([]byte(s))
 	}
@@ -158,6 +159,27 @@ func TestUnmarshalYAMLRetiredSpellingsRejected(t *testing.T) {
 	} {
 		if err := yaml.Unmarshal([]byte(tc.in), tc.into); err == nil {
 			t.Errorf("%s: %q accepted, want rejected", tc.name, tc.in)
+		}
+	}
+}
+
+// TestUnmarshalYAMLValidSeedsAccepted pins that each valid seed of the three
+// fuzz targets is accepted, so the corpus keeps exercising the accept path.
+func TestUnmarshalYAMLValidSeedsAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		into any
+	}{
+		{"grant list", "{resource: x, tools: [a, b], mode: read-only}", &ToolGrant{}},
+		{"grant wildcard", "{resource: x, tools: ['*'], mode: read-write}", &ToolGrant{}},
+		{"grant merge-tagged key", "{resource: x, !!merge tools: [a], mode: read-only}", &ToolGrant{}},
+		{"exec runtime", "{runtime: refbox, url: 'unix:///x', timeout: 5s}", &ExecConfig{}},
+		{"exec runtime mode-less", "{allow: [{exe: ls}]}", &ExecConfig{}},
+		{"gateway allow", "{allow: [x]}", &GatewayConfig{}},
+	} {
+		if err := yaml.Unmarshal([]byte(tc.in), tc.into); err != nil {
+			t.Errorf("%s: %q rejected: %v", tc.name, tc.in, err)
 		}
 	}
 }
