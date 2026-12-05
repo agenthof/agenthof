@@ -1,0 +1,10 @@
+# A segment manifest with a stray closing bracket after its object is refused
+# by `audit verify control` as an unusable manifest, naming the trailing data —
+# never read as a valid manifest.
+! exec agenthof audit verify control --control-log control.jsonl
+stdout 'trailing data after the object'
+
+-- control.jsonl --
+{"prev":"","seq":1,"note":"a"}
+-- control.jsonl.segments --
+{"v":"1"}]
