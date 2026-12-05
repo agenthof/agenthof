@@ -201,6 +201,24 @@ func jcsNumber(buf *bytes.Buffer, f float64) error {
 // checkExactInteger rejects an integer literal that float64 cannot hold
 // exactly: RFC 8785 numbers are IEEE 754 doubles, so signing such a value
 // would silently canonicalize a rounded one.
+//
+// A consequence is that canonicalization is not idempotent on a large exact
+// integer, and that is intentional. jcsNumber emits the ECMAScript shortest
+// form, so 2^60 (1152921504606846976, which float64 does hold exactly)
+// canonicalizes to the literal 1152921504606847000 — a value this function
+// would then reject if it were fed back in. That is safe because the canonical
+// bytes are an output only: signedBody's result is used solely as an ed25519
+// signing payload and as a SHA-256 digest, never re-parsed as JSON, and Sign
+// re-marshals the card's original json.Number literals verbatim. So Sign and
+// Verify canonicalize the same source literal and always agree. The property
+// that holds for any input x: if canonicalizing x succeeds with output y, then
+// canonicalizing y either returns y unchanged or fails with this
+// exact-integer error — never a different canonical form.
+//
+// This is deliberately stricter than RFC 8785: a document another signer
+// canonicalized to the integer literal 1152921504606847000 is refused here
+// rather than read as the double 2^60. That is fail-closed — it can only
+// refuse a card, never accept or forge one.
 func checkExactInteger(lit string, f float64) error {
 	if strings.ContainsAny(lit, ".eE") {
 		return nil
