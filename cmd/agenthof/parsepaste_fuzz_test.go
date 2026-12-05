@@ -72,3 +72,16 @@ func FuzzParsePaste(f *testing.F) {
 		}
 	})
 }
+
+// TestParsePasteFuzzValidSeedsAccepted pins that the accepting seeds are accepted.
+func TestParsePasteFuzzValidSeedsAccepted(t *testing.T) {
+	for _, s := range []string{
+		`{"command":"npx","args":["-y","server"],"env":{"API_KEY":"x"}}`,
+		`{"mcpServers":{"one":{"command":"srv","args":["a"],"env":{"B":"x","A":"x"}}}}`,
+		`{"command":"srv","env":{"A=B":"x"}}`,
+	} {
+		if _, _, err := parsePaste(bytes.NewReader([]byte(s))); err != nil {
+			t.Errorf("parsePaste(%q): %v", s, err)
+		}
+	}
+}

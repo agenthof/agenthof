@@ -15,13 +15,14 @@ const (
 
 // fuzzTopKeys lists the top-level keys of a JSON object with a json.Decoder
 // walk of its own, never through the code under test.
-func fuzzTopKeys(t *testing.T, raw []byte) []string {
+// ok is false when raw is not a JSON object (a degenerate accepted card such
+// as a bare null), in which case there are no keys to walk.
+func fuzzTopKeys(t *testing.T, raw []byte) (keys []string, ok bool) {
 	t.Helper()
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		t.Fatalf("accepted card is not a JSON object: %q (%v)", raw, err)
+		return nil, false
 	}
-	var keys []string
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -37,7 +38,7 @@ func fuzzTopKeys(t *testing.T, raw []byte) []string {
 		}
 		keys = append(keys, key)
 	}
-	return keys
+	return keys, true
 }
 
 func FuzzAgentcardParse(f *testing.F) {
@@ -48,6 +49,7 @@ func FuzzAgentcardParse(f *testing.F) {
 		fuzzHostCard,
 		`{"name":"no-extension"}`,
 		`{"name":"a","tools":1,"TOOLS":2}`,
+		`null`,
 	} {
 		f.Add([]byte(s))
 	}
@@ -66,6 +68,20 @@ func FuzzAgentcardParse(f *testing.F) {
 		if !reflect.DeepEqual(c, c2) {
 			t.Fatalf("Parse is not deterministic for %q", b)
 		}
+		if keys, ok := fuzzTopKeys(t, b); ok {
+			for i, k := range keys {
+				for _, k2 := range keys[i+1:] {
+					if strings.EqualFold(k, k2) {
+						t.Fatalf("accepted card has fold-equal top-level keys %q and %q: %q", k, k2, b)
+					}
+				}
+				for _, r := range k {
+					if r > 127 {
+						t.Fatalf("accepted card has non-ASCII top-level key %q: %q", k, b)
+					}
+				}
+			}
+		}
 		if ext, err := c.Extension(); err == nil && ext.Artifact == "" && ext.HostProgram == nil {
 			t.Fatalf("accepted extension carries no artifact form for %q", b)
 		}
@@ -79,6 +95,7 @@ func FuzzAgentcardSignedBody(f *testing.F) {
 		`{"name":"a","SIGNATURES":[{"protected":"e30"}]}`,
 		testBody,
 		fuzzHostCard,
+		`null`,
 	} {
 		f.Add([]byte(s))
 	}
@@ -87,8 +104,13 @@ func FuzzAgentcardSignedBody(f *testing.F) {
 		if err != nil {
 			return
 		}
+		inKeys, isObj := fuzzTopKeys(t, b)
+		if !isObj {
+			// A degenerate accepted card (bare null): no key walk applies.
+			return
+		}
 		var exact, variant bool
-		for _, k := range fuzzTopKeys(t, b) {
+		for _, k := range inKeys {
 			switch {
 			case k == "signatures":
 				exact = true
@@ -108,7 +130,10 @@ func FuzzAgentcardSignedBody(f *testing.F) {
 			// refusing is fail-closed, so there is nothing to compare.
 			return
 		}
-		keys := fuzzTopKeys(t, body)
+		keys, bodyObj := fuzzTopKeys(t, body)
+		if !bodyObj {
+			t.Fatalf("signed body is not a JSON object: %q", body)
+		}
 		for _, k := range keys {
 			if strings.EqualFold(k, "signatures") {
 				t.Fatalf("signed body still carries %q: %q", k, body)
@@ -208,4 +233,28 @@ func FuzzAgentcardCheckHeaders(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestAgentcardFuzzValidSeedsAccepted pins that the accepting seeds are
+// accepted by Parse, signedBody and checkHeaders, so the oracles above never
+// run on reject paths alone.
+func TestAgentcardFuzzValidSeedsAccepted(t *testing.T) {
+	for _, s := range []string{fuzzSigCard, fuzzHostCard, `{"name":"no-extension"}`, testBody} {
+		if _, err := Parse([]byte(s)); err != nil {
+			t.Errorf("Parse(%q): %v", s, err)
+		}
+		if _, err := signedBody([]byte(s)); err != nil {
+			t.Errorf("signedBody(%q): %v", s, err)
+		}
+	}
+	good := `{"alg":"EdDSA","kid":"k1"}`
+	for _, hdr := range []string{"", `{"note":"x"}`, "null"} {
+		sig := Signature{Protected: b64.EncodeToString([]byte(good))}
+		if hdr != "" {
+			sig.Header = []byte(hdr)
+		}
+		if kid, err := checkHeaders(sig); err != nil || kid != "k1" {
+			t.Errorf("checkHeaders(hdr %q) = %q, %v", hdr, kid, err)
+		}
+	}
 }

@@ -81,7 +81,10 @@ func FuzzToolGrantUnmarshal(f *testing.F) {
 				}
 			}
 		}
-		if !merged && (!hasTools || !hasMode) {
+		if merged {
+			t.Fatalf("accepted a grant with a merge key: %q", b)
+		}
+		if !hasTools || !hasMode {
 			t.Fatalf("accepted a bare grant (tools=%v mode=%v): %q", hasTools, hasMode, b)
 		}
 	})

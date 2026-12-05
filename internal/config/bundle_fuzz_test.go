@@ -151,3 +151,16 @@ func FuzzHashFiles(f *testing.F) {
 		}
 	})
 }
+
+// TestBundleFuzzValidSeedsAccepted pins that the accepting seeds are accepted,
+// so the success-path oracles above are not vacuous.
+func TestBundleFuzzValidSeedsAccepted(t *testing.T) {
+	for _, p := range []string{"agents/x.yaml", "gateway.yaml", "roles/.x.yml"} {
+		if !ValidBundlePath(p) {
+			t.Errorf("ValidBundlePath(%q) = false, want true", p)
+		}
+	}
+	if _, err := HashFiles(map[string][]byte{"agents/a.yaml": []byte("x"), "workflows/b.yaml": []byte("y"), "gateway.yaml": []byte("z")}); err != nil {
+		t.Fatalf("HashFiles on valid keys: %v", err)
+	}
+}

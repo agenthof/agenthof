@@ -35,7 +35,7 @@ func integrityDocCount(data []byte) int {
 // second parse must be a fixed point).
 func FuzzParseIntegrity(f *testing.F) {
 	f.Add([]byte("sink: local\nanchor: none\n"))
-	f.Add([]byte("sink: worm\nsink_backend:\n  kind: s3-object-lock\n  url: https://store.example.com/bucket\n  mode: compliance\n  retention: 7y\n"))
+	f.Add([]byte("sink: worm\nsink_backend:\n  kind: s3-object-lock\n  url: https://store.example.com/bucket\n  mode: compliance\n  retention: 7y\n  credential:\n    credential_source: static_env\n    client_auth: sigv4\n    client_id_env: AK\n    client_secret_env: SK\n"))
 	f.Add([]byte("anchor: tlog\nanchor_backend:\n  url: https://log.example.com\n"))
 	f.Add([]byte(""))
 	f.Add([]byte("# only a comment\n"))
@@ -95,4 +95,23 @@ func FuzzParseRetention(f *testing.F) {
 			t.Fatalf("ParseRetention(%q) = %v, overflowed", s, d)
 		}
 	})
+}
+
+// TestIntegrityFuzzValidSeedsAccepted pins that the accepting seeds are
+// accepted, so the success-path oracles above are not vacuous.
+func TestIntegrityFuzzValidSeedsAccepted(t *testing.T) {
+	for _, s := range []string{
+		"sink: local\nanchor: none\n",
+		"sink: worm\nsink_backend:\n  kind: s3-object-lock\n  url: https://store.example.com/bucket\n  mode: compliance\n  retention: 7y\n  credential:\n    credential_source: static_env\n    client_auth: sigv4\n    client_id_env: AK\n    client_secret_env: SK\n",
+		"anchor: tlog\nanchor_backend:\n  url: https://log.example.com\n",
+	} {
+		if _, err := ParseIntegrity([]byte(s)); err != nil {
+			t.Errorf("ParseIntegrity(%q): %v", s, err)
+		}
+	}
+	for _, s := range []string{"30d", "7y", "1d", "100y", "36500d"} {
+		if _, err := ParseRetention(s); err != nil {
+			t.Errorf("ParseRetention(%q): %v", s, err)
+		}
+	}
 }

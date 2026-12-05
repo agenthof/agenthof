@@ -65,3 +65,19 @@ func FuzzDecodeAttestation(f *testing.F) {
 		}
 	})
 }
+
+// TestDecodeAttestationValidSeedsAccepted pins that the accepting seeds are accepted.
+func TestDecodeAttestationValidSeedsAccepted(t *testing.T) {
+	for _, c := range []struct{ doc, rt string }{
+		{`{"runtime":"refbridge","session":"s1","command":["srv","--x"],"pid":42,"spawn":1,"credential_env":"TOKEN","env_names":["PATH","TOKEN"],"materialization":"env-at-spawn"}`, "refbridge"},
+		{`{"runtime":"refexec","session":"s1","command":["ls"],"pid":7,"spawn":1,"env_names":["PATH"],"confiner":"podman","confiner_opts":["no-net"]}`, "refexec"},
+	} {
+		var raw any
+		if err := json.Unmarshal([]byte(c.doc), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if a, err := decodeAttestation(raw, c.rt); err != nil || a == nil {
+			t.Fatalf("valid %s seed rejected: %v", c.rt, err)
+		}
+	}
+}

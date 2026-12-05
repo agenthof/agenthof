@@ -23,6 +23,7 @@ func FuzzJCS(f *testing.F) {
 		`[1,2,3]`,
 		`"text"`,
 		`{"b":1,"a":2,"signatures":[]}`,
+		`null`,
 	} {
 		f.Add([]byte(s))
 	}
@@ -43,6 +44,11 @@ func FuzzJCS(f *testing.F) {
 		if err := json.Unmarshal(b, &want); err != nil {
 			// A number outside float64 range decodes under UseNumber but
 			// not here; there is nothing to compare against.
+			return
+		}
+		if want == nil {
+			// An accepted non-object (a bare null) has no members to
+			// compare; only the UTF-8 guarantee above applies.
 			return
 		}
 		delete(want, "signatures")
@@ -67,4 +73,16 @@ func FuzzJCS(f *testing.F) {
 			t.Fatalf("canonical form is not stable:\n first:  %q\n second: %q", y, z)
 		}
 	})
+}
+
+// TestJCSFuzzValidSeedsAccepted pins that the accepting seeds canonicalize.
+func TestJCSFuzzValidSeedsAccepted(t *testing.T) {
+	for _, s := range []string{
+		fuzzSigCard, `{"n":9007199254740992,"m":-0,"k":1E3}`, `{"s":"😀 é \u0000 \/"}`,
+		`{"a":{"b":{"c":{"d":{"e":{"f":[[[[1]]]]}}}}}}`, `{"b":1,"a":2,"signatures":[]}`, `null`,
+	} {
+		if _, err := signedBody([]byte(s)); err != nil {
+			t.Errorf("signedBody(%q): %v", s, err)
+		}
+	}
 }

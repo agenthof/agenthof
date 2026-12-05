@@ -12,8 +12,9 @@ import (
 
 // testRecordKeys reads the top-level keys of one accepted record, in order,
 // with a json.Decoder walk of its own, never through the parser under test.
-// seq is the raw value of the "seq" key, or nil when the record has none.
-func testRecordKeys(t *testing.T, raw []byte) (keys []string, seq json.RawMessage) {
+// seq is the raw value of the "seq" key, or nil when the record has none;
+// prev is the decoded value of the "prev" key.
+func testRecordKeys(t *testing.T, raw []byte) (keys []string, seq json.RawMessage, prev string) {
 	t.Helper()
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -33,13 +34,31 @@ func testRecordKeys(t *testing.T, raw []byte) (keys []string, seq json.RawMessag
 			t.Fatalf("value of key %q in accepted record %q: %v", key, raw, err)
 		}
 		keys = append(keys, key)
+		if key == "prev" {
+			if err := json.Unmarshal(val, &prev); err != nil {
+				t.Fatalf("accepted record has non-string prev %s: %q", val, raw)
+			}
+		}
 		// A literal null decodes to an absent seq in the parser, so it is
 		// absent here too.
 		if key == "seq" && !bytes.Equal(val, []byte("null")) {
 			seq = val
 		}
 	}
-	return keys, seq
+	return keys, seq, prev
+}
+
+// testCanonicalKey is the key rule restated test-side: [a-z0-9_]+.
+func testCanonicalKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for _, r := range k {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func sum(raw string) string {
@@ -129,10 +148,17 @@ func FuzzLedgerVerifyReader(f *testing.F) {
 
 		seqMode := false
 		for i, rec := range records {
-			keys, seq := testRecordKeys(t, rec.Raw)
+			keys, seq, prevHash := testRecordKeys(t, rec.Raw)
+			wantPrev := s.Prev
+			if i > 0 {
+				wantPrev = sum(string(records[i-1].Raw))
+			}
+			if prevHash != wantPrev {
+				t.Fatalf("accepted record %d prev %q, want %q: %q", i+1, prevHash, wantPrev, rec.Raw)
+			}
 			seen := make(map[string]struct{}, len(keys))
 			for _, k := range keys {
-				if !canonicalKey(k) {
+				if !testCanonicalKey(k) {
 					t.Fatalf("accepted record %d has non-canonical key %q: %q", i+1, k, rec.Raw)
 				}
 				if _, dup := seen[k]; dup {
@@ -156,4 +182,17 @@ func FuzzLedgerVerifyReader(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestLedgerFuzzValidSeedsAccepted pins that the accepting seeds are accepted.
+func TestLedgerFuzzValidSeedsAccepted(t *testing.T) {
+	r1 := `{"prev":"","seq":1,"note":"a"}`
+	h1 := sum(r1)
+	r2 := `{"prev":"` + h1 + `","seq":2,"note":"b"}`
+	if recs, _, err := VerifyReader(bytes.NewReader([]byte(r1+"\n"+r2+"\n")), Start{}); err != nil || len(recs) != 2 {
+		t.Fatalf("two-record seed: %d records, %v", len(recs), err)
+	}
+	if recs, _, err := VerifyReader(bytes.NewReader([]byte(r2+"\n")), Start{Prev: h1, Base: 1}); err != nil || len(recs) != 1 {
+		t.Fatalf("continuation seed: %d records, %v", len(recs), err)
+	}
 }

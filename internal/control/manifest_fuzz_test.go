@@ -47,3 +47,13 @@ func FuzzParseManifest(f *testing.F) {
 		}
 	})
 }
+
+// TestParseManifestValidSeedAccepted pins that the accepting seed is accepted.
+func TestParseManifestValidSeedAccepted(t *testing.T) {
+	const valid = `{"v":"segments/1","log_id":"abababababababababababababababab","segments":[{"n":1,"file":"control.jsonl.seg-000001","first_seq":1,"head_seq":5,"head_hash":"1111111111111111111111111111111111111111111111111111111111111111","sha256":"2222222222222222222222222222222222222222222222222222222222222222","bytes":10,"sealed_at":"2026-10-15T09:00:00Z"}]}`
+	for _, in := range []string{valid, valid + "\n"} {
+		if _, err := ParseManifest([]byte(in), "/root/control.jsonl"); err != nil {
+			t.Fatalf("valid seed rejected: %v", err)
+		}
+	}
+}
