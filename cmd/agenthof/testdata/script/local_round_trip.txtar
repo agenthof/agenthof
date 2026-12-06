@@ -1,0 +1,150 @@
+# The committed local round-trip configuration shape (examples/local-round-trip,
+# placeholders filled with dummy values) is a valid, applyable configuration,
+# and ask fails closed when its spawn supervisor is unreachable: nothing runs,
+# nothing is printed to stdout. Hermetic: no model, no compartment.
+
+# apply accepts the documented base configuration
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as dana@example.com --groups spawn-users
+
+# the base shape alone has no spawn targets yet (enrolling the hub agents adds
+# them): ask refuses, printing nothing
+! exec agenthof ask --yes --as dana@example.com --groups spawn-users --config cfg --control-log ctl/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
+! stdout '.|\n'
+stderr 'may_spawn lists no workflow to route to'
+
+# with spawn targets present (as after enrolling router-chat and generic-chat)
+# the same shape also applies
+exec agenthof apply --config cfg2 --control-log ctl2/control.jsonl --as dana@example.com --groups spawn-users
+
+# the supervisor socket does not exist: the classifier cannot start, ask fails
+# closed with nothing on stdout
+! exec agenthof ask --yes --as dana@example.com --groups spawn-users --config cfg2 --control-log ctl2/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
+! stdout '.|\n'
+stderr 'ask r-[0-9a-f]{16}: .*spawn compartment unavailable'
+
+-- cfg/gateway.yaml --
+refbox_socket_dir: /nonexistent/agenthof-refbox
+spawn_supervisor: unix:///nonexistent/agenthof-spawn/refspawn.sock
+spawn:
+  max_depth: 3
+  max_parallel: 2
+  max_total_spawns: 8
+step_timeout: 3m
+models:
+  router:
+    endpoint: http://localhost:4000
+    model: router
+    api_key_env: AGENTHOF_GATEWAY_KEY
+  chat:
+    endpoint: http://localhost:4000
+    model: chat
+    api_key_env: AGENTHOF_GATEWAY_KEY
+trusted_signers:
+  - {kid: f07e492a38568409cbcb459b1feac8b70e08eec00149ac1981b4f9c053412404, key: k2troapQ5SHzGpMeckKzHBUNcI517qZmiX/bw9Bl05o=}
+-- cfg/agents/orchestrator.yaml --
+name: orchestrator
+description: routes a request to the agent that answers it
+model: chat
+instruction: Route.
+output: output
+execution: fronted
+endpoint: unix:///nonexistent/agenthof-refbox/agent.sock
+may_spawn:
+-- cfg/workflows/ask.yaml --
+name: ask
+description: ask
+steps:
+  - name: ask
+    agent: orchestrator
+-- cfg/roles/lead.yaml --
+name: lead
+description: Applies the configuration and enrolls agents
+workflows: [ask]
+allowed_groups: ["spawn-users"]
+control: [apply, enroll]
+-- cfg/roles/orchestrator.yaml --
+name: orchestrator
+description: Runs ask
+workflows: [ask]
+allowed_groups: ["spawn-users"]
+-- cfg2/gateway.yaml --
+refbox_socket_dir: /nonexistent/agenthof-refbox
+spawn_supervisor: unix:///nonexistent/agenthof-spawn/refspawn.sock
+spawn:
+  max_depth: 3
+  max_parallel: 2
+  max_total_spawns: 8
+step_timeout: 3m
+models:
+  router:
+    endpoint: http://localhost:4000
+    model: router
+    api_key_env: AGENTHOF_GATEWAY_KEY
+  chat:
+    endpoint: http://localhost:4000
+    model: chat
+    api_key_env: AGENTHOF_GATEWAY_KEY
+trusted_signers:
+  - {kid: f07e492a38568409cbcb459b1feac8b70e08eec00149ac1981b4f9c053412404, key: k2troapQ5SHzGpMeckKzHBUNcI517qZmiX/bw9Bl05o=}
+-- cfg2/agents/orchestrator.yaml --
+name: orchestrator
+description: routes a request to the agent that answers it
+model: chat
+instruction: Route.
+output: output
+execution: fronted
+endpoint: unix:///nonexistent/agenthof-refbox/agent.sock
+may_spawn:
+  - {role: router-chat, workflow: router-chat}
+  - {role: dev, workflow: generic-chat}
+-- cfg2/workflows/ask.yaml --
+name: ask
+description: ask
+steps:
+  - name: ask
+    agent: orchestrator
+-- cfg2/roles/lead.yaml --
+name: lead
+description: Applies the configuration and enrolls agents
+workflows: [ask]
+allowed_groups: ["spawn-users"]
+control: [apply, enroll]
+-- cfg2/roles/orchestrator.yaml --
+name: orchestrator
+description: Runs ask
+workflows: [ask]
+allowed_groups: ["spawn-users"]
+-- cfg2/agents/router.yaml --
+name: router
+model: router
+instruction: classify
+output: text
+endpoint: http://127.0.0.1:8080/
+-- cfg2/agents/chat.yaml --
+name: chat
+description: a general chat agent
+model: chat
+instruction: answer
+output: text
+grounding: generated
+endpoint: http://127.0.0.1:8080/
+-- cfg2/workflows/router-chat.yaml --
+name: router-chat
+description: classifies a request
+steps:
+  - name: s
+    agent: router
+-- cfg2/workflows/generic-chat.yaml --
+name: generic-chat
+description: answers general questions
+steps:
+  - name: s
+    agent: chat
+-- cfg2/roles/router-chat.yaml --
+name: router-chat
+workflows: [router-chat]
+allowed_groups: ["*"]
+-- cfg2/roles/dev.yaml --
+name: dev
+workflows: [generic-chat]
+allowed_groups: ["*"]
