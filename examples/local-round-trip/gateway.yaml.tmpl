@@ -1,0 +1,26 @@
+# Gateway config for the local round trip (scripts/local-round-trip.sh fills
+# the placeholder tokens). Both catalog models go through the local
+# LiteLLM (deploy/docker-compose.yml), which forwards to Ollama; the gateway
+# appends /v1/chat/completions itself. The key is read from the environment
+# (AGENTHOF_GATEWAY_KEY, equal to LiteLLM's master key) and is never written
+# to this file.
+refbox_socket_dir: @@REFBOX_SOCKET_DIR@@
+spawn_supervisor: @@SPAWN_SUPERVISOR@@
+spawn:
+  max_depth: 3
+  max_parallel: 2
+  max_total_spawns: 8
+step_timeout: 3m
+models:
+  router:
+    endpoint: http://localhost:4000
+    model: router
+    api_key_env: AGENTHOF_GATEWAY_KEY
+  chat:
+    endpoint: http://localhost:4000
+    model: chat
+    api_key_env: AGENTHOF_GATEWAY_KEY
+# The agents hub's published curator key: enroll accepts a card only if it is
+# signed by a key listed here.
+trusted_signers:
+  - {kid: f07e492a38568409cbcb459b1feac8b70e08eec00149ac1981b4f9c053412404, key: k2troapQ5SHzGpMeckKzHBUNcI517qZmiX/bw9Bl05o=}

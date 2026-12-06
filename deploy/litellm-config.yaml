@@ -3,5 +3,25 @@ model_list:
     litellm_params:
       model: anthropic/claude-haiku-4-5
       api_key: os.environ/ANTHROPIC_API_KEY
+  # The local round trip (scripts/local-round-trip.sh): both catalog models are
+  # served by a local Ollama (ollama pull llama3.2:3b).
+  - model_name: router
+    litellm_params:
+      model: ollama/llama3.2:3b
+      api_base: os.environ/OLLAMA_API_BASE
+  - model_name: chat
+    litellm_params:
+      model: ollama/llama3.2:3b
+      api_base: os.environ/OLLAMA_API_BASE
+  # Bring-your-own-Anthropic alternative: replace the two entries above with
+  # these and set ANTHROPIC_API_KEY.
+  # - model_name: router
+  #   litellm_params:
+  #     model: anthropic/claude-haiku-4-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  # - model_name: chat
+  #   litellm_params:
+  #     model: anthropic/claude-haiku-4-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

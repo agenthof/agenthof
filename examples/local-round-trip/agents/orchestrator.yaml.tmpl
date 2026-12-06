@@ -1,0 +1,8 @@
+name: orchestrator
+description: routes a request to the agent that answers it
+model: chat
+instruction: Route.
+output: output
+execution: fronted
+endpoint: unix://@@REFBOX_SOCKET_DIR@@/agent.sock
+may_spawn:

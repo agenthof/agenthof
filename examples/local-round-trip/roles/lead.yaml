@@ -1,0 +1,5 @@
+name: lead
+description: Applies the configuration and enrolls agents
+workflows: [ask]
+allowed_groups: ["spawn-users"]
+control: [apply, enroll]
