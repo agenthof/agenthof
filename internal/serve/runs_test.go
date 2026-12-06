@@ -222,7 +222,7 @@ func TestShutdownRefusesNewRunsCancelsInFlightAndWaits(t *testing.T) {
 		t.Fatal("Shutdown must cancel the base context every run derives from")
 	}
 	select {
-	case <-done:
+	case <-done: //nolint:errcheck // readiness probe: detects only whether Shutdown returned early; the error is checked at the final <-done below
 		t.Fatal("Shutdown returned while a slot was still held")
 	default:
 	}
