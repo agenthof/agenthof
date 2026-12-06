@@ -146,7 +146,7 @@ echo "building agenthof, refbridge, drive-agent and the compartment image..."
 go build -o "$WORK/agenthof" ./cmd/agenthof
 go build -o "$WORK/refbridge" ./deploy/refbridge
 cat >"$WORK/Containerfile" <<'EOF'
-FROM docker.io/library/golang:1.27.2 AS build
+FROM docker.io/library/golang:1.27.4 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY examples/drive-agent ./examples/drive-agent

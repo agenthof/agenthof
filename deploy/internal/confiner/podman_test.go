@@ -447,7 +447,7 @@ func TestPodmanRemoveRunsRmFAndUnblocksWait(t *testing.T) {
 		t.Fatalf("Remove must run `rm -f NAME`: %v", log)
 	}
 	select {
-	case <-waited:
+	case <-waited: //nolint:errcheck // signals that Wait returned after Remove; its error (the process was killed) is intentionally not inspected
 	case <-time.After(15 * time.Second):
 		t.Fatal("Wait did not return after Remove")
 	}
