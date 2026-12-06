@@ -8,7 +8,7 @@
 # the governed Drive read against a real Drive (Linux/Lima, plus Seatbelt on macOS) —
 # run by judgment on a developer machine, never by CI.
 .DEFAULT_GOAL := help
-.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-rag
+.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-rag
 
 GO ?= go
 UNAME_S ?= $(shell uname -s)
@@ -58,6 +58,12 @@ help:
 	@echo "    (scripts/e2e-ask-seatbelt.sh): the classifier and the answering agent, both signed hub"
 	@echo "    agents, each run contained; the answer, the receipt, the config-dir read denial and a"
 	@echo "    repointed-binary refusal. macOS only; same toolchain note and skip as acceptance-hub."
+	@echo "make acceptance-ask-model HUB_DIR=<hub checkout>"
+	@echo "    agenthof ask end to end under the real macOS Seatbelt backend with a REAL model"
+	@echo "    (scripts/e2e-ask-model-seatbelt.sh): scripts/local-round-trip.sh stands up LiteLLM in"
+	@echo "    front of Ollama (llama3.2:3b); asserts ledger facts, not content, the gateway key in no"
+	@echo "    ledger or artifact, and a fail-closed refusal with the model backend down. By judgment,"
+	@echo "    NEVER CI. Needs Docker, Ollama, go1.27.4 first on PATH; skips cleanly when unset/absent."
 	@echo "make acceptance-rag HUB_DIR=<hub checkout> [KEEP=1]"
 	@echo "    The grounded retrieval loop through agenthof ask under the real macOS Seatbelt backend"
 	@echo "    (scripts/e2e-rag-seatbelt.sh): rag-ingest, rag-retrieve and rag-research from the hub,"
@@ -204,6 +210,11 @@ acceptance-hub:
 # signed hub agents. Local/by-judgment, never CI; skips cleanly like acceptance-hub.
 acceptance-ask:
 	scripts/e2e-ask-seatbelt.sh
+
+# agenthof ask with a real model (Ollama via LiteLLM) under the real macOS Seatbelt
+# backend; setup comes from scripts/local-round-trip.sh. Local/by-judgment, never CI.
+acceptance-ask-model:
+	scripts/e2e-ask-model-seatbelt.sh
 
 # The grounded RAG loop (ingest, retrieve, research) through agenthof ask under the
 # real macOS Seatbelt backend, from the signed rag-* hub agents. By judgment, NEVER CI
