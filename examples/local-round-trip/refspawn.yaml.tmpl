@@ -1,0 +1,34 @@
+# refspawn (the spawn supervisor) config for the local round trip on the macOS
+# Seatbelt tier. scripts/local-round-trip.sh fills the placeholder tokens.
+# `ask` runs the INSTALLED snapshot under the control root, not the working
+# config directory, so BOTH are denied to every compartment: the working config
+# directory via deny_config_read, the control root (installed snapshot, signing
+# key, run ledgers) via deny_read. Each image is hash-bound: the supervisor
+# runs a program only if its bytes are the ones the enrolled card consented to.
+confiner: seatbelt
+socket: @@SUP_DIR@@/refspawn.sock
+spawn_root: @@SPAWN_ROOT@@
+store_root: @@STORE_ROOT@@
+pid_dir: @@PID_DIR@@
+deny_config_read: @@CFG_REAL@@
+deny_read:
+  - @@CTL_REAL@@
+images:
+  generic-chat: @@WORK@@/generic-chat
+  router-chat: @@WORK@@/router-chat
+timeout: 5m
+ready_timeout: 60s
+limits:
+  memory: 256m
+  cpus: "1"
+  pids: 64
+max_compartments: 3
+refexec:
+  command: [@@WORK@@/refexec]
+  timeout: 2m
+  limits:
+    memory: 256m
+    cpus: "1"
+    pids: 64
+  max_compartments: 2
+  env_allow: []
