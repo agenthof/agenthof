@@ -256,6 +256,14 @@ The governed core is real and runnable today:
   observed. On macOS Seatbelt the
   installed configuration is denied to the compartments by the supervisor's
   `deny_read`; on podman they have no host access by construction.
+- **A local round trip, no cloud** — `scripts/local-round-trip.sh --ask "…"`
+  stands up the whole `ask` loop on one macOS/arm64 machine: the real engine and
+  doors, the classifier and answering agent from the agents hub each run as a
+  governed child under Seatbelt, and a real model served by a local Ollama
+  through LiteLLM (or your own provider key). It is a development convenience:
+  the Compose-run LiteLLM is not a containment or production artifact, and
+  Linux is not yet supported. See
+  [`docs/local-round-trip.md`](docs/local-round-trip.md).
 - **Served runs and a read API** — `agenthof serve` hosts concurrent
   governed runs behind an HTTP API where every call carries the human's
   own OIDC token: start a run, poll it, read its ledger with an honest

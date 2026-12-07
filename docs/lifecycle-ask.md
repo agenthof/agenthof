@@ -24,6 +24,46 @@ Seatbelt, with the installed configuration denied to the compartments — see
 [`scripts/e2e-ask-seatbelt.sh`](../scripts/e2e-ask-seatbelt.sh), run with
 `make acceptance-ask`.
 
+## Try it locally
+
+You can run this whole loop on one Mac with no cloud account: a real engine,
+the four doors, the classifier and the leaf each in a Seatbelt compartment, and
+a real model served by a local Ollama. One script does it end to end; see
+[`local-round-trip.md`](local-round-trip.md). It is macOS/arm64 only today, and
+the model is real, not a stub.
+
+### The local topology
+
+```
+  your terminal
+      |  agenthof ask --yes "..."
+      v
+  agenthof (trusted)  -->  refspawn (supervisor, Seatbelt tier)
+      |                        |- compartment: router-chat   (classifier)
+      |                        '- compartment: generic-chat  (leaf)
+      |  model door
+      v
+  LiteLLM  (container, Docker Compose, 127.0.0.1:4000)
+      |
+      v
+  Ollama  (on the host, llama3.2:3b)
+```
+
+The agents reach the model only through the model door, which presents a
+gateway key for LiteLLM; the provider key is never given to an agent. LiteLLM
+runs in a container through Compose purely as a development convenience: it is
+not part of the containment and not a production artifact. The containment is
+the Seatbelt tier the supervisor applies around the agents.
+
+### Two planes, and `serve`
+
+Agenthof has two planes. The **control plane** governs and records: apply,
+enroll, the registry, the control ledger. The **data plane** runs and
+egresses: the spawned agents and their doors. `agenthof serve` is an HTTP
+transport over both, so that remote callers can drive them. It is not a third
+plane, and `ask` does not need it: the local loop above is the `ask` command
+working with the supervisor and the gateway directly, with no `serve` running.
+
 ## The command
 
 ```
@@ -382,6 +422,7 @@ declaration); and richer menus. Only the shipped behaviour is a guarantee.
 
 ## See also
 
+- [`local-round-trip.md`](local-round-trip.md) — run this whole loop locally against Ollama, with one command.
 - [`lifecycle.md`](lifecycle.md) — the life of a run, which the orchestrator and every child it spawns are.
 - [`lifecycle-spawn.md`](lifecycle-spawn.md) — how the classifier and the leaf are run, confined, and recorded.
 - [`lifecycle-enroll.md`](lifecycle-enroll.md) — how the agents `ask` routes to were installed from a signed card.
