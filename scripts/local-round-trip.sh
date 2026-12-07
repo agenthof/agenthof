@@ -61,6 +61,7 @@ fi
 if [ "$(uname)" != Darwin ] || [ ! -x /usr/bin/sandbox-exec ]; then
 	die "macOS with /usr/bin/sandbox-exec is required (the Seatbelt tier)"
 fi
+[ "$(uname -m)" = arm64 ] || die "macOS on Apple silicon (arm64) is required"
 for tool in curl python3 shasum docker; do
 	command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
@@ -183,7 +184,7 @@ done
 
 # --- apply the base config, enroll both hub cards exactly as published, allow
 # the orchestrator to spawn them, apply again.
-ARGS=(--config "$CFG" --control-log "$CTL_DIR/control.jsonl" --as ci --groups spawn-users)
+ARGS=(--config "$CFG" --control-log "$CTL_DIR/control.jsonl" --as dana@example.com --groups spawn-users)
 "$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out" >&2; fail "apply of the base config failed"; }
 # shellcheck disable=SC2034  # read by enroll_agent in enroll-lib.sh
 ENROLL_ARGS=("${ARGS[@]}")

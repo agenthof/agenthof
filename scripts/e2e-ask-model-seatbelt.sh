@@ -13,8 +13,8 @@
 #       every spawn recorded the seatbelt tier;
 #   (c) the receipt names the seatbelt tier on the leaf's line and completeness
 #       complete; `audit <ask-run>` verifies the ledger and reports it complete;
-#   (d) governance non-regression: the gateway key's VALUE is in no run ledger
-#       and no artifact under the control root;
+#   (d) governance non-regression: the gateway key's VALUE is in no file
+#       under the control root;
 #   (e) falsifier: with LiteLLM stopped, ask fails closed — nonzero exit and
 #       nothing on stdout.
 #
@@ -34,6 +34,10 @@ if [ -z "${HUB_DIR:-}" ]; then
 fi
 if [ "$(uname)" != Darwin ] || [ ! -x /usr/bin/sandbox-exec ]; then
 	echo "$ME: SKIP — macOS with /usr/bin/sandbox-exec is required"
+	exit 0
+fi
+if [ "$(uname -m)" != arm64 ]; then
+	echo "$ME: SKIP — macOS on Apple silicon (arm64) is required"
 	exit 0
 fi
 for tool in go curl python3 docker; do
@@ -130,12 +134,19 @@ grep -Eq "ledger $ASK_RUN: chain verified, completeness complete" "$SCRATCH/ask.
 AAUDIT="$("$AGENTHOF" audit "$ASK_RUN" --log-dir "$CTL_DIR/runs" --control-log "$CTL_DIR/control.jsonl")"
 echo "$AAUDIT" | grep -q "ledger integrity: verified" || { echo "$AAUDIT"; fail "audit does not verify the ask run's ledger"; }
 echo "$AAUDIT" | grep -q "ledger completeness: complete" || { echo "$AAUDIT"; fail "audit <ask-run> does not report completeness complete"; }
+echo "$AAUDIT" | grep -q "complete (2 door call(s) accounted)" || { echo "$AAUDIT"; fail "audit <ask-run> does not account the two spawn door calls"; }
+# Both child runs' own ledgers verify (the tier is on the parent's spawn event).
+for c in $(field "$AL" spawn child_run_id succeeded); do
+	CC="$("$AGENTHOF" audit "$c" --log-dir "$CTL_DIR/runs" --control-log "$CTL_DIR/control.jsonl")"
+	echo "$CC" | grep -q "ledger integrity: verified" || { echo "$CC"; fail "child $c ledger not verified"; }
+done
 echo "ask: real model answered, both agents contained and hash-bound, audit verified and complete, receipt names the tier — ok"
 
-# --- (d) the gateway key's VALUE is in no ledger and no artifact (value matched, never shown).
-if grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR/runs" 2>/dev/null; then fail "the gateway key value reached a run ledger"; fi
-if [ -d "$CTL_DIR/artifacts" ] && grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR/artifacts" 2>/dev/null; then fail "the gateway key value reached an artifact"; fi
-echo "key containment: the gateway key appears in no run ledger and no artifact — ok"
+# --- (d) the gateway key's VALUE is nowhere under the control root (value matched, never shown).
+[ -d "$CTL_DIR/artifacts" ] || fail "no artifacts directory under the control root; the key scan would be vacuous"
+rc=0; grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR" || rc=$?
+[ "$rc" = 1 ] || fail "gateway key value leaked into the control root (or scan errored: grep rc=$rc)"
+echo "key containment: the gateway key appears nowhere under the control root — ok"
 
 # --- (e) falsifier: stop LiteLLM (the runner's compose project); ask must fail closed.
 # Stopped by container id (compose labels), which needs no master key in this shell.
@@ -152,7 +163,8 @@ echo "falsifier: ask with LiteLLM down exited $DOWN_RC; stderr tail:"
 tail -n 5 "$SCRATCH/ask-down.err"
 [ "$DOWN_RC" -ne 0 ] || fail "ask exited 0 with the model backend down"
 [ -z "$DOWN_OUT" ] || fail "ask printed something on stdout with the model backend down"
-if grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR/runs" "$SCRATCH/ask-down.err" 2>/dev/null; then fail "the gateway key value leaked after the failed ask"; fi
+rc=0; grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR" "$SCRATCH/ask-down.err" || rc=$?
+[ "$rc" = 1 ] || fail "gateway key value leaked into the control root or ask stderr (or scan errored: grep rc=$rc)"
 echo "falsifier: with the model backend down, ask fails closed — nonzero exit, empty stdout — ok"
 
 echo "$ME: PASS"

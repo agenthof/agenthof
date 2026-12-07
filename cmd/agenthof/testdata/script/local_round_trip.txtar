@@ -1,5 +1,5 @@
-# The committed local round-trip configuration shape (examples/local-round-trip,
-# placeholders filled with dummy values) is a valid, applyable configuration,
+# This config mirrors the committed local round-trip shape (examples/local-round-trip,
+# hand-copied, placeholders filled with dummy values) and is a valid, applyable configuration,
 # and ask fails closed when its spawn supervisor is unreachable: nothing runs,
 # nothing is printed to stdout. Hermetic: no model, no compartment.
 

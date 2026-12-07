@@ -18,7 +18,10 @@ leaves behind. It is not a production deployment.
   reproduce only on that toolchain; the runner refuses any other.
 - **Docker**, running. The model gateway (LiteLLM) runs in a container through
   Compose.
-- **Ollama**, running, with the default model pulled:
+- **`curl`, `python3`** (both ship with the Xcode command-line tools) and
+  **`shasum`**; the runner requires them.
+- **Ollama**, running, with the default model pulled. This is required even if
+  you bring your own provider key, because the runner's preflight checks for it:
 
   ```
   ollama pull llama3.2:3b
@@ -45,6 +48,10 @@ anything (the hub checkout, the Go version, macOS and `sandbox-exec`, `docker`,
 Ollama reachable with `llama3.2:3b` present, and port 4000 free) and says what
 is missing if a check fails.
 
+If the classifier matches no agent (a small model sometimes does), `ask` can
+exit 0 with an empty stdout and a "nothing fits that request" line on stderr.
+No agent ran. Rephrase the question or use a stronger model.
+
 The answer is written to stdout. The receipt and all status lines go to
 stderr, as with any `agenthof ask`.
 
@@ -53,7 +60,8 @@ stderr, as with any `agenthof ask`.
 In order:
 
 1. **Starts LiteLLM** with Compose, in front of your local Ollama, and waits
-   until it is ready on `127.0.0.1:4000`. The gateway key is generated for the
+   until it is ready on `127.0.0.1:4000` (the container publishes the port on
+   loopback only). The gateway key is generated for the
    run and handed over through the environment; it is never written into the
    configuration.
 2. **Builds** `agenthof`, the reference supervisor and runtime, and the hub's
@@ -82,6 +90,10 @@ Two options change the shape of a run:
   (`AGENTHOF`, `ASK_ARGS`, `ASK_RUN_DIRS`, `CTL_DIR`, `WORK`,
   `AGENTHOF_GATEWAY_KEY`, then `READY=1`), and holds everything up until you
   signal it. Use it to run `agenthof ask` yourself against the live setup.
+  Unset any stray `AGENTHOF_TOKEN` in that shell first: it silently switches
+  `ask` to the OIDC verified-token path. And `export
+  AGENTHOF_GATEWAY_KEY=<value from the handoff>` so the model door can
+  authenticate.
 
 The runner passes `--yes` to `ask`, which skips the confirmation prompt. That
 is reasonable here because the only agents installed are the two hub chat
@@ -97,7 +109,8 @@ catalog entries in `deploy/litellm-config.yaml`:
 - **Ollama (default).** LiteLLM reaches Ollama at the address in
   `OLLAMA_API_BASE`, which `deploy/docker-compose.yml` defaults to
   `http://host.docker.internal:11434`. Set the variable if your Ollama listens
-  elsewhere.
+  elsewhere. The runner's own preflight still checks `127.0.0.1:11434`
+  regardless, so Ollama must also be reachable there for the runner.
 - **Bring your own key.** In `deploy/litellm-config.yaml`, replace the two
   Ollama entries (`router`, `chat`) with the commented Anthropic entries beside
   them, and export `ANTHROPIC_API_KEY` before running the script. Compose passes
@@ -129,6 +142,8 @@ catalog entries in `deploy/litellm-config.yaml`:
   tamper-proof and does not prove an answer is correct. A 3B local model gives
   plain answers, and the receipt records what ran, not whether the answer is
   right. See [Article III](constitution.md).
+- **The invoker is asserted, not authenticated.** The receipt shows the `--as`
+  identity the runner passes; without OIDC the engine does not verify it.
 - **macOS/arm64 only for now.** The runner refuses to start elsewhere.
 - **No `serve`.** The loop runs the command-line orchestrator directly; it needs
   no HTTP server. See
