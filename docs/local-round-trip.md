@@ -1,25 +1,34 @@
 # A local ask round trip
 
 Run the whole [`ask`](lifecycle-ask.md) loop on your own machine with no cloud
-account: a real engine, the four doors, a classifier and an answering agent
-each running as a governed child under macOS Seatbelt, and a real model served
-by a local Ollama. One command stands it up, asks your question, prints the
-answer and the receipt, and tears everything down.
+account: a real engine, the four doors, a classifier and an answering agent each
+running as a governed child — under macOS Seatbelt, or under Linux rootless
+podman — and a real model served by a local Ollama. One command stands it up,
+asks your question, prints the answer and the receipt, and tears everything down.
 
 It is a way to see the product work end to end, and to read the ledger it
 leaves behind. It is not a production deployment.
 
 ## What you need
 
-- **macOS on Apple silicon (arm64).** The loop runs the agents under the macOS
-  Seatbelt tier (`/usr/bin/sandbox-exec`) and builds the hub's agents for
-  `darwin/arm64`. Linux support is coming; it is not available today.
+- **A supported containment tier for your host.** The runner detects your OS and
+  picks the tier:
+  - **macOS on Apple silicon (arm64)** runs the agents under the Seatbelt tier
+    (`/usr/bin/sandbox-exec`), each agent a host-program binary built for
+    `darwin/arm64` and bound to the hash its card pins.
+  - **Linux** runs the agents under the rootless-podman tier, each agent a
+    digest-pinned OCI image bound to the digest its card pins. It needs **podman
+    4.9.3** — the hub's pinned image builder, the only version that reproduces
+    the card's pinned digest — and **podman-compose**. The images are
+    `linux/amd64`; on an `arm64` Linux host they run under `qemu-user` (install
+    `qemu-user-static`), so an `amd64` or Ubuntu 24.04-class host is simplest.
 - **Go 1.27.4 first on your `PATH`.** The hub's agent hashes are pinned and
   reproduce only on that toolchain; the runner refuses any other.
-- **Docker**, running. The model gateway (LiteLLM) runs in a container through
-  Compose.
-- **`curl`, `python3`** (both ship with the Xcode command-line tools) and
-  **`shasum`**; the runner requires them.
+- **A container engine for the model gateway.** The model gateway (LiteLLM) runs
+  in a container: **Docker** on macOS, **podman-compose** on Linux.
+- **`curl`, `python3`**; the runner requires them. macOS also needs **`shasum`**
+  (it ships with the Xcode command-line tools); Linux also needs **`git`** and
+  **podman**.
 - **Ollama**, running, with the default model pulled. This is required even if
   you bring your own provider key, because the runner's preflight checks for it:
 
@@ -27,11 +36,11 @@ leaves behind. It is not a production deployment.
   ollama pull llama3.2:3b
   ```
 
-- **A checkout of the agents hub at `v0.1.2`.** The round trip enrolls the hub's
+- **A checkout of the agents hub at `v0.1.3`.** The round trip enrolls the hub's
   signed `router-chat` (the classifier) and `generic-chat` (the answerer):
 
   ```
-  git clone --branch v0.1.2 https://github.com/agenthof/hub.git
+  git clone --branch v0.1.3 https://github.com/agenthof/hub.git
   ```
 
 ## Run it
@@ -44,9 +53,10 @@ HUB_DIR=/path/to/hub scripts/local-round-trip.sh --ask "what is a mutex"
 ```
 
 `HUB_DIR` is required. The runner checks everything it needs before it starts
-anything (the hub checkout, the Go version, macOS and `sandbox-exec`, `docker`,
-Ollama reachable with `llama3.2:3b` present, and port 4000 free) and says what
-is missing if a check fails.
+anything — the hub checkout, the Go version, the tier's prerequisites (macOS and
+`sandbox-exec`, or Linux with podman 4.9.3 and podman-compose), Ollama reachable
+with `llama3.2:3b` present, and port 4000 free — and says what is missing if a
+check fails.
 
 If the classifier matches no agent (a small model sometimes does), `ask` can
 exit 0 with an empty stdout and a "nothing fits that request" line on stderr.
@@ -59,19 +69,21 @@ stderr, as with any `agenthof ask`.
 
 In order:
 
-1. **Starts LiteLLM** with Compose, in front of your local Ollama, and waits
-   until it is ready on `127.0.0.1:4000` (the container publishes the port on
-   loopback only). The gateway key is generated for the
-   run and handed over through the environment; it is never written into the
-   configuration.
+1. **Starts LiteLLM** (with Docker Compose on macOS, podman-compose on Linux),
+   in front of your local Ollama, and waits until it is ready on
+   `127.0.0.1:4000` (the container publishes the port on loopback only). The
+   gateway key is generated for the run and handed over through the environment;
+   it is never written into the configuration.
 2. **Builds** `agenthof`, the reference supervisor and runtime, and the hub's
-   two agents. Each hub agent's build must hash to the value pinned in its
-   signed card, or the run stops.
+   two agents — host-program binaries on macOS, OCI images on Linux. Each hub
+   agent's build must reproduce the value pinned in its signed card (the
+   `darwin/arm64` hash, or the `linux/amd64` image digest), or the run stops.
 3. **Instantiates the configuration** from the templates in
    [`examples/local-round-trip/`](../examples/local-round-trip/) into a
-   throwaway work directory, and starts the supervisor with the Seatbelt tier,
-   hash-bound images, and the installed configuration and control root denied
-   to every compartment.
+   throwaway work directory, and starts the supervisor with the chosen tier and
+   its artifact binding (hash-bound binaries under Seatbelt with the installed
+   configuration and control root denied to every compartment; digest-bound
+   images under podman, where a compartment has no host access by construction).
 4. **Applies** the base configuration, **enrolls** both hub agents from their
    signed cards exactly as published, allows the orchestrator to spawn them,
    and applies again.
@@ -88,8 +100,8 @@ Two options change the shape of a run:
   are stopped either way.
 - `--setup-only` does steps 1 to 4, prints `KEY=VALUE` handoff lines on stdout
   (`AGENTHOF`, `ASK_ARGS`, `ASK_RUN_DIRS`, `CTL_DIR`, `WORK`,
-  `AGENTHOF_GATEWAY_KEY`, then `READY=1`), and holds everything up until you
-  signal it. Use it to run `agenthof ask` yourself against the live setup.
+  `AGENTHOF_GATEWAY_KEY`, `TIER`, then `READY=1`), and holds everything up until
+  you signal it. Use it to run `agenthof ask` yourself against the live setup.
   Unset any stray `AGENTHOF_TOKEN` in that shell first: it silently switches
   `ask` to the OIDC verified-token path. And `export
   AGENTHOF_GATEWAY_KEY=<value from the handoff>` so the model door can
@@ -107,10 +119,13 @@ models the loop uses, `router` (the classifier) and `chat` (the answerer), are
 catalog entries in `deploy/litellm-config.yaml`:
 
 - **Ollama (default).** LiteLLM reaches Ollama at the address in
-  `OLLAMA_API_BASE`, which `deploy/docker-compose.yml` defaults to
-  `http://host.docker.internal:11434`. Set the variable if your Ollama listens
-  elsewhere. The runner's own preflight still checks `127.0.0.1:11434`
-  regardless, so Ollama must also be reachable there for the runner.
+  `OLLAMA_API_BASE` — the address the LiteLLM *container* uses to reach Ollama,
+  which defaults to `http://host.docker.internal:11434` on macOS and
+  `http://host.containers.internal:11434` on Linux. The runner also probes
+  Ollama from the host before starting anything, at `OLLAMA_HOST_BASE` (default
+  `http://127.0.0.1:11434`). Set either knob if your Ollama listens elsewhere —
+  for example, when the loop runs in a Linux VM whose host runs Ollama, point
+  both at the host's address.
 - **Bring your own key.** In `deploy/litellm-config.yaml`, replace the two
   Ollama entries (`router`, `chat`) with the commented Anthropic entries beside
   them, and export `ANTHROPIC_API_KEY` before running the script. Compose passes
@@ -129,13 +144,15 @@ catalog entries in `deploy/litellm-config.yaml`:
 - **Compose is a development convenience, not a containment or production
   artifact.** `deploy/docker-compose.yml` exists to run LiteLLM locally. It is
   not part of Agenthof's containment and is not a deployment recipe. The
-  containment in this loop is the Seatbelt tier around the agents, not the
-  container.
-- **Seatbelt is containment by configuration, not by construction.** On macOS a
-  compartment can read most of the host unless the supervisor denies a subtree.
-  The templates deny the installed configuration and the control root, but it
-  is the operator's supervisor that confines the agents, and Agenthof does not
-  verify it. See
+  containment in this loop is the tier around the agents, not the container that
+  runs the model gateway.
+- **The containment is a real OS sandbox, not a VM.** Under Seatbelt (macOS) a
+  compartment can read most of the host unless the supervisor denies a subtree;
+  the templates deny the installed configuration and the control root. Under
+  rootless podman (Linux) a compartment has no host filesystem or network access
+  by construction, but it is a shared-kernel container tier, below any VM or
+  microVM tier. Either way it is the operator's supervisor that confines the
+  agents, and Agenthof does not verify the sandbox itself. See
   [Containment of the installed configuration](lifecycle-ask.md#containment-of-the-installed-configuration).
 - **The receipt is limited evidence.** The ledger is hash-chained and its
   completeness is checked against the gateway's own counts; it is not
@@ -144,7 +161,6 @@ catalog entries in `deploy/litellm-config.yaml`:
   right. See [Article III](constitution.md).
 - **The invoker is asserted, not authenticated.** The receipt shows the `--as`
   identity the runner passes; without OIDC the engine does not verify it.
-- **macOS/arm64 only for now.** The runner refuses to start elsewhere.
 - **No `serve`.** The loop runs the command-line orchestrator directly; it needs
   no HTTP server. See
   [two planes, and `serve`](lifecycle-ask.md#two-planes-and-serve).

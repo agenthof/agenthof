@@ -26,11 +26,13 @@ Seatbelt, with the installed configuration denied to the compartments — see
 
 ## Try it locally
 
-You can run this whole loop on one Mac with no cloud account: a real engine,
-the four doors, the classifier and the leaf each in a Seatbelt compartment, and
-a real model served by a local Ollama. One script does it end to end; see
-[`local-round-trip.md`](local-round-trip.md). It is macOS/arm64 only today, and
-the model is real, not a stub.
+You can run this whole loop on one machine with no cloud account: a real engine,
+the four doors, the classifier and the leaf each in its own compartment, and a
+real model served by a local Ollama. One script does it end to end; see
+[`local-round-trip.md`](local-round-trip.md). It runs on macOS/arm64 (the
+Seatbelt tier, each agent a hash-bound host-program binary) or on Linux (the
+rootless-podman tier, each agent a digest-bound OCI image), and the model is
+real, not a stub.
 
 ### The local topology
 
@@ -38,12 +40,13 @@ the model is real, not a stub.
   your terminal
       |  agenthof ask --yes "..."
       v
-  agenthof (trusted)  -->  refspawn (supervisor, Seatbelt tier)
+  agenthof (trusted)  -->  refspawn (supervisor: Seatbelt tier on macOS,
+      |                        |         rootless-podman tier on Linux)
       |                        |- compartment: router-chat   (classifier)
       |                        '- compartment: generic-chat  (leaf)
       |  model door
       v
-  LiteLLM  (container, Docker Compose, 127.0.0.1:4000)
+  LiteLLM  (container: Docker Compose on macOS, podman-compose on Linux; 127.0.0.1:4000)
       |
       v
   Ollama  (on the host, llama3.2:3b)
@@ -51,9 +54,11 @@ the model is real, not a stub.
 
 The agents reach the model only through the model door, which presents a
 gateway key for LiteLLM; the provider key is never given to an agent. LiteLLM
-runs in a container through Compose purely as a development convenience: it is
-not part of the containment and not a production artifact. The containment is
-the Seatbelt tier the supervisor applies around the agents.
+runs in a container purely as a development convenience: it is not part of the
+containment and not a production artifact. The containment is the tier the
+supervisor applies around the agents — Seatbelt on macOS, rootless podman on
+Linux, where each agent is admitted only if the running image's digest set
+carries the one its signed card consented to.
 
 ### Two planes, and `serve`
 
