@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# local-round-trip: stand up a local `agenthof ask` round trip, contained under
-# the macOS Seatbelt tier and answered by a real model: the agents hub's
-# router-chat classifies and generic-chat answers, both reaching a local Ollama
-# through LiteLLM. No `serve` is involved. The configuration comes from the
-# committed templates in examples/local-round-trip/.
+# local-round-trip: stand up a local `agenthof ask` round trip, contained under a
+# real OS sandbox and answered by a real model: the agents hub's router-chat
+# classifies and generic-chat answers, both reaching a local Ollama through
+# LiteLLM. No `serve` is involved. The configuration comes from the committed
+# templates in examples/local-round-trip/.
+#
+# Containment tier by host:
+#   macOS (Apple silicon): the Seatbelt backend; each agent is a host-program
+#     binary, hash-bound to the bytes its signed card consented to.
+#   Linux (amd64, or arm64 with qemu-user binfmt): the rootless-podman backend;
+#     each agent is an OCI image, digest-bound to the image its signed card
+#     consented to. Requires podman 4.9.3 (the hub's pinned reproducible builder,
+#     the only one that reproduces the card's pinned digest) + podman-compose.
 #
 # Usage:
 #   scripts/local-round-trip.sh --ask "<prompt>"   run the loop, print the answer
@@ -15,17 +23,39 @@
 # Processes and the LiteLLM container are always stopped on exit; --keep only
 # preserves the work directory.
 #
-# Environment: HUB_DIR (required) = a checkout of the agents hub. Needs macOS
-# with /usr/bin/sandbox-exec, go1.27.4 first on PATH, docker, and Ollama running
-# with llama3.2:3b pulled. Run from anywhere.
+# Environment:
+#   HUB_DIR (required) = a checkout of the agents hub.
+#   macOS: go1.27.4 first on PATH, docker, and Ollama running with llama3.2:3b.
+#   Linux: go1.27.4 first on PATH, rootless podman 4.9.3, podman-compose, and an
+#     Ollama reachable with llama3.2:3b. Two optional knobs select how Ollama is
+#     reached (defaults suit a native Linux host running Ollama locally):
+#       OLLAMA_API_BASE   the base URL the LiteLLM CONTAINER uses to reach Ollama
+#                         (default http://host.containers.internal:11434)
+#       OLLAMA_HOST_BASE  the base URL this script (the HOST) uses to preflight
+#                         Ollama (default http://127.0.0.1:11434)
+#     On a Mac-hosted VM, point both at the Mac's address (e.g. the IP that
+#     host.lima.internal resolves to), which is reachable from host and container.
+# Run from anywhere.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HUB_GO=go1.27.4   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
+PODMAN_PIN=4.9.3  # the hub's pinned image builder; only it reproduces the card's pinned digest
 MODEL=llama3.2:3b
 TPL="$ROOT/examples/local-round-trip"
+EXEC_IMAGE=docker.io/library/busybox:1.36.1   # the podman refexec compartment image; never invoked by the ask loop
 
 die() { echo "local-round-trip: $*" >&2; exit 1; }
+
+# amd64_emulation_enabled: true if some binfmt_misc handler that runs linux/amd64
+# binaries is registered and enabled — qemu-user (qemu-x86_64) or Rosetta.
+amd64_emulation_enabled() {
+	local e
+	for e in qemu-x86_64 rosetta; do
+		[ -e "/proc/sys/fs/binfmt_misc/$e" ] && grep -q enabled "/proc/sys/fs/binfmt_misc/$e" 2>/dev/null && return 0
+	done
+	return 1
+}
 
 MODE=""
 PROMPT=""
@@ -48,8 +78,8 @@ done
 
 unset AGENTHOF_TOKEN || true
 
-# --- preflight, cheapest and most actionable first: nothing below starts a
-# process, a container or a work directory.
+# --- shared preflight (OS-agnostic), cheapest and most actionable first: nothing
+# below starts a process, a container or a work directory.
 if [ -z "${HUB_DIR:-}" ] || [ ! -f "$HUB_DIR/scripts/build.sh" ] || [ ! -f "$HUB_DIR/agents/generic-chat/card.json" ] || [ ! -f "$HUB_DIR/agents/router-chat/card.json" ]; then
 	die "set HUB_DIR to an agents hub checkout (a directory with scripts/build.sh and agents/{generic-chat,router-chat}/card.json)"
 fi
@@ -58,20 +88,63 @@ command -v go >/dev/null 2>&1 || die "go is required; put $HUB_GO first on PATH"
 if [ "$(go env GOVERSION)" != "$HUB_GO" ]; then
 	die "the hub's pinned hashes reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
 fi
-if [ "$(uname)" != Darwin ] || [ ! -x /usr/bin/sandbox-exec ]; then
-	die "macOS with /usr/bin/sandbox-exec is required (the Seatbelt tier)"
-fi
-[ "$(uname -m)" = arm64 ] || die "macOS on Apple silicon (arm64) is required"
-for tool in curl python3 shasum docker; do
+for tool in curl python3; do
 	command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
-docker info >/dev/null 2>&1 || die "the docker daemon is not reachable; start Docker Desktop"
-if ! curl -sf http://127.0.0.1:11434/api/version >/dev/null; then
-	die "Ollama is not reachable on 127.0.0.1:11434; start it (ollama serve)"
+
+# --- tier selection + per-OS preflight. TIER, the refspawn template, the compose
+# runtime and the Ollama reachability knobs are all set here.
+OS="$(uname)"
+case "$OS" in
+Darwin)
+	TIER=seatbelt
+	[ -x /usr/bin/sandbox-exec ] || die "macOS with /usr/bin/sandbox-exec is required (the Seatbelt tier)"
+	[ "$(uname -m)" = arm64 ] || die "macOS on Apple silicon (arm64) is required"
+	command -v shasum >/dev/null 2>&1 || die "shasum is required"
+	command -v docker >/dev/null 2>&1 || die "docker is required"
+	docker info >/dev/null 2>&1 || die "the docker daemon is not reachable; start Docker Desktop"
+	REFSPAWN_TMPL="$TPL/refspawn.yaml.tmpl"
+	OLLAMA_HOST_BASE="${OLLAMA_HOST_BASE:-http://127.0.0.1:11434}"
+	COMPOSE_BIN=(docker compose)
+	;;
+Linux)
+	TIER=podman
+	command -v podman >/dev/null 2>&1 || die "rootless podman is required on Linux (the podman tier)"
+	PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
+	[ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it"
+	command -v podman-compose >/dev/null 2>&1 || die "podman-compose is required on Linux (runs LiteLLM)"
+	[ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later)"
+	if [ "$(uname -m)" != x86_64 ] && ! amd64_emulation_enabled; then
+		die "the agents are linux/amd64 images; this host is $(uname -m) with no enabled amd64 binfmt handler (install qemu-user-static, or enable Rosetta, to run them under emulation)"
+	fi
+	REFSPAWN_TMPL="$TPL/refspawn.podman.yaml.tmpl"
+	OLLAMA_API_BASE="${OLLAMA_API_BASE:-http://host.containers.internal:11434}"
+	OLLAMA_HOST_BASE="${OLLAMA_HOST_BASE:-http://127.0.0.1:11434}"
+	export OLLAMA_API_BASE   # the LiteLLM container reads this from its environment
+	COMPOSE_BIN=(podman-compose)
+	;;
+*)
+	die "unsupported host $OS (macOS Seatbelt or Linux podman)"
+	;;
+esac
+
+# --- model reachability (host side) + the LiteLLM port, now that the tier is known.
+if ! curl -sf "$OLLAMA_HOST_BASE/api/version" >/dev/null; then
+	die "Ollama is not reachable at $OLLAMA_HOST_BASE; start it (ollama serve) or set OLLAMA_HOST_BASE"
 fi
-curl -sf http://127.0.0.1:11434/api/tags | grep -q "\"$MODEL\"" || die "the model $MODEL is not present; run: ollama pull $MODEL"
+curl -sf "$OLLAMA_HOST_BASE/api/tags" | grep -q "\"$MODEL\"" || die "the model $MODEL is not present at $OLLAMA_HOST_BASE; run: ollama pull $MODEL"
 if curl -s -o /dev/null http://127.0.0.1:4000/; then
 	die "something already answers on 127.0.0.1:4000 (the LiteLLM port); stop it first"
+fi
+# On Linux the model gateway reaches Ollama from INSIDE a container, which does not
+# reach the host's loopback. The host-side probe above does not prove that, so test
+# it directly with a throwaway container before the long build, and fail with a
+# remedy rather than at the first model call.
+if [ "$TIER" = podman ]; then
+	podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || die "could not obtain $EXEC_IMAGE (needed to probe model reachability and as the exec compartment image)"
+	if ! podman run --rm "$EXEC_IMAGE" wget -q -T 5 -O- "$OLLAMA_API_BASE/api/version" >/dev/null 2>&1; then
+		die "a container cannot reach Ollama at OLLAMA_API_BASE=$OLLAMA_API_BASE; rootless podman containers do not reach the host's loopback — run Ollama on a non-loopback address (OLLAMA_HOST=0.0.0.0) or set OLLAMA_API_BASE to a container-reachable address"
+	fi
 fi
 
 # --- work area. Short /tmp paths: long ones break sandbox-exec and unix:// sockets.
@@ -86,12 +159,14 @@ CTL_DIR="$WORK/control"
 PROJECT="lrt-$(basename "$WORK" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
 PIDS=()
 COMPOSE_UP=0
+GC_IMAGE_REF=""   # set by the Linux build path; empty tokens are harmless to the Seatbelt template
+RC_IMAGE_REF=""
 LITELLM_MASTER_KEY="lrt-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 export LITELLM_MASTER_KEY
 AGENTHOF_GATEWAY_KEY="$LITELLM_MASTER_KEY"   # the gateway presents LiteLLM's master key
 export AGENTHOF_GATEWAY_KEY
 
-compose() { docker compose -f "$ROOT/deploy/docker-compose.yml" -p "$PROJECT" "$@"; }
+compose() { "${COMPOSE_BIN[@]}" -f "$ROOT/deploy/docker-compose.yml" -p "$PROJECT" "$@"; }
 cleanup() {
 	for p in ${PIDS[@]+"${PIDS[@]}"}; do
 		kill "$p" >/dev/null 2>&1 || true
@@ -112,6 +187,12 @@ fail() {
 	exit 1
 }
 sha_of() { printf 'sha256:%s' "$(shasum -a 256 "$1" | awk '{print $1}')"; }
+card_artifact() { # card_artifact AGENT: the OCI image ref the agent's card pins
+	python3 -c 'import json,sys
+c=json.load(open(sys.argv[1]))
+e=[x for x in c["capabilities"]["extensions"] if x.get("uri")=="https://agenthof.dev/ext/agent/v1"][0]
+print(e["params"].get("artifact",""))' "$HUB_DIR/agents/$1/card.json"
+}
 fill() { # fill SRC DST: substitute the runner's per-run values for the @@TOKENS@@
 	sed -e "s|@@REFBOX_SOCKET_DIR@@|$SOCK_DIR|g" \
 		-e "s|@@SPAWN_SUPERVISOR@@|unix://$SUP_DIR/refspawn.sock|g" \
@@ -121,6 +202,9 @@ fill() { # fill SRC DST: substitute the runner's per-run values for the @@TOKENS
 		-e "s|@@PID_DIR@@|$PID_DIR|g" \
 		-e "s|@@CFG_REAL@@|$CFG_REAL|g" \
 		-e "s|@@CTL_REAL@@|$CTL_REAL|g" \
+		-e "s|@@GC_IMAGE_REF@@|$GC_IMAGE_REF|g" \
+		-e "s|@@RC_IMAGE_REF@@|$RC_IMAGE_REF|g" \
+		-e "s|@@EXEC_IMAGE@@|$EXEC_IMAGE|g" \
 		-e "s|@@WORK@@|$WORK|g" "$1" >"$2"
 	if grep -q '@@' "$2"; then fail "an unfilled placeholder remains in $2"; fi
 }
@@ -135,13 +219,14 @@ CTL_REAL="$(cd "$CTL_DIR" && pwd -P)"
 # shellcheck source=scripts/enroll-lib.sh
 . "$ROOT/scripts/enroll-lib.sh"
 
-# --- the model path: LiteLLM in Docker in front of the host's Ollama.
+# --- the model path: LiteLLM in front of the host's Ollama (docker on macOS,
+# podman-compose on Linux).
 echo "local-round-trip: starting LiteLLM" >&2
 COMPOSE_UP=1
-compose up -d litellm >"$WORK/compose.out" 2>&1 || { cat "$WORK/compose.out" >&2; fail "docker compose could not start litellm"; }
+compose up -d litellm >"$WORK/compose.out" 2>&1 || { cat "$WORK/compose.out" >&2; fail "compose could not start litellm"; }
 for i in $(seq 1 120); do
 	curl -sf http://127.0.0.1:4000/health/readiness >/dev/null 2>&1 && break
-	[ "$i" = 120 ] && { compose logs --tail 40 litellm >&2 || true; fail "LiteLLM never became ready on :4000"; }
+	[ "$i" = 120 ] && { compose logs litellm 2>&1 | tail -40 >&2 || true; fail "LiteLLM never became ready on :4000"; }
 	sleep 1
 done
 
@@ -151,15 +236,35 @@ go -C "$ROOT" build -o "$WORK/agenthof" ./cmd/agenthof
 go -C "$ROOT" build -o "$WORK/refexec" ./deploy/refexec
 go -C "$ROOT" build -o "$WORK/refspawn" ./deploy/refspawn
 go -C "$ROOT" build -o "$WORK/echo-agent" ./examples/echo-agent
-for a in generic-chat router-chat; do
-	BUILT="$("$HUB_DIR/scripts/build.sh" "$a" darwin arm64 "$WORK/$a")" || fail "the hub build of $a failed"
-	HASH="$(sha_of "$WORK/$a")"
-	[ "$BUILT" = "$HASH" ] || fail "the hub build of $a reported $BUILT but the bytes hash to $HASH"
-	grep -q "$HASH" "$HUB_DIR/agents/$a/card.json" || fail "this $HUB_GO build does not reproduce $a's pinned darwin/arm64 hash ($HASH); build on darwin/arm64 with $HUB_GO"
-done
+case "$TIER" in
+seatbelt)
+	# Each agent is a host-program binary; its bytes must reproduce the card's hash.
+	for a in generic-chat router-chat; do
+		BUILT="$("$HUB_DIR/scripts/build.sh" "$a" darwin arm64 "$WORK/$a")" || fail "the hub build of $a failed"
+		HASH="$(sha_of "$WORK/$a")"
+		[ "$BUILT" = "$HASH" ] || fail "the hub build of $a reported $BUILT but the bytes hash to $HASH"
+		grep -q "$HASH" "$HUB_DIR/agents/$a/card.json" || fail "this $HUB_GO build does not reproduce $a's pinned darwin/arm64 hash ($HASH); build on darwin/arm64 with $HUB_GO"
+	done
+	;;
+podman)
+	# Each agent is an OCI image; its digest must reproduce the card's artifact.
+	# refspawn runs --pull=never, so the refexec image must be present locally too.
+	podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || fail "could not obtain the refexec image $EXEC_IMAGE"
+	for a in generic-chat router-chat; do
+		BUILT="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
+		WANT="$(card_artifact "$a")"
+		[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; rebuild the hub at a tag whose cards carry one"
+		[ "$BUILT" = "$WANT" ] || fail "this podman $PODMAN_PIN build of $a produced $BUILT, not the card's pinned $WANT; the image does not reproduce"
+		case "$a" in
+		generic-chat) GC_IMAGE_REF="$BUILT" ;;
+		router-chat) RC_IMAGE_REF="$BUILT" ;;
+		esac
+	done
+	;;
+esac
 
 # --- instantiate the committed templates and start the supervisor.
-fill "$TPL/refspawn.yaml.tmpl" "$WORK/refspawn.yaml"
+fill "$REFSPAWN_TMPL" "$WORK/refspawn.yaml"
 fill "$TPL/gateway.yaml.tmpl" "$CFG/gateway.yaml"
 fill "$TPL/agents/orchestrator.yaml.tmpl" "$CFG/agents/orchestrator.yaml"
 cp "$TPL/workflows/ask.yaml" "$CFG/workflows/ask.yaml"
@@ -192,7 +297,10 @@ ENROLL_ARGS=("${ARGS[@]}")
 AGENTHOF="$WORK/agenthof"
 for a in generic-chat router-chat; do
 	enroll_agent "$HUB_DIR/agents/$a/card.json" "$a" "$CFG"
-	printf '%s\n' "$ENROLL_OUT" | grep -q "seatbelt (program \"$a\"" || { echo "$ENROLL_OUT" >&2; fail "enroll of $a did not offer the program mapping for the seatbelt tier"; }
+	case "$TIER" in
+	seatbelt) printf '%s\n' "$ENROLL_OUT" | grep -q "seatbelt (program \"$a\"" || { echo "$ENROLL_OUT" >&2; fail "enroll of $a did not offer the program mapping for the seatbelt tier"; } ;;
+	podman) printf '%s\n' "$ENROLL_OUT" | grep -q "\"$a\": \"localhost/$a@sha256:" || { echo "$ENROLL_OUT" >&2; fail "enroll of $a did not offer the digest-pinned image mapping for the podman tier"; } ;;
+	esac
 	enroll_allow_spawn "$CFG/agents/orchestrator.yaml" "$a"
 done
 "$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out" >&2; fail "apply of the enrolled agents failed"; }
@@ -211,6 +319,7 @@ setup)
 	echo "CTL_DIR=$CTL_DIR"
 	echo "WORK=$WORK"
 	echo "AGENTHOF_GATEWAY_KEY=$AGENTHOF_GATEWAY_KEY"
+	echo "TIER=$TIER"
 	echo "READY=1"
 	# Hold the supervisor and LiteLLM up until the caller signals us.
 	while true; do sleep 1; done

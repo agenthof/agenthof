@@ -6,8 +6,8 @@
 #   lima.sh shell              open a shell in the VM at the repo (/agenthof)
 #   lima.sh build              compile agenthof and build the compartment images
 #   lima.sh e2e [name] [--keep] [--flag…]
-#                              run e2e(s): refbox | refbridge | refexec | refspawn | acceptance | rekor | embeddings | memory | drive | all
-#                              (default all; rekor, embeddings, memory and drive stand up a real backend and are by-judgment, so NOT in all);
+#                              run e2e(s): refbox | refbridge | refexec | refspawn | acceptance | rekor | embeddings | memory | drive | ask-model | all
+#                              (default all; rekor, embeddings, memory, drive and ask-model stand up a real backend and are by-judgment, so NOT in all);
 #                              --keep skips the prune below and is passed to each script (only acceptance acts on it),
 #                              as is any other --flag
 #   lima.sh clean [--all]      prune compartment leftovers; --all drops cached images
@@ -68,10 +68,10 @@ cmd_e2e() {
 	local name="all" keep=0 extra=()
 	for a in "$@"; do
 		case "$a" in
-			refbox|refbridge|refexec|refspawn|acceptance|rekor|embeddings|memory|drive|all) name="$a" ;;
+			refbox|refbridge|refexec|refspawn|acceptance|rekor|embeddings|memory|drive|ask-model|all) name="$a" ;;
 			--keep) keep=1; extra+=("$a") ;;
 			--*) extra+=("$a") ;;
-			*) die "unknown e2e argument: $a (want refbox | refbridge | refexec | refspawn | acceptance | rekor | embeddings | memory | drive | all [--keep] [--flag…])" ;;
+			*) die "unknown e2e argument: $a (want refbox | refbridge | refexec | refspawn | acceptance | rekor | embeddings | memory | drive | ask-model | all [--keep] [--flag…])" ;;
 		esac
 	done
 	local scripts=()
@@ -85,6 +85,7 @@ cmd_e2e() {
 		embeddings) scripts=("scripts/e2e-embeddings.sh") ;;
 		memory) scripts=("scripts/e2e-memory.sh") ;;
 		drive) scripts=("scripts/e2e-drive.sh") ;;
+		ask-model) scripts=("scripts/e2e-ask-model-podman.sh") ;;
 		all) scripts=("scripts/e2e-refbox.sh" "scripts/e2e-refbridge.sh" "scripts/e2e-refexec.sh" "scripts/e2e-refspawn.sh" "scripts/e2e-acceptance.sh") ;;
 	esac
 	# Flags go to every script as given: the per-slice scripts read no

@@ -19,18 +19,22 @@ For the subsystems underneath, see [`lifecycle.md`](lifecycle.md) (the run
 `ask` establishes), [`lifecycle-spawn.md`](lifecycle-spawn.md) (how the
 classifier and the leaf are run and confined), and
 [`lifecycle-enroll.md`](lifecycle-enroll.md) (how the agents it routes to were
-installed). For an executable proof — a real two-agent ask under macOS
-Seatbelt, with the installed configuration denied to the compartments — see
-[`scripts/e2e-ask-seatbelt.sh`](../scripts/e2e-ask-seatbelt.sh), run with
-`make acceptance-ask`.
+installed). For an executable proof — a real two-agent ask with the agents
+confined — see [`scripts/e2e-ask-seatbelt.sh`](../scripts/e2e-ask-seatbelt.sh)
+(`make acceptance-ask`, macOS Seatbelt, the installed configuration denied to
+the compartments). The same loop with a real model runs under macOS Seatbelt
+(`make acceptance-ask-model`) or the Linux rootless-podman tier
+(`make acceptance-ask-model-podman`, the leaf bound by image digest).
 
 ## Try it locally
 
-You can run this whole loop on one Mac with no cloud account: a real engine,
-the four doors, the classifier and the leaf each in a Seatbelt compartment, and
-a real model served by a local Ollama. One script does it end to end; see
-[`local-round-trip.md`](local-round-trip.md). It is macOS/arm64 only today, and
-the model is real, not a stub.
+You can run this whole loop on one machine with no cloud account: a real engine,
+the four doors, the classifier and the leaf each in its own compartment, and a
+real model served by a local Ollama. One script does it end to end; see
+[`local-round-trip.md`](local-round-trip.md). It runs on macOS/arm64 (the
+Seatbelt tier, each agent a hash-bound host-program binary) or on Linux (the
+rootless-podman tier, each agent a digest-bound OCI image), and the model is
+real, not a stub.
 
 ### The local topology
 
@@ -38,12 +42,13 @@ the model is real, not a stub.
   your terminal
       |  agenthof ask --yes "..."
       v
-  agenthof (trusted)  -->  refspawn (supervisor, Seatbelt tier)
+  agenthof (trusted)  -->  refspawn (supervisor: Seatbelt tier on macOS,
+      |                        |         rootless-podman tier on Linux)
       |                        |- compartment: router-chat   (classifier)
       |                        '- compartment: generic-chat  (leaf)
       |  model door
       v
-  LiteLLM  (container, Docker Compose, 127.0.0.1:4000)
+  LiteLLM  (container: Docker Compose on macOS, podman-compose on Linux; 127.0.0.1:4000)
       |
       v
   Ollama  (on the host, llama3.2:3b)
@@ -51,9 +56,11 @@ the model is real, not a stub.
 
 The agents reach the model only through the model door, which presents a
 gateway key for LiteLLM; the provider key is never given to an agent. LiteLLM
-runs in a container through Compose purely as a development convenience: it is
-not part of the containment and not a production artifact. The containment is
-the Seatbelt tier the supervisor applies around the agents.
+runs in a container purely as a development convenience: it is not part of the
+containment and not a production artifact. The containment is the tier the
+supervisor applies around the agents — Seatbelt on macOS, rootless podman on
+Linux, where each agent is admitted only if the running image's digest set
+carries the one its signed card consented to.
 
 ### Two planes, and `serve`
 
