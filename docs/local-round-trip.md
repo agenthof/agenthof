@@ -4,7 +4,8 @@ Run the whole [`ask`](lifecycle-ask.md) loop on your own machine with no cloud
 account: a real engine, the four doors, a classifier and an answering agent each
 running as a governed child — under macOS Seatbelt, or under Linux rootless
 podman — and a real model served by a local Ollama. One command stands it up,
-asks your question, prints the answer and the receipt, and tears everything down.
+asks your question, prints the answer and the receipt, and stops everything it
+started. (On Linux the agent images it builds stay in your local podman store.)
 
 It is a way to see the product work end to end, and to read the ledger it
 leaves behind. It is not a production deployment.
@@ -27,8 +28,9 @@ leaves behind. It is not a production deployment.
 - **A container engine for the model gateway.** The model gateway (LiteLLM) runs
   in a container: **Docker** on macOS, **podman-compose** on Linux.
 - **`curl`, `python3`**; the runner requires them. macOS also needs **`shasum`**
-  (it ships with the Xcode command-line tools); Linux also needs **`git`** and
-  **podman**.
+  (it ships with the Xcode command-line tools). On Linux the runner also pulls a
+  small standard image (`docker.io/library/busybox`) to probe model reachability
+  and as the exec compartment's image.
 - **Ollama**, running, with the default model pulled. This is required even if
   you bring your own provider key, because the runner's preflight checks for it:
 
@@ -91,7 +93,8 @@ In order:
    agent from the menu, the answerer runs as a governed child, and you get the
    answer and the receipt.
 6. **Stops** the processes and the LiteLLM container and removes the work
-   directory.
+   directory. On Linux the agent images it built stay in your local podman store
+   (remove them with `podman image rm localhost/generic-chat localhost/router-chat`).
 
 Two options change the shape of a run:
 
@@ -170,3 +173,6 @@ catalog entries in `deploy/litellm-config.yaml`:
 - [`lifecycle-ask.md`](lifecycle-ask.md) — the life of an ask, step by step.
 - [`lifecycle-enroll.md`](lifecycle-enroll.md) — how the hub agents are installed from a signed card.
 - [`examples/local-round-trip/`](../examples/local-round-trip/) — the configuration templates.
+- `make acceptance-ask-model` (macOS Seatbelt) and `make acceptance-ask-model-podman`
+  (Linux podman) — the by-judgment acceptance runs of this loop that assert the
+  ledger facts, not the model's text.

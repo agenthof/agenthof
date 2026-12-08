@@ -47,6 +47,16 @@ EXEC_IMAGE=docker.io/library/busybox:1.36.1   # the podman refexec compartment i
 
 die() { echo "local-round-trip: $*" >&2; exit 1; }
 
+# amd64_emulation_enabled: true if some binfmt_misc handler that runs linux/amd64
+# binaries is registered and enabled — qemu-user (qemu-x86_64) or Rosetta.
+amd64_emulation_enabled() {
+	local e
+	for e in qemu-x86_64 rosetta; do
+		[ -e "/proc/sys/fs/binfmt_misc/$e" ] && grep -q enabled "/proc/sys/fs/binfmt_misc/$e" 2>/dev/null && return 0
+	done
+	return 1
+}
+
 MODE=""
 PROMPT=""
 KEEP=0
@@ -103,8 +113,9 @@ Linux)
 	PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
 	[ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it"
 	command -v podman-compose >/dev/null 2>&1 || die "podman-compose is required on Linux (runs LiteLLM)"
-	if [ "$(uname -m)" != x86_64 ] && ! grep -q enabled /proc/sys/fs/binfmt_misc/qemu-x86_64 2>/dev/null; then
-		die "the agents are linux/amd64 images; this host is $(uname -m) without qemu-x86_64 binfmt (install qemu-user-static to run them under emulation)"
+	[ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later)"
+	if [ "$(uname -m)" != x86_64 ] && ! amd64_emulation_enabled; then
+		die "the agents are linux/amd64 images; this host is $(uname -m) with no enabled amd64 binfmt handler (install qemu-user-static, or enable Rosetta, to run them under emulation)"
 	fi
 	REFSPAWN_TMPL="$TPL/refspawn.podman.yaml.tmpl"
 	OLLAMA_API_BASE="${OLLAMA_API_BASE:-http://host.containers.internal:11434}"
@@ -124,6 +135,16 @@ fi
 curl -sf "$OLLAMA_HOST_BASE/api/tags" | grep -q "\"$MODEL\"" || die "the model $MODEL is not present at $OLLAMA_HOST_BASE; run: ollama pull $MODEL"
 if curl -s -o /dev/null http://127.0.0.1:4000/; then
 	die "something already answers on 127.0.0.1:4000 (the LiteLLM port); stop it first"
+fi
+# On Linux the model gateway reaches Ollama from INSIDE a container, which does not
+# reach the host's loopback. The host-side probe above does not prove that, so test
+# it directly with a throwaway container before the long build, and fail with a
+# remedy rather than at the first model call.
+if [ "$TIER" = podman ]; then
+	podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || die "could not obtain $EXEC_IMAGE (needed to probe model reachability and as the exec compartment image)"
+	if ! podman run --rm "$EXEC_IMAGE" wget -q -T 5 -O- "$OLLAMA_API_BASE/api/version" >/dev/null 2>&1; then
+		die "a container cannot reach Ollama at OLLAMA_API_BASE=$OLLAMA_API_BASE; rootless podman containers do not reach the host's loopback — run Ollama on a non-loopback address (OLLAMA_HOST=0.0.0.0) or set OLLAMA_API_BASE to a container-reachable address"
+	fi
 fi
 
 # --- work area. Short /tmp paths: long ones break sandbox-exec and unix:// sockets.
@@ -205,7 +226,7 @@ COMPOSE_UP=1
 compose up -d litellm >"$WORK/compose.out" 2>&1 || { cat "$WORK/compose.out" >&2; fail "compose could not start litellm"; }
 for i in $(seq 1 120); do
 	curl -sf http://127.0.0.1:4000/health/readiness >/dev/null 2>&1 && break
-	[ "$i" = 120 ] && { compose logs litellm >&2 2>&1 | tail -40 || true; fail "LiteLLM never became ready on :4000"; }
+	[ "$i" = 120 ] && { compose logs litellm 2>&1 | tail -40 >&2 || true; fail "LiteLLM never became ready on :4000"; }
 	sleep 1
 done
 

@@ -19,10 +19,12 @@ For the subsystems underneath, see [`lifecycle.md`](lifecycle.md) (the run
 `ask` establishes), [`lifecycle-spawn.md`](lifecycle-spawn.md) (how the
 classifier and the leaf are run and confined), and
 [`lifecycle-enroll.md`](lifecycle-enroll.md) (how the agents it routes to were
-installed). For an executable proof — a real two-agent ask under macOS
-Seatbelt, with the installed configuration denied to the compartments — see
-[`scripts/e2e-ask-seatbelt.sh`](../scripts/e2e-ask-seatbelt.sh), run with
-`make acceptance-ask`.
+installed). For an executable proof — a real two-agent ask with the agents
+confined — see [`scripts/e2e-ask-seatbelt.sh`](../scripts/e2e-ask-seatbelt.sh)
+(`make acceptance-ask`, macOS Seatbelt, the installed configuration denied to
+the compartments). The same loop with a real model runs under macOS Seatbelt
+(`make acceptance-ask-model`) or the Linux rootless-podman tier
+(`make acceptance-ask-model-podman`, the leaf bound by image digest).
 
 ## Try it locally
 

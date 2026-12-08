@@ -2,8 +2,10 @@
 # local-round-trip-selfcheck: hermetic checks of scripts/local-round-trip.sh's
 # preflight. Needs no Docker, Ollama or hub checkout to pass. Asserts:
 #   (a) a missing/invalid HUB_DIR exits nonzero with a remedy on stderr;
-#   (b) shellcheck is clean on the runner (skipped with a notice if absent);
-#   (c) a wrong Go toolchain exits nonzero naming go1.27.4.
+#   (b) shellcheck is clean on the runner, this script and the podman e2e
+#       (skipped with a notice if shellcheck is absent);
+#   (c) a wrong Go toolchain exits nonzero naming go1.27.4;
+#   (d) the Linux (podman) branch refuses a wrong podman version naming 4.9.3.
 # Run from anywhere.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -52,6 +52,17 @@ if [ "$(go env GOVERSION)" != "$HUB_GO" ]; then
 	echo "$ME: SKIP — the hub's pinned hashes reproduce only on $HUB_GO (found $(go env GOVERSION))"
 	exit 0
 fi
+# The agents are linux/amd64 images; a non-amd64 host needs an enabled amd64 binfmt
+# handler (qemu-user or Rosetta) to run them. Skip cleanly when it cannot.
+amd64_ok=0
+[ "$(uname -m)" = x86_64 ] && amd64_ok=1
+for e in qemu-x86_64 rosetta; do
+	[ -e "/proc/sys/fs/binfmt_misc/$e" ] && grep -q enabled "/proc/sys/fs/binfmt_misc/$e" 2>/dev/null && amd64_ok=1
+done
+if [ "$amd64_ok" = 0 ]; then
+	echo "$ME: SKIP — the agents are linux/amd64 images; $(uname -m) has no enabled amd64 binfmt handler"
+	exit 0
+fi
 
 SCRATCH="$(mktemp -d /tmp/eamp.XXXXXX)"
 RUNNER_PID=""
@@ -75,7 +86,8 @@ unset AGENTHOF_TOKEN || true
 . "$ROOT/scripts/enroll-lib.sh"       # ran_of
 
 # --- the hub: an existing checkout if HUB_DIR is set, else a clone at the tag.
-if [ -n "${HUB_DIR:-}" ] && [ -f "$HUB_DIR/agents/generic-chat/card.json" ]; then
+if [ -n "${HUB_DIR:-}" ]; then
+	[ -f "$HUB_DIR/agents/generic-chat/card.json" ] || fail "HUB_DIR is set to $HUB_DIR but has no agents/generic-chat/card.json; unset it to clone $HUB_TAG, or point it at a hub checkout"
 	HUB="$HUB_DIR"
 	echo "$ME: using hub checkout $HUB"
 else
@@ -177,7 +189,8 @@ rc=0; grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR" || rc=$?
 echo "key containment: the gateway key appears nowhere under the control root — ok"
 
 # --- (e) falsifier: stop LiteLLM (the runner's podman-compose project); ask must fail closed.
-LITELLM_CID="$(podman ps -q --filter "label=io.podman.compose.project=$PROJECT" --filter "label=io.podman.compose.service=litellm" | head -1)"
+# podman-compose sets Docker-compatible labels (com.docker.compose.*).
+LITELLM_CID="$(podman ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=litellm" | head -1)"
 if [ -z "$LITELLM_CID" ]; then
 	# Fallback: podman-compose names containers <project>_litellm_1.
 	LITELLM_CID="$(podman ps --format '{{.ID}} {{.Names}}' | awk -v p="$PROJECT" '$2 ~ p && $2 ~ /litellm/ {print $1; exit}')"

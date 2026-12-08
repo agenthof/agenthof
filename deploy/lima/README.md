@@ -60,7 +60,7 @@ judgment, never CI; skips cleanly when Ollama or the toolchain is absent.
 | Command | What it does |
 | --- | --- |
 | `lima.sh up` | Create the VM on first run, or start it if it already exists. |
-| `lima.sh e2e [refbox\|refbridge\|refexec\|refspawn\|acceptance\|rekor\|all] [--keep]` | Run the compartment e2e(s) (default `all`; `rekor` stands up a real Rekor v1 stack and is by-judgment, so it is NOT in `all`), then self-clean unless `--keep` — which is also passed to the script, so `acceptance --keep` and `rekor --keep` leave their state for inspection. |
+| `lima.sh e2e [refbox\|refbridge\|refexec\|refspawn\|acceptance\|rekor\|embeddings\|memory\|drive\|ask-model\|all] [--keep]` | Run the compartment e2e(s) (default `all`; `rekor`, `embeddings`, `memory`, `drive` and `ask-model` each stand up a real backend and are by-judgment, so they are NOT in `all`), then self-clean unless `--keep` — which is also passed to the script, so the real-backend runs leave their state for inspection. |
 | `lima.sh build` | Compile `agenthof` (to `~/agenthof`) and build the compartment images (`refbridge:test`, `refbox-echo:test`, `refbox-langchain:test`), ready for manual runs. |
 | `lima.sh shell` | Open a shell in the VM at `/agenthof`, with Go, podman, podman-compose, and python3 on `PATH`. |
 | `lima.sh clean [--all]` | Remove stopped containers and dangling images; `--all` also drops cached base images. |
