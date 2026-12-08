@@ -706,17 +706,28 @@ func TestVerifyControlExpiring(t *testing.T) {
 	}
 	v := sealedView(t, ctl)
 	seg := v.Sealed[0]
-	ended := seg.Sink.RetainUntil
-	c := verifyCopy(context.Background(), be, seg, ended.Add(time.Hour))
-	if c.state != copyVerified || c.info != "unlocked — verified; the retention period ended "+ended.UTC().Format(time.RFC3339) {
+	key := segmentKey(t, ctl, 1)
+	recorded := seg.Sink.RetainUntil
+	// The sink locks to the LATER of the recorded date and its own retention from
+	// now, so a second boundary between writing the record and the PUT can leave
+	// the object lock a second past the recorded date (see
+	// TestAuditSealWormPrintsProtected). With the lock held and the clock past it,
+	// the verdict names the OBJECT LOCK's own end date, not the recorded one — so
+	// assert against the lock the fake holds; reading seg.Sink.RetainUntil here is
+	// a flake when the two straddle a second.
+	vs := f.Versions(key) // newest first; one version, the sealed v-1
+	locked := vs[len(vs)-1].Until
+	c := verifyCopy(context.Background(), be, seg, locked.Add(time.Hour))
+	if c.state != copyVerified || c.info != "unlocked — verified; the retention period ended "+locked.UTC().Format(time.RFC3339) {
 		t.Fatalf("%+v", c)
 	}
-	// The lock ended, the recorded date has not: UNDER-LOCKED.
-	key := segmentKey(t, ctl, 1)
+	// The lock ended, the recorded date has not: UNDER-LOCKED. Here the verdict
+	// names the recorded date (the control record's), which is what it is bounded
+	// against, so this leg uses recorded throughout.
 	f.RemoveVersions(key)
-	id := f.Plant(key, segmentBytes(t, ctl, 1), "COMPLIANCE", ended.Add(-time.Hour))
-	c = verifyCopy(context.Background(), be, seg, ended.Add(-30*time.Minute))
-	if c.state != copyUnderLocked || c.verdict != "UNDER-LOCKED — version "+id+" holds the bytes but is locked only until "+ended.Add(-time.Hour).UTC().Format(time.RFC3339)+", before the recorded "+ended.UTC().Format(time.RFC3339) {
+	id := f.Plant(key, segmentBytes(t, ctl, 1), "COMPLIANCE", recorded.Add(-time.Hour))
+	c = verifyCopy(context.Background(), be, seg, recorded.Add(-30*time.Minute))
+	if c.state != copyUnderLocked || c.verdict != "UNDER-LOCKED — version "+id+" holds the bytes but is locked only until "+recorded.Add(-time.Hour).UTC().Format(time.RFC3339)+", before the recorded "+recorded.UTC().Format(time.RFC3339) {
 		t.Fatalf("%+v", c)
 	}
 }
