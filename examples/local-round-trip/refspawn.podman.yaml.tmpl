@@ -1,0 +1,34 @@
+# refspawn (the spawn supervisor) config for the local round trip on the Linux
+# rootless-podman tier. scripts/local-round-trip.sh fills the placeholder tokens.
+# Each agent is bound by OCI image DIGEST: the supervisor admits a compartment
+# only if the running image's digest set carries the one the enrolled card
+# consented to. Unlike the Seatbelt tier, a podman compartment has no host access
+# by construction, so there are no deny_config_read / deny_read / store_root /
+# pid_dir keys — the walls are the container, not path denials. refspawn runs
+# podman with --pull=never, so the runner builds and loads every image first.
+confiner: podman
+socket: @@SUP_DIR@@/refspawn.sock
+spawn_root: @@SPAWN_ROOT@@
+images:
+  generic-chat: @@GC_IMAGE_REF@@
+  router-chat: @@RC_IMAGE_REF@@
+timeout: 5m
+ready_timeout: 60s
+limits:
+  memory: 256m
+  cpus: "1"
+  pids: 64
+max_compartments: 3
+# refexec is required by the supervisor config even though this round trip never
+# runs a command through the exec door; under podman an exec compartment needs an
+# image, so a small, standard one is pinned here. It is never invoked by the loop.
+refexec:
+  command: [@@WORK@@/refexec]
+  image: @@EXEC_IMAGE@@
+  timeout: 2m
+  limits:
+    memory: 256m
+    cpus: "1"
+    pids: 64
+  max_compartments: 2
+  env_allow: []
