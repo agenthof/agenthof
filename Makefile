@@ -8,7 +8,7 @@
 # the governed Drive read against a real Drive (Linux/Lima, plus Seatbelt on macOS) —
 # run by judgment on a developer machine, never by CI.
 .DEFAULT_GOAL := help
-.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-rag
+.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag
 
 GO ?= go
 UNAME_S ?= $(shell uname -s)
@@ -64,6 +64,12 @@ help:
 	@echo "    front of Ollama (llama3.2:3b); asserts ledger facts, not content, the gateway key in no"
 	@echo "    ledger or artifact, and a fail-closed refusal with the model backend down. By judgment,"
 	@echo "    NEVER CI. Needs Docker, Ollama, go1.27.4 first on PATH; skips cleanly when unset/absent."
+	@echo "make acceptance-ask-model-podman [HUB_DIR=<hub checkout>]"
+	@echo "    The Linux sibling of acceptance-ask-model: agenthof ask with a real model CONTAINED"
+	@echo "    under the real rootless-podman backend, the leaf bound by OCI image digest"
+	@echo "    (scripts/e2e-ask-model-podman.sh). Linux: runs natively (needs podman 4.9.3). macOS:"
+	@echo "    inside the Lima VM (started if needed), Ollama on the host. The hub is cloned at its"
+	@echo "    tag when HUB_DIR is unset. By judgment, NEVER CI; skips cleanly when prerequisites are absent."
 	@echo "make acceptance-rag HUB_DIR=<hub checkout> [KEEP=1]"
 	@echo "    The grounded retrieval loop through agenthof ask under the real macOS Seatbelt backend"
 	@echo "    (scripts/e2e-rag-seatbelt.sh): rag-ingest, rag-retrieve and rag-research from the hub,"
@@ -215,6 +221,21 @@ acceptance-ask:
 # backend; setup comes from scripts/local-round-trip.sh. Local/by-judgment, never CI.
 acceptance-ask-model:
 	scripts/e2e-ask-model-seatbelt.sh
+
+# agenthof ask with a real model (Ollama via LiteLLM) CONTAINED under the real
+# rootless-podman backend on Linux: the Linux sibling of acceptance-ask-model, the
+# leaf bound by OCI image digest. Local/by-judgment, NEVER CI (the real-container
+# rule). The hub is cloned at its tag inside the run; Ollama runs on the host.
+acceptance-ask-model-podman:
+ifeq ($(UNAME_S),Linux)
+	@command -v podman >/dev/null || { echo "make acceptance-ask-model-podman: podman is not installed (rootless podman 4.9.3 is required)"; exit 1; }
+	scripts/e2e-ask-model-podman.sh
+else ifeq ($(UNAME_S),Darwin)
+	deploy/lima/lima.sh up
+	deploy/lima/lima.sh e2e ask-model
+else
+	@echo "make acceptance-ask-model-podman: unsupported host $(UNAME_S) — run scripts/e2e-ask-model-podman.sh on a Linux host with rootless podman 4.9.3"; exit 1
+endif
 
 # The grounded RAG loop (ingest, retrieve, research) through agenthof ask under the
 # real macOS Seatbelt backend, from the signed rag-* hub agents. By judgment, NEVER CI

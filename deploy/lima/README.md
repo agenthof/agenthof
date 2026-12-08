@@ -44,6 +44,17 @@ VM, and a credential left on the host (a shell rc or env file) is readable by
 the Seatbelt compartment's host-wide file reads unless it sits under the
 confiner's deny_read.
 
+The `ask-model` e2e (`make acceptance-ask-model-podman`, or `lima.sh e2e
+ask-model`) runs the governed `agenthof ask` round trip CONTAINED under rootless
+podman with a real model behind it: the agents hub's router-chat and generic-chat
+run as digest-pinned OCI images, and the answer comes from a local Ollama
+(`llama3.2:3b`) through LiteLLM. Ollama runs on the **macOS host** and is reached
+from the VM over `host.lima.internal`; LiteLLM runs inside the VM via
+`podman-compose`. The hub is cloned at its published tag inside the run, so no hub
+checkout need be mounted. It needs podman 4.9.3 (the hub's pinned image builder)
+and builds linux/amd64 images, which run under `qemu-user` on the aarch64 VM. By
+judgment, never CI; skips cleanly when Ollama or the toolchain is absent.
+
 ## Commands
 
 | Command | What it does |
