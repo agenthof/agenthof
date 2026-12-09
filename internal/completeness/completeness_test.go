@@ -62,6 +62,28 @@ func TestCheckAcceptsEveryEngineShape(t *testing.T) {
 	}
 }
 
+func TestCheckConsentEventsInWindowComplete(t *testing.T) {
+	events := []engine.Event{
+		started(), stepStart("orchestrate"), door("spawn"),
+		ev("approval_requested"), ev("approval_resolved"),
+		door("spawn"), stepOK("orchestrate", 2), finished("succeeded"),
+	}
+	if r := Check(events); r.Verdict != Complete || r.DoorCalls != 2 {
+		t.Errorf("%+v, want complete with 2 door calls", r)
+	}
+}
+
+func TestCheckConsentDenyComplete(t *testing.T) {
+	events := []engine.Event{
+		started(), stepStart("orchestrate"), door("spawn"),
+		ev("approval_requested"), ev("approval_resolved"),
+		stepFail("orchestrate", 1), finished("failed"),
+	}
+	if r := Check(events); r.Verdict != Complete || r.DoorCalls != 1 {
+		t.Errorf("%+v, want complete with 1 door call", r)
+	}
+}
+
 func TestCheckUnterminated(t *testing.T) {
 	for name, events := range map[string][]engine.Event{
 		"zero events":        nil,
