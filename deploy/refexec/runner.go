@@ -67,9 +67,11 @@ func (r *runner) run(ctx context.Context, argv []string) (result, error) {
 	default:
 		return result{}, errCapReached
 	}
-	defer func() { <-r.slots }()
+	// Release the slot before wg.Done, so these defers run slot-first (LIFO):
+	// close() waits on wg, and must not return until the slot is actually free.
 	r.wg.Add(1)
 	defer r.wg.Done()
+	defer func() { <-r.slots }()
 
 	session, err := newSession()
 	if err != nil {
