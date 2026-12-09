@@ -750,9 +750,9 @@ func TestRenderConsent(t *testing.T) {
 	out := Render(events, ledger.Head{Count: len(events)}, nil, completeness.Check(events), "")
 	for _, want := range []string{
 		"consent requested — dev/chat via dev/writer (write)",
-		"consent granted (pre_consented) by dana@example.com",
-		"consent denied (no_consent)\n",
-		"consent denied (future_mode) by dana@example.com",
+		"consent granted (pre_consented) — dev/chat via dev/writer by dana@example.com",
+		"consent denied (no_consent) — dev/chat\n",
+		"consent denied (future_mode) — dev/chat by dana@example.com",
 		"refused: 2 refusals in this run",
 		"consent dev/chat denied (no_consent)",
 	} {

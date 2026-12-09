@@ -188,6 +188,15 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	logFormat := fs.String("log-format", "", "operational log format: text|json (default text; env "+envLogFormat+")")
 	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if a == "--yes" || a == "-yes" || strings.HasPrefix(a, "--yes=") || strings.HasPrefix(a, "-yes=") {
+				_, _ = fmt.Fprintln(stderr, "use --approve <role>/<workflow> instead of --yes")
+				break
+			}
+		}
 		return 2
 	}
 	// Exactly one positional prompt. Flag parsing stops at the first
@@ -441,7 +450,7 @@ func runOrchestration(ctx context.Context, o orchestration) int {
 	}
 	status, reason, code := dispatchPick(ctx, pickRun{
 		spawn: spawn, reg: o.reg, menu: o.menu, admitted: o.admitted, prompt: o.prompt, store: o.store,
-		approve: o.approve, appendEvent: appendEvent, invoker: o.bind.Invoker,
+		approve: o.approve, appendEvent: appendEvent, ledgerFailed: func() bool { return logErr != nil }, invoker: o.bind.Invoker,
 		interactive: o.interactive, outIsTerminal: o.outTerminal,
 		in: o.in, out: o.out, msg: o.msg, runID: o.bind.RunID, logger: o.logger,
 		served: o.served,
@@ -658,6 +667,7 @@ type pickRun struct {
 	store         *artifact.Store
 	approve       map[string]bool    // picks pre-consented with --approve, keyed "role/workflow"
 	appendEvent   func(engine.Event) // the run's ledger append, for the consent events
+	ledgerFailed  func() bool        // reports an earlier ledger write failure (nil: none)
 	invoker       identity.Invoker   // who the consent decision is attributed to
 	interactive   bool               // stdin is a terminal a person can answer on
 	outIsTerminal bool               // stdout is a terminal, so the answer is control-char-stripped
@@ -715,14 +725,15 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		// resolve records the decision before the leaf is spawned (or not): the
 		// request and its answer are both on the ledger either way. RequestID is
 		// left empty on this synchronous path.
-		// A no_consent denial names no approver: nobody decided.
+		// Only a resolution an identity actually made names an approver; a
+		// no_consent or cancelled one has none, because nobody decided.
 		resolve := func(granted bool, mode string) {
 			decision := "denied"
 			if granted {
 				decision = "granted"
 			}
 			var approver *identity.Invoker
-			if mode != "no_consent" {
+			if mode == "interactive" || mode == "pre_consented" || mode == "declined" {
 				inv := p.invoker
 				approver = &inv
 			}
@@ -748,6 +759,11 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --approve %s/%s\n", p.runID, role, workflow, why, role, workflow)
 			resolve(false, "no_consent")
 			return "failed", "not confirmed", 1
+		case p.ledgerFailed != nil && p.ledgerFailed():
+			// The request could not be recorded, so a consent could not be
+			// recorded either: do not ask, fail closed.
+			_, _ = fmt.Fprintf(p.msg, "ask %s: run ledger write failed; not run\n", p.runID)
+			return "failed", "run ledger write failed", 1
 		default:
 			question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
 			noInput := "this answer is not grounded"

@@ -2285,15 +2285,28 @@ func TestAskConsent(t *testing.T) {
 	}
 }
 
-// A cancelled prompt is recorded as cancelled, not as a human's decline.
+// cancelOnRead cancels the run's context from inside the first read and then
+// blocks, so the cancellation lands while the prompt is waiting for input.
+type cancelOnRead struct {
+	cancel context.CancelFunc
+	block  chan struct{}
+}
+
+func (c *cancelOnRead) Read([]byte) (int, error) {
+	c.cancel()
+	<-c.block
+	return 0, io.EOF
+}
+
+// A cancelled prompt is recorded as cancelled, not as a human's decline, and
+// names no approver: nobody decided.
 func TestAskConsentCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	pr, pw := io.Pipe()
-	defer func() { _ = pw.Close() }()
-	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
-	r, sp, inv := runConsentFixture(t, "generated", consentOpts{interactive: true, ctx: ctx, in: func(*engine.Log) io.Reader { return pr }})
+	rd := &cancelOnRead{cancel: cancel, block: make(chan struct{})}
+	defer close(rd.block)
+	r, sp, _ := runConsentFixture(t, "generated", consentOpts{interactive: true, ctx: ctx, in: func(*engine.Log) io.Reader { return rd }})
 	_, resolved := consentEvents(r.events)
-	if len(resolved) != 1 || resolved[0].Decision != "denied" || resolved[0].DecisionMode != "cancelled" || resolved[0].Approver == nil || resolved[0].Approver.Subject != inv.Subject {
+	if len(resolved) != 1 || resolved[0].Decision != "denied" || resolved[0].DecisionMode != "cancelled" || resolved[0].Approver != nil {
 		t.Fatalf("resolved = %+v", resolved)
 	}
 	for _, role := range sp.roles {
@@ -2331,5 +2344,57 @@ func TestAskConsentGrantNotRecordedDoesNotSpawn(t *testing.T) {
 	}
 	if r.code != 1 || r.answered || r.out != "" {
 		t.Fatalf("must fail closed: code=%d answered=%v out=%q", r.code, r.answered, r.out)
+	}
+	// Positive preconditions: the gate was reached (the request landed) and
+	// the failure is the resolution write, so the test cannot pass vacuously.
+	requested, resolved := consentEvents(r.events)
+	if len(requested) != 1 || len(resolved) != 0 {
+		t.Fatalf("want request recorded and no resolution: requested=%d resolved=%d", len(requested), len(resolved))
+	}
+	if !strings.Contains(r.msg, "run ledger write failed") {
+		t.Fatalf("msg = %q", r.msg)
+	}
+}
+
+// When the request itself could not be recorded, the prompt is not shown and
+// the leaf does not run.
+func TestAskConsentRequestNotRecordedSkipsPrompt(t *testing.T) {
+	cfg := askCfg()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "chat" {
+			cfg.Agents[i].Grounding = "generated"
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if len(errs) > 0 {
+		t.Fatalf("registry: %v", errs)
+	}
+	orch, _ := reg.Agent(orchestratorAgent)
+	menu := projectMenu(orch, reg)
+	var out, msg strings.Builder
+	spawned := false
+	_, _, code := dispatchPick(context.Background(), pickRun{
+		spawn: func(context.Context, string, string, string) (rungateway.SpawnResult, error) {
+			spawned = true
+			return rungateway.SpawnResult{}, nil
+		},
+		reg: reg, menu: menu, admitted: menu, prompt: "hi", appendEvent: noEvent,
+		ledgerFailed: func() bool { return true }, interactive: true,
+		in: strings.NewReader("y\n"), out: &out, msg: &msg, runID: "r",
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, "dev", "generic-chat", true)
+	if strings.Contains(msg.String(), "[y/N]") || spawned || code != 1 {
+		t.Fatalf("must skip the prompt and fail closed: code=%d spawned=%v msg=%q", code, spawned, msg.String())
+	}
+}
+
+// The removed --yes flag is refused with a pointer to its replacement.
+func TestAskYesFlagHint(t *testing.T) {
+	var out, errb strings.Builder
+	if code := cmdAsk([]string{"--yes", "hi"}, &out, &errb); code != 2 {
+		t.Fatalf("code = %d", code)
+	}
+	if !strings.Contains(errb.String(), "use --approve <role>/<workflow> instead of --yes") {
+		t.Fatalf("stderr = %q", errb.String())
 	}
 }

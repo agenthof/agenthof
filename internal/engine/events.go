@@ -146,21 +146,24 @@ type Event struct {
 	// ConsentSubject is set by approval_requested and approval_resolved:
 	// what consent is asked for (for ask, the pick "<role>/<workflow>", or
 	// "<role>/<workflow> via <hopRole>/<hopWorkflow>" when the gate fires on
-	// an agent the pick can spawn).
+	// an agent the pick can spawn). Display-only: the text is for reading,
+	// not for parsing or matching.
 	ConsentSubject string `json:"consent_subject,omitempty"`
 	// Decision is set by approval_resolved: "granted" or "denied".
 	Decision string `json:"decision,omitempty"`
 	// DecisionMode is set by approval_resolved: how it was resolved
-	// ("interactive", "pre_consented", "no_consent" when no one was present to
-	// answer, "declined" for an explicit no, "cancelled" when the prompt was
+	// ("interactive", "pre_consented", "no_consent" when no consent was
+	// given, "declined" for an explicit no, "cancelled" when the prompt was
 	// interrupted or could not be read; "timeout" is reserved). Readers render an unknown value verbatim.
 	DecisionMode string `json:"decision_mode,omitempty"`
 	// RequestID is set by approval_resolved: the ledger hash of the
 	// approval_requested record it resolves. Empty for a synchronous
 	// resolution that does not yet key on it.
 	RequestID string `json:"request_id,omitempty"`
-	// Approver is set by approval_resolved: the invoker identity that
-	// resolved the request (one of the three identities, Article II).
+	// Approver is set by approval_resolved only when an identity actually
+	// decided (interactive, pre_consented, declined): the invoker identity
+	// that resolved the request (one of the three identities, Article II).
+	// It is absent on no_consent and cancelled, where nobody decided.
 	Approver *identity.Invoker `json:"approver,omitempty"`
 	Binding  Binding           `json:"binding"`
 	Prev     string            `json:"prev"`
