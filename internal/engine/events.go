@@ -144,13 +144,16 @@ type Event struct {
 	// gate ("computed_risk"; "declared" is reserved).
 	ConsentKind string `json:"consent_kind,omitempty"`
 	// ConsentSubject is set by approval_requested and approval_resolved:
-	// what consent is asked for (for ask, the pick "<role>/<workflow>").
+	// what consent is asked for (for ask, the pick "<role>/<workflow>", or
+	// "<role>/<workflow> via <hopRole>/<hopWorkflow>" when the gate fires on
+	// an agent the pick can spawn).
 	ConsentSubject string `json:"consent_subject,omitempty"`
 	// Decision is set by approval_resolved: "granted" or "denied".
 	Decision string `json:"decision,omitempty"`
 	// DecisionMode is set by approval_resolved: how it was resolved
-	// ("interactive", "pre_consented", "no_consent", "declined"; "timeout"
-	// and "cancelled" are reserved). Readers render an unknown value verbatim.
+	// ("interactive", "pre_consented", "no_consent" when no one was present to
+	// answer, "declined" for an explicit no, "cancelled" when the prompt was
+	// interrupted or could not be read; "timeout" is reserved). Readers render an unknown value verbatim.
 	DecisionMode string `json:"decision_mode,omitempty"`
 	// RequestID is set by approval_resolved: the ledger hash of the
 	// approval_requested record it resolves. Empty for a synchronous

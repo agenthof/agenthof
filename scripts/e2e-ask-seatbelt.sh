@@ -358,6 +358,12 @@ ASK_RUN="$(sed -n 's/^ask \(r-[a-f0-9]*\): picked generic-chat\/generic-chat$/\1
 AL="$(ledger "$ASK_RUN")"
 [ "$(count "$AL" spawn succeeded)" = 2 ] || fail "expected two succeeded spawns (the classifier, the leaf) on the ask ledger"
 [ "$(field "$AL" workflow_finished status)" = succeeded ] || fail "the ask run did not finish succeeded"
+# The consent gate is on the orchestrator's own ledger: a request and a grant
+# resolved by the pre-consent, naming the pick.
+[ "$(field "$AL" approval_requested consent_subject)" = "generic-chat/generic-chat" ] || fail "the ask ledger does not record the consent request for the pick"
+[ "$(field "$AL" approval_resolved decision)" = granted ] || fail "the ask ledger does not record the consent as granted"
+[ "$(field "$AL" approval_resolved decision_mode)" = pre_consented ] || fail "the ask ledger does not record the grant as pre_consented"
+[ "$(field "$AL" approval_resolved consent_subject)" = "generic-chat/generic-chat" ] || fail "the grant does not name the pick"
 for a in router-chat generic-chat; do
 	case "$a" in router-chat) want="$RC_HASH" ;; *) want="$GC_HASH" ;; esac
 	[ "$(ran_of "$AL" "$a")" = "host-program $want" ] || { ran_of "$AL" "$a"; fail "the spawn's child_artifact for $a is not the host-program hash computed here ($want)"; }
@@ -486,6 +492,11 @@ cat "$WORK/ask-gate.err"
 grep -q "picked spawn-leaf/spawn-leaf" "$WORK/ask-gate.err" || fail "the classifier did not pick spawn-leaf/spawn-leaf"
 grep -q "can spawn writer-kid/writer-wf, which can write to your store, directly or through an agent it spawns" "$WORK/ask-gate.err" || fail "the refusal does not name the spawned writer and its write"
 grep -q "re-run with --approve" "$WORK/ask-gate.err" || fail "the refusal does not say to re-run with --approve"
+GATE_RUN="$(sed -n 's/^ask \(r-[a-f0-9]*\): picked spawn-leaf\/spawn-leaf$/\1/p' "$WORK/ask-gate.err")"
+[ -n "$GATE_RUN" ] || fail "no run id for the refused spawn-tree ask"
+[ "$(field "$(ledger "$GATE_RUN")" approval_resolved decision)" = denied ] || fail "the refused spawn-tree ask did not record a denied consent"
+[ "$(field "$(ledger "$GATE_RUN")" approval_resolved decision_mode)" = no_consent ] || fail "the refused spawn-tree ask did not record no_consent"
+[ "$(field "$(ledger "$GATE_RUN")" approval_resolved consent_subject)" = "spawn-leaf/spawn-leaf via writer-kid/writer-wf" ] || fail "the denied consent does not name the pick and the spawned writer"
 python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused leaf ran"
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -572,6 +583,11 @@ cat "$WORK/ask-exec.err"
 grep -q "picked exec-leaf/exec-leaf" "$WORK/ask-exec.err" || fail "the classifier did not pick exec-leaf/exec-leaf"
 grep -q "can spawn exec-kid/exec-wf, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns" "$WORK/ask-exec.err" || fail "the refusal does not name the spawned exec agent and its exec runtime"
 grep -q "re-run with --approve" "$WORK/ask-exec.err" || fail "the exec refusal does not say to re-run with --approve"
+EXEC_RUN="$(sed -n 's/^ask \(r-[a-f0-9]*\): picked exec-leaf\/exec-leaf$/\1/p' "$WORK/ask-exec.err")"
+[ -n "$EXEC_RUN" ] || fail "no run id for the refused exec-tree ask"
+[ "$(field "$(ledger "$EXEC_RUN")" approval_resolved decision)" = denied ] || fail "the refused exec-tree ask did not record a denied consent"
+[ "$(field "$(ledger "$EXEC_RUN")" approval_resolved decision_mode)" = no_consent ] || fail "the refused exec-tree ask did not record no_consent"
+[ "$(field "$(ledger "$EXEC_RUN")" approval_resolved consent_subject)" = "exec-leaf/exec-leaf via exec-kid/exec-wf" ] || fail "the denied consent does not name the pick and the spawned exec agent"
 python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused exec leaf ran"
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

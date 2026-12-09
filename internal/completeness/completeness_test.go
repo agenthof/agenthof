@@ -84,6 +84,18 @@ func TestCheckConsentDenyComplete(t *testing.T) {
 	}
 }
 
+func TestCheckConsentEventsOutsideWindowGap(t *testing.T) {
+	for _, kind := range []string{"approval_requested", "approval_resolved"} {
+		before := []engine.Event{started(), ev(kind), stepStart("a"), stepOK("a", 0), finished("succeeded")}
+		after := []engine.Event{started(), stepStart("a"), stepOK("a", 0), ev(kind), finished("succeeded")}
+		for name, events := range map[string][]engine.Event{"before step_started": before, "after the step terminal": after} {
+			if r := Check(events); r.Verdict != Gap {
+				t.Errorf("%s %s: %+v, want gap", kind, name, r)
+			}
+		}
+	}
+}
+
 func TestCheckUnterminated(t *testing.T) {
 	for name, events := range map[string][]engine.Event{
 		"zero events":        nil,

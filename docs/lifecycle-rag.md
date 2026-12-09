@@ -63,7 +63,7 @@ agents. The prompt picks the path; the agents do not call each other.
         |                                             |
         v                                             v
   ask routes to rag-ingest                      ask routes to rag-retrieve
-  (read-write grant: CONFIRM, or --approve)         or rag-research (read-only)
+  (read-write grant: CONFIRM, or --approve)     or rag-research (read-only)
         |                                             |
         v                                             v
   contained leaf spawned                        contained leaf spawned

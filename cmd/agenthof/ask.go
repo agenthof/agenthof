@@ -398,6 +398,11 @@ func runOrchestration(ctx context.Context, o orchestration) int {
 	// gap (recorded < admitted).
 	doorCalls := 0
 	spawn := func(ctx context.Context, role, workflow, input string) (rungateway.SpawnResult, error) {
+		// Fail closed on an earlier write error before anything is started: a
+		// consent whose record could not be written must not launch the leaf.
+		if logErr != nil {
+			return rungateway.SpawnResult{}, fmt.Errorf("run ledger write failed: %w", logErr)
+		}
 		doorCalls++
 		res, err := o.gw.AuthorizeAndSpawn(ctx, o.bind, o.orch, role, workflow, input, appendEvent, o.logger)
 		if err != nil {
@@ -500,12 +505,16 @@ func sanitizeForTerminal(s string) string {
 	return b.String()
 }
 
+// errNoConfirmation is confirm's report that the input ended with no answer at
+// all: no one was present to decide, which is not a decline.
+var errNoConfirmation = errors.New("no confirmation available")
+
 // confirm asks a yes/no question on w and reads the answer from r. The read
 // gives way to ctx, so an interrupt ends the prompt instead of leaving it
-// blocked; a cancelled prompt is a decline, with the context's error. With
-// nothing to read (a closed or empty input) it refuses with a message instead
-// of assuming consent; why is the reason the question was asked, named in that
-// message.
+// blocked; a cancelled prompt returns the context's error. With nothing to
+// read (a closed or empty input) it returns errNoConfirmation after a message,
+// instead of assuming consent; why is the reason the question was asked,
+// named in that message.
 func confirm(ctx context.Context, w io.Writer, r io.Reader, prompt, why string) (bool, error) {
 	_, _ = fmt.Fprintf(w, "%s [y/N] ", prompt)
 	type readResult struct {
@@ -529,7 +538,7 @@ func confirm(ctx context.Context, w io.Writer, r io.Reader, prompt, why string) 
 	}
 	if strings.TrimSpace(res.line) == "" && errors.Is(res.err, io.EOF) {
 		_, _ = fmt.Fprintf(w, "\nno confirmation available: %s, so it needs --approve or an interactive confirmation\n", why)
-		return false, nil
+		return false, errNoConfirmation
 	}
 	switch strings.ToLower(strings.TrimSpace(res.line)) {
 	case "y", "yes":
@@ -706,13 +715,18 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		// resolve records the decision before the leaf is spawned (or not): the
 		// request and its answer are both on the ledger either way. RequestID is
 		// left empty on this synchronous path.
+		// A no_consent denial names no approver: nobody decided.
 		resolve := func(granted bool, mode string) {
 			decision := "denied"
 			if granted {
 				decision = "granted"
 			}
-			inv := p.invoker
-			p.appendEvent(engine.Event{Type: "approval_resolved", Decision: decision, DecisionMode: mode, Approver: &inv})
+			var approver *identity.Invoker
+			if mode != "no_consent" {
+				inv := p.invoker
+				approver = &inv
+			}
+			p.appendEvent(engine.Event{Type: "approval_resolved", ConsentSubject: subject, Decision: decision, DecisionMode: mode, Approver: approver})
 		}
 		switch {
 		case p.approve[role+"/"+workflow]:
@@ -755,9 +769,15 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 				noInput = "this run will write to your store, which cannot be undone"
 			}
 			ok, err := confirm(ctx, p.msg, p.in, question, noInput)
+			if errors.Is(err, errNoConfirmation) {
+				// Nobody was there to answer: not a human's decline.
+				_, _ = fmt.Fprintf(p.msg, "ask %s: not run\n", p.runID)
+				resolve(false, "no_consent")
+				return "failed", "not confirmed", 1
+			}
 			if err != nil {
 				_, _ = fmt.Fprintf(p.msg, "ask %s: confirmation ended: %v\n", p.runID, err)
-				resolve(false, "declined")
+				resolve(false, "cancelled")
 				return "failed", "confirmation ended", 1
 			}
 			if !ok {

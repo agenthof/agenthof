@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -232,13 +233,13 @@ type pickEnv struct {
 
 // runPick dispatches a pick against a fixture whose "chat" agent has the given
 // grounding. interactive says whether stdin counts as a terminal.
-func runPick(t *testing.T, grounding, role, wf string, matched, yes, interactive bool, input, answer string) *pickEnv {
+func runPick(t *testing.T, grounding, role, wf string, matched, approved, interactive bool, input, answer string) *pickEnv {
 	t.Helper()
-	return runPickTools(t, grounding, nil, role, wf, matched, yes, interactive, input, answer)
+	return runPickTools(t, grounding, nil, role, wf, matched, approved, interactive, input, answer)
 }
 
 // runPickTools is runPick with tool grants on the "chat" agent.
-func runPickTools(t *testing.T, grounding string, tools []config.ToolGrant, role, wf string, matched, yes, interactive bool, input, answer string) *pickEnv {
+func runPickTools(t *testing.T, grounding string, tools []config.ToolGrant, role, wf string, matched, approved, interactive bool, input, answer string) *pickEnv {
 	t.Helper()
 	cfg := askCfg()
 	if len(tools) > 0 {
@@ -269,7 +270,7 @@ func runPickTools(t *testing.T, grounding string, tools []config.ToolGrant, role
 	_, _, e.code = dispatchPick(context.Background(), pickRun{
 		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 		reg:   reg, menu: menu, admitted: menu,
-		prompt: "hello", store: store, approve: approveSet(yes, role, wf), appendEvent: noEvent, interactive: interactive,
+		prompt: "hello", store: store, approve: approveSet(approved, role, wf), appendEvent: noEvent, interactive: interactive,
 		in: strings.NewReader(input), out: &e.out, msg: &e.msg, runID: "r-orch",
 		logger: logger, served: &e.served,
 	}, role, wf, matched)
@@ -294,14 +295,14 @@ func TestGateAutoRunsGrounded(t *testing.T) {
 	}
 }
 
-func TestYesSkipsPrompt(t *testing.T) {
+func TestApproveSkipsPrompt(t *testing.T) {
 	e := runPick(t, "generated", "dev", "generic-chat", true, true, false, "", "yes answer")
 	if e.code != 0 || e.sp.role != "dev" || strings.Contains(e.msg.String(), "[y/N]") {
 		t.Fatalf("--approve must proceed without asking: code=%d msg=%q", e.code, e.msg.String())
 	}
 }
 
-func TestNonInteractiveWithoutYesRefuses(t *testing.T) {
+func TestNonInteractiveWithoutApproveRefuses(t *testing.T) {
 	// A non-terminal stdin is never read as consent, even when it says "y".
 	for _, input := range []string{"", "y\n"} {
 		e := runPick(t, "", "dev", "generic-chat", true, false, false, input, "x")
@@ -1573,7 +1574,7 @@ type orchResult struct {
 // over a real on-disk log, then reads the ledger back — so each test asserts
 // completeness against the bytes the production path wrote, not a hand-built
 // shape.
-func runOrchestrationFixture(t *testing.T, sp *scriptSpawner, yes bool) orchResult {
+func runOrchestrationFixture(t *testing.T, sp *scriptSpawner, approved bool) orchResult {
 	t.Helper()
 	cfg := askCfg()
 	reg, errs := registry.Build(cfg)
@@ -1595,7 +1596,7 @@ func runOrchestrationFixture(t *testing.T, sp *scriptSpawner, yes bool) orchResu
 	code := runOrchestration(context.Background(), orchestration{
 		gw: gw, bind: engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
 		orch: orch, reg: reg, menu: menu, admitted: menu, prompt: "hi", store: sp.store,
-		log: log, logger: logger, approve: approveSet(yes, "dev", "generic-chat"), interactive: false,
+		log: log, logger: logger, approve: approveSet(approved, "dev", "generic-chat"), interactive: false,
 		in: strings.NewReader(""), out: &out, msg: &msg, served: &served,
 	})
 	if err := log.Close(); err != nil {
@@ -1612,7 +1613,7 @@ func TestOrchestrationLedgerAccountsForItself(t *testing.T) {
 	pick := `{"role":"dev","workflow":"generic-chat"}`
 	cases := map[string]struct {
 		sp         *scriptSpawner
-		yes        bool
+		approved   bool
 		wantCode   int
 		wantAnswer bool
 	}{
@@ -1621,7 +1622,7 @@ func TestOrchestrationLedgerAccountsForItself(t *testing.T) {
 				s, _ := newStore(t)
 				return &scriptSpawner{store: s, byRole: map[string]string{routerRole: pick, "dev": "the answer"}}
 			}(),
-			yes:        true,
+			approved:   true,
 			wantCode:   0,
 			wantAnswer: true,
 		},
@@ -1630,7 +1631,7 @@ func TestOrchestrationLedgerAccountsForItself(t *testing.T) {
 				s, _ := newStore(t)
 				return &scriptSpawner{store: s, byRole: map[string]string{routerRole: "null"}}
 			}(),
-			yes:      true,
+			approved: true,
 			wantCode: 0,
 		},
 		"not confirmed": {
@@ -1638,7 +1639,7 @@ func TestOrchestrationLedgerAccountsForItself(t *testing.T) {
 				s, _ := newStore(t)
 				return &scriptSpawner{store: s, byRole: map[string]string{routerRole: pick, "dev": "x"}}
 			}(),
-			yes:      false,
+			approved: false,
 			wantCode: 1,
 		},
 		"classifier fails": {
@@ -1646,13 +1647,13 @@ func TestOrchestrationLedgerAccountsForItself(t *testing.T) {
 				s, _ := newStore(t)
 				return &scriptSpawner{store: s, fail: map[string]rungateway.SpawnResult{routerRole: {Status: "failed", Reason: "boom", Provisioned: true}}}
 			}(),
-			yes:      true,
+			approved: true,
 			wantCode: 1,
 		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			r := runOrchestrationFixture(t, c.sp, c.yes)
+			r := runOrchestrationFixture(t, c.sp, c.approved)
 			if r.code != c.wantCode {
 				t.Fatalf("code = %d, want %d (msg=%q)", r.code, c.wantCode, r.msg)
 			}
@@ -2041,13 +2042,28 @@ func (r *roleRecorder) Spawn(ctx context.Context, role, wf, in string, b engine.
 // runConsentFixture drives runOrchestration with the classifier picking
 // dev/generic-chat, whose "chat" agent has the given grounding, and reads the
 // ledger back from disk.
-func runConsentFixture(t *testing.T, grounding string, approve map[string]bool, interactive bool, input string) (orchResult, *roleRecorder, identity.Invoker) {
+// consentOpts configures runConsentFixture. in, when set, builds the input
+// stream from the run's open ledger (so a test can break the log mid-prompt);
+// otherwise input is read as given.
+type consentOpts struct {
+	mut         func(*config.Config)
+	approve     map[string]bool
+	interactive bool
+	input       string
+	in          func(*engine.Log) io.Reader
+	ctx         context.Context
+}
+
+func runConsentFixture(t *testing.T, grounding string, o consentOpts) (orchResult, *roleRecorder, identity.Invoker) {
 	t.Helper()
 	cfg := askCfg()
 	for i := range cfg.Agents {
 		if cfg.Agents[i].Name == "chat" {
 			cfg.Agents[i].Grounding = grounding
 		}
+	}
+	if o.mut != nil {
+		o.mut(&cfg)
 	}
 	reg, errs := registry.Build(cfg)
 	if len(errs) > 0 {
@@ -2071,16 +2087,26 @@ func runConsentFixture(t *testing.T, grounding string, approve map[string]bool, 
 	}
 	inv := identity.Invoker{Subject: "dana@example.com", Groups: []string{"eng"}}
 	menu := projectMenu(orch, reg)
+	var in io.Reader = strings.NewReader(o.input)
+	if o.in != nil {
+		in = o.in(log)
+	}
+	ctx := o.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var served servedLeaf
 	var out, msg strings.Builder
-	code := runOrchestration(context.Background(), orchestration{
+	code := runOrchestration(ctx, orchestration{
 		gw: gw, bind: engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
 		orch: orch, reg: reg, menu: menu, admitted: menu, prompt: "hi", store: store,
-		log: log, logger: logger, approve: approve, interactive: interactive,
-		in: strings.NewReader(input), out: &out, msg: &msg, served: &served,
+		log: log, logger: logger, approve: o.approve, interactive: o.interactive,
+		in: in, out: &out, msg: &msg, served: &served,
 	})
-	if err := log.Close(); err != nil {
-		t.Fatal(err)
+	if o.in == nil {
+		if err := log.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	events, _, err := engine.ReadLog(dir, runID)
 	if err != nil {
@@ -2102,30 +2128,79 @@ func consentEvents(events []engine.Event) (reqs, resolved []engine.Event) {
 	return reqs, resolved
 }
 
+// writeLeaf gives the picked leaf's agent a read-write tool grant, so the
+// gate's reason is "write".
+func writeLeaf(c *config.Config) {
+	c.Gateway.Tools = memoryTools
+	for i := range c.Agents {
+		if c.Agents[i].Name == "chat" {
+			c.Agents[i].Grounding = "grounded"
+			c.Agents[i].Tools = []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
+		}
+	}
+}
+
+// execLeaf gives the picked leaf's agent an exec grant, so the reason is "exec".
+func execLeaf(c *config.Config) {
+	for i := range c.Agents {
+		if c.Agents[i].Name == "chat" {
+			c.Agents[i].Grounding = "grounded"
+			c.Agents[i].Exec = config.ExecConfig{Runtime: "refexec", URL: "unix:///run/agenthof-exec/refexec.sock", Timeout: 30 * time.Second, Allow: []config.ExecEntry{{Exe: "cat"}}}
+		}
+	}
+}
+
+// viaWriteLeaf makes the picked leaf grounded but able to spawn a writer, so
+// the gate fires through the may_spawn tree.
+func viaWriteLeaf(c *config.Config) {
+	writeLeaf(c)
+	for i := range c.Agents {
+		if c.Agents[i].Name == "chat" {
+			c.Agents[i].Tools = nil
+			c.Agents[i].MaySpawn = []config.SpawnTarget{{Role: "wrole", Workflow: "wwf"}}
+		}
+	}
+	c.Agents = append(c.Agents, config.AgentDef{Name: "writer", Endpoint: "https://x", SourceFile: "a/writer.yaml", Grounding: "grounded",
+		Tools: []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}})
+	c.Workflows = append(c.Workflows, config.WorkflowDef{Name: "wwf", SourceFile: "w/wwf.yaml", Steps: []config.Step{{Name: "s", Agent: "writer"}}})
+	c.Roles = append(c.Roles, config.RoleDef{Name: "wrole", Workflows: []string{"wwf"}, AllowedGroups: []string{"*"}, SourceFile: "r/wrole.yaml"})
+}
+
 func TestAskConsent(t *testing.T) {
 	devPick := map[string]bool{"dev/generic-chat": true}
 	cases := []struct {
 		name        string
 		grounding   string
+		mut         func(*config.Config)
 		approve     map[string]bool
 		interactive bool
 		input       string
+		reason      string
+		subject     string
 		wantGate    bool
 		decision    string
 		mode        string
+		noApprover  bool
 		wantLeaf    bool
 	}{
 		{name: "grounded pick has no gate", grounding: "grounded", wantLeaf: true},
 		{name: "approve match is granted", grounding: "generated", approve: devPick, wantGate: true, decision: "granted", mode: "pre_consented", wantLeaf: true},
-		{name: "approve mismatch is denied", grounding: "generated", approve: map[string]bool{"dev/other": true}, wantGate: true, decision: "denied", mode: "no_consent"},
-		{name: "non-interactive without approve is denied", grounding: "generated", wantGate: true, decision: "denied", mode: "no_consent"},
+		{name: "approve mismatch is denied", grounding: "generated", approve: map[string]bool{"dev/other": true}, wantGate: true, decision: "denied", mode: "no_consent", noApprover: true},
+		{name: "non-interactive without approve is denied", grounding: "generated", wantGate: true, decision: "denied", mode: "no_consent", noApprover: true},
 		{name: "interactive yes is granted", grounding: "generated", interactive: true, input: "y\n", wantGate: true, decision: "granted", mode: "interactive", wantLeaf: true},
-		{name: "interactive no is denied", grounding: "generated", interactive: true, input: "n\n", wantGate: true, decision: "denied", mode: "declined"},
+		{name: "interactive no is declined", grounding: "generated", interactive: true, input: "n\n", wantGate: true, decision: "denied", mode: "declined"},
+		{name: "interactive empty input is no_consent", grounding: "generated", interactive: true, input: "", wantGate: true, decision: "denied", mode: "no_consent", noApprover: true},
+		{name: "interactive approve mismatch still prompts", grounding: "generated", approve: map[string]bool{"dev/other": true}, interactive: true, input: "y\n", wantGate: true, decision: "granted", mode: "interactive", wantLeaf: true},
+		{name: "write reason approved", mut: writeLeaf, reason: "write", approve: devPick, wantGate: true, decision: "granted", mode: "pre_consented", wantLeaf: true},
+		{name: "write reason denied", mut: writeLeaf, reason: "write", wantGate: true, decision: "denied", mode: "no_consent", noApprover: true},
+		{name: "exec reason denied", mut: execLeaf, reason: "exec", wantGate: true, decision: "denied", mode: "no_consent", noApprover: true},
+		{name: "via-spawn subject names the hop", mut: viaWriteLeaf, reason: "write", subject: "dev/generic-chat via wrole/wwf", wantGate: true, decision: "denied", mode: "no_consent", noApprover: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r, sp, inv := runConsentFixture(t, c.grounding, c.approve, c.interactive, c.input)
-			if rep := completeness.Check(r.events); rep.Verdict != completeness.Complete {
+			r, sp, inv := runConsentFixture(t, c.grounding, consentOpts{mut: c.mut, approve: c.approve, interactive: c.interactive, input: c.input})
+			rep := completeness.Check(r.events)
+			if rep.Verdict != completeness.Complete {
 				t.Fatalf("ledger must be complete, got %s — %s", rep.Verdict, rep.Detail)
 			}
 			reqs, resolved := consentEvents(r.events)
@@ -2138,6 +2213,13 @@ func TestAskConsent(t *testing.T) {
 			if (leaf == 1) != c.wantLeaf || leaf > 1 {
 				t.Fatalf("leaf spawns = %d, want spawned=%v (msg=%q)", leaf, c.wantLeaf, r.msg)
 			}
+			wantDoors := 1 // the classifier
+			if c.wantLeaf {
+				wantDoors = 2
+			}
+			if rep.DoorCalls != wantDoors {
+				t.Fatalf("door calls = %d, want %d", rep.DoorCalls, wantDoors)
+			}
 			if !c.wantGate {
 				if len(reqs) != 0 || len(resolved) != 0 || r.code != 0 || !r.answered {
 					t.Fatalf("a grounded pick must not gate: reqs=%d resolved=%d code=%d answered=%v", len(reqs), len(resolved), r.code, r.answered)
@@ -2147,12 +2229,26 @@ func TestAskConsent(t *testing.T) {
 			if len(reqs) != 1 || len(resolved) != 1 {
 				t.Fatalf("want one request and one resolution, got %d and %d", len(reqs), len(resolved))
 			}
-			if q := reqs[0]; q.ConsentKind != "computed_risk" || q.ConsentSubject != "dev/generic-chat" || q.Reason != "grounding" {
+			reason, subject := c.reason, c.subject
+			if reason == "" {
+				reason = "grounding"
+			}
+			if subject == "" {
+				subject = "dev/generic-chat"
+			}
+			if q := reqs[0]; q.ConsentKind != "computed_risk" || q.ConsentSubject != subject || q.Reason != reason {
 				t.Fatalf("request = %+v", q)
 			}
 			a := resolved[0]
-			if a.Decision != c.decision || a.DecisionMode != c.mode || a.RequestID != "" || a.Approver == nil || a.Approver.Subject != inv.Subject {
+			if a.Decision != c.decision || a.DecisionMode != c.mode || a.RequestID != "" || a.ConsentSubject != subject {
 				t.Fatalf("resolution = %+v", a)
+			}
+			var wantApprover *identity.Invoker
+			if !c.noApprover {
+				wantApprover = &inv
+			}
+			if !reflect.DeepEqual(a.Approver, wantApprover) {
+				t.Fatalf("approver = %+v, want %+v", a.Approver, wantApprover)
 			}
 			if c.wantLeaf {
 				if r.code != 0 || !r.answered {
@@ -2167,6 +2263,13 @@ func TestAskConsent(t *testing.T) {
 			if last.Type != "workflow_finished" || last.Status != "failed" || last.Reason != "not confirmed" {
 				t.Fatalf("terminal = %+v", last)
 			}
+			sawStepFailed := false
+			for _, e := range r.events {
+				sawStepFailed = sawStepFailed || e.Type == "step_failed"
+			}
+			if !sawStepFailed {
+				t.Fatal("a denied run must record step_failed")
+			}
 			// The ordering is part of the contract: request, then resolution,
 			// both before the workflow's terminal.
 			var order []string
@@ -2179,5 +2282,54 @@ func TestAskConsent(t *testing.T) {
 				t.Fatalf("order = %v", order)
 			}
 		})
+	}
+}
+
+// A cancelled prompt is recorded as cancelled, not as a human's decline.
+func TestAskConsentCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	r, sp, inv := runConsentFixture(t, "generated", consentOpts{interactive: true, ctx: ctx, in: func(*engine.Log) io.Reader { return pr }})
+	_, resolved := consentEvents(r.events)
+	if len(resolved) != 1 || resolved[0].Decision != "denied" || resolved[0].DecisionMode != "cancelled" || resolved[0].Approver == nil || resolved[0].Approver.Subject != inv.Subject {
+		t.Fatalf("resolved = %+v", resolved)
+	}
+	for _, role := range sp.roles {
+		if role == "dev" {
+			t.Fatal("a cancelled consent must not spawn the leaf")
+		}
+	}
+}
+
+// closeThenYes closes the run's ledger on its first read and then answers
+// yes: the grant is real but its record cannot be written.
+type closeThenYes struct {
+	log  *engine.Log
+	done bool
+	r    io.Reader
+}
+
+func (c *closeThenYes) Read(p []byte) (int, error) {
+	if !c.done {
+		c.done = true
+		_ = c.log.Close()
+		c.r = strings.NewReader("y\n")
+	}
+	return c.r.Read(p)
+}
+
+// A granted consent whose approval_resolved cannot be written must not launch
+// the leaf: an unrecorded consent never starts anything.
+func TestAskConsentGrantNotRecordedDoesNotSpawn(t *testing.T) {
+	r, sp, _ := runConsentFixture(t, "generated", consentOpts{interactive: true, in: func(l *engine.Log) io.Reader { return &closeThenYes{log: l} }})
+	for _, role := range sp.roles {
+		if role == "dev" {
+			t.Fatalf("leaf was spawned although the consent was not recorded (msg=%q)", r.msg)
+		}
+	}
+	if r.code != 1 || r.answered || r.out != "" {
+		t.Fatalf("must fail closed: code=%d answered=%v out=%q", r.code, r.answered, r.out)
 	}
 }

@@ -539,3 +539,17 @@ func TestConsentEventRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// A non-consent event carries none of the consent-gate keys, so records
+// written before the gate hash identically.
+func TestNonConsentEventOmitsConsentKeys(t *testing.T) {
+	raw, err := json.Marshal(Event{Type: "step_started", Step: "a", Agent: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, absent := range []string{`"consent_kind"`, `"consent_subject"`, `"decision"`, `"decision_mode"`, `"request_id"`, `"approver"`} {
+		if strings.Contains(string(raw), absent) {
+			t.Fatalf("%s must be omitted on a non-consent event: %s", absent, raw)
+		}
+	}
+}
