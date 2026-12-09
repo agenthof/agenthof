@@ -310,7 +310,7 @@ echo "local-round-trip: ready" >&2
 case "$MODE" in
 ask)
 	# Flags go BEFORE the prompt.
-	"$WORK/agenthof" ask --yes "${ARGS[@]}" "${RUN_DIRS[@]}" "$PROMPT" || fail "ask failed"
+	"$WORK/agenthof" ask --approve generic-chat/generic-chat "${ARGS[@]}" "${RUN_DIRS[@]}" "$PROMPT" || fail "ask failed"
 	;;
 setup)
 	echo "AGENTHOF=$WORK/agenthof"

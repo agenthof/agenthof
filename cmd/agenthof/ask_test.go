@@ -208,6 +208,19 @@ func TestClassifyFailsClosed(t *testing.T) {
 	}
 }
 
+// approveDev pre-consents the one pick most fixtures route to; noEvent drops
+// the consent events for tests that do not read the ledger.
+var approveDev = map[string]bool{"dev/generic-chat": true}
+
+func noEvent(engine.Event) {}
+
+func approveSet(on bool, role, wf string) map[string]bool {
+	if !on {
+		return nil
+	}
+	return map[string]bool{role + "/" + wf: true}
+}
+
 // pickEnv is a dispatch fixture: stdout and stderr are captured apart.
 type pickEnv struct {
 	out, msg strings.Builder
@@ -256,7 +269,7 @@ func runPickTools(t *testing.T, grounding string, tools []config.ToolGrant, role
 	_, _, e.code = dispatchPick(context.Background(), pickRun{
 		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 		reg:   reg, menu: menu, admitted: menu,
-		prompt: "hello", store: store, yes: yes, interactive: interactive,
+		prompt: "hello", store: store, approve: approveSet(yes, role, wf), appendEvent: noEvent, interactive: interactive,
 		in: strings.NewReader(input), out: &e.out, msg: &e.msg, runID: "r-orch",
 		logger: logger, served: &e.served,
 	}, role, wf, matched)
@@ -284,7 +297,7 @@ func TestGateAutoRunsGrounded(t *testing.T) {
 func TestYesSkipsPrompt(t *testing.T) {
 	e := runPick(t, "generated", "dev", "generic-chat", true, true, false, "", "yes answer")
 	if e.code != 0 || e.sp.role != "dev" || strings.Contains(e.msg.String(), "[y/N]") {
-		t.Fatalf("--yes must proceed without asking: code=%d msg=%q", e.code, e.msg.String())
+		t.Fatalf("--approve must proceed without asking: code=%d msg=%q", e.code, e.msg.String())
 	}
 }
 
@@ -292,13 +305,13 @@ func TestNonInteractiveWithoutYesRefuses(t *testing.T) {
 	// A non-terminal stdin is never read as consent, even when it says "y".
 	for _, input := range []string{"", "y\n"} {
 		e := runPick(t, "", "dev", "generic-chat", true, false, false, input, "x")
-		if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "--yes") || e.out.Len() != 0 {
-			t.Fatalf("non-terminal without --yes must refuse (input %q): code=%d role=%q msg=%q", input, e.code, e.sp.role, e.msg.String())
+		if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "--approve") || e.out.Len() != 0 {
+			t.Fatalf("non-terminal without --approve must refuse (input %q): code=%d role=%q msg=%q", input, e.code, e.sp.role, e.msg.String())
 		}
 	}
 	// A terminal that yields nothing is a refusal too, not a hang.
 	e := runPick(t, "", "dev", "generic-chat", true, false, true, "", "x")
-	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "--yes") {
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "--approve") {
 		t.Fatalf("empty terminal input must refuse: code=%d msg=%q", e.code, e.msg.String())
 	}
 }
@@ -311,7 +324,7 @@ func TestConfirmCancelledByContext(t *testing.T) {
 	var ok bool
 	var err error
 	go func() {
-		ok, err = confirm(ctx, io.Discard, pr, false, "run?", "this answer is not grounded")
+		ok, err = confirm(ctx, io.Discard, pr, "run?", "this answer is not grounded")
 		close(done)
 	}()
 	cancel()
@@ -349,7 +362,7 @@ func TestAnswerReadFromStoreBySHA(t *testing.T) {
 	_, _, code := dispatchPick(context.Background(), pickRun{
 		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 		reg:   reg, menu: menu, admitted: menu,
-		prompt: "hello", store: store, yes: true, in: strings.NewReader(""), out: &e.out, msg: &e.msg,
+		prompt: "hello", store: store, approve: approveDev, appendEvent: noEvent, in: strings.NewReader(""), out: &e.out, msg: &e.msg,
 		runID: "r-orch", logger: logger,
 	}, "dev", "generic-chat", true)
 	if code != 0 || e.out.String() != "the known answer\n" {
@@ -400,7 +413,7 @@ func TestFailedSpawnNeverPrintsBody(t *testing.T) {
 			_, _, code := dispatchPick(context.Background(), pickRun{
 				spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 				reg:   reg, menu: menu, admitted: menu,
-				prompt: "hello", store: st, yes: true, in: strings.NewReader(""), out: &e.out, msg: &e.msg,
+				prompt: "hello", store: st, approve: approveDev, appendEvent: noEvent, in: strings.NewReader(""), out: &e.out, msg: &e.msg,
 				runID: "r-orch", logger: logger,
 			}, "dev", "generic-chat", true)
 			if code != 1 || strings.Contains(e.out.String()+e.msg.String(), "SECRET BODY") {
@@ -445,7 +458,7 @@ func TestEmptyOrMissingAnswer(t *testing.T) {
 			_, _, code := dispatchPick(context.Background(), pickRun{
 				spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 				reg:   reg, menu: menu, admitted: menu,
-				prompt: "hello", store: st, yes: true, in: strings.NewReader(""), out: &e.out, msg: &e.msg,
+				prompt: "hello", store: st, approve: approveDev, appendEvent: noEvent, in: strings.NewReader(""), out: &e.out, msg: &e.msg,
 				runID: "r-orch", logger: logger,
 			}, "dev", "generic-chat", true)
 			if code != 1 || !strings.Contains(e.msg.String(), c.want) || e.out.Len() != 0 {
@@ -632,7 +645,7 @@ func runSpawnPick(t *testing.T, kid config.AgentDef, interactive bool, input str
 	_, _, e.code = dispatchPick(context.Background(), pickRun{
 		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 		reg:   reg, menu: menu, admitted: menu,
-		prompt: "hello", store: store, interactive: interactive,
+		prompt: "hello", store: store, appendEvent: noEvent, interactive: interactive,
 		in: strings.NewReader(input), out: &e.out, msg: &e.msg, runID: "r-orch",
 		logger: logger, served: &e.served,
 	}, "dev", "generic-chat", true)
@@ -659,7 +672,7 @@ func TestConfirmNamesSpawnedChild(t *testing.T) {
 		t.Run(c.name+" non-interactive", func(t *testing.T) {
 			e := runSpawnPick(t, c.kid, false, "")
 			m := e.msg.String()
-			if e.code != 1 || e.sp.role != "" || e.out.Len() != 0 || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, c.want) || !strings.Contains(m, "re-run with --yes") {
+			if e.code != 1 || e.sp.role != "" || e.out.Len() != 0 || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, c.want) || !strings.Contains(m, "re-run with --approve") {
 				t.Fatalf("non-terminal refusal must name the child and reason: code=%d msg=%q out=%q", e.code, m, e.out.String())
 			}
 		})
@@ -680,8 +693,8 @@ func TestConfirmSpawnClosedInputNamesTheReason(t *testing.T) {
 		kid  config.AgentDef
 		want string
 	}{
-		{"write", writer, "no confirmation available: this run can spawn an agent that writes to your store, which cannot be undone, so it needs --yes"},
-		{"grounding", config.AgentDef{}, "no confirmation available: this run can spawn an agent whose answer is not grounded, so it needs --yes"},
+		{"write", writer, "no confirmation available: this run can spawn an agent that writes to your store, which cannot be undone, so it needs --approve"},
+		{"grounding", config.AgentDef{}, "no confirmation available: this run can spawn an agent whose answer is not grounded, so it needs --approve"},
 	} {
 		e := runSpawnPick(t, c.kid, true, "")
 		if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), c.want) {
@@ -705,12 +718,12 @@ func TestConfirmExecWording(t *testing.T) {
 	// reachable child, non-interactive
 	e = runSpawnPick(t, kid, false, "")
 	m = e.msg.String()
-	if e.code != 1 || e.out.Len() != 0 || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, execWhy) || !strings.Contains(m, "re-run with --yes") {
+	if e.code != 1 || e.out.Len() != 0 || !strings.Contains(m, "can spawn kidrole/kid-wf") || !strings.Contains(m, execWhy) || !strings.Contains(m, "re-run with --approve") {
 		t.Fatalf("non-terminal exec child refusal: code=%d msg=%q", e.code, m)
 	}
 	// reachable child, closed input
 	e = runSpawnPick(t, kid, true, "")
-	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "no confirmation available: this run can spawn an agent that "+execWhy+", so it needs --yes") {
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "no confirmation available: this run can spawn an agent that "+execWhy+", so it needs --approve") {
 		t.Fatalf("closed-input exec child: code=%d msg=%q", e.code, e.msg.String())
 	}
 
@@ -739,7 +752,7 @@ func TestConfirmExecWording(t *testing.T) {
 		_, _, e.code = dispatchPick(context.Background(), pickRun{
 			spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 			reg:   reg, menu: menu, admitted: menu,
-			prompt: "hello", store: store, interactive: interactive,
+			prompt: "hello", store: store, appendEvent: noEvent, interactive: interactive,
 			in: strings.NewReader(input), out: &e.out, msg: &e.msg, runID: "r-orch",
 			logger: logger, served: &e.served,
 		}, "dev", "generic-chat", true)
@@ -750,23 +763,23 @@ func TestConfirmExecWording(t *testing.T) {
 		t.Fatalf("leaf-own exec prompt: code=%d spawned=%q msg=%q", e.code, e.sp.role, e.msg.String())
 	}
 	e = leafOwn(false, "")
-	if e.code != 1 || e.sp.role != "" || e.out.Len() != 0 || !strings.Contains(e.msg.String(), "dev/generic-chat "+execWhy+" and there is no terminal to confirm on; re-run with --yes") {
+	if e.code != 1 || e.sp.role != "" || e.out.Len() != 0 || !strings.Contains(e.msg.String(), "dev/generic-chat "+execWhy+" and there is no terminal to confirm on; re-run with --approve") {
 		t.Fatalf("leaf-own exec non-interactive: code=%d msg=%q out=%q", e.code, e.msg.String(), e.out.String())
 	}
 	e = leafOwn(true, "")
-	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "no confirmation available: this run "+execWhy+", so it needs --yes") {
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(e.msg.String(), "no confirmation available: this run "+execWhy+", so it needs --approve") {
 		t.Fatalf("leaf-own exec closed input: code=%d spawned=%q msg=%q", e.code, e.sp.role, e.msg.String())
 	}
 }
 
 func TestConfirmLeafOwnWordingUnchanged(t *testing.T) {
 	e0 := runPick(t, "generated", "dev", "generic-chat", true, false, false, "", "x")
-	if !strings.Contains(e0.msg.String(), "dev/generic-chat is not grounded and there is no terminal to confirm on; re-run with --yes") {
+	if !strings.Contains(e0.msg.String(), "dev/generic-chat is not grounded and there is no terminal to confirm on; re-run with --approve") {
 		t.Fatalf("leaf-own non-interactive grounding sentence changed: %q", e0.msg.String())
 	}
 	wtools := []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
 	e0 = runPickTools(t, "grounded", wtools, "dev", "generic-chat", true, false, false, "", "x")
-	if !strings.Contains(e0.msg.String(), "dev/generic-chat will write to your store (this cannot be undone) and there is no terminal to confirm on; re-run with --yes") {
+	if !strings.Contains(e0.msg.String(), "dev/generic-chat will write to your store (this cannot be undone) and there is no terminal to confirm on; re-run with --approve") {
 		t.Fatalf("leaf-own non-interactive write sentence changed: %q", e0.msg.String())
 	}
 	e := runPick(t, "generated", "dev", "generic-chat", true, false, true, "n\n", "x")
@@ -1492,7 +1505,7 @@ func TestDispatchPrintsRawWhenPipedSanitizedOnTerminal(t *testing.T) {
 			_, _, code := dispatchPick(context.Background(), pickRun{
 				spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
 				reg:   reg, menu: menu, admitted: menu, prompt: "hi", store: store,
-				yes: true, outIsTerminal: tc.terminal,
+				approve: approveDev, appendEvent: noEvent, outIsTerminal: tc.terminal,
 				in: strings.NewReader(""), out: &out, msg: &msg, runID: "r-orch", logger: logger,
 			}, "dev", "generic-chat", true)
 			if code != 0 || out.String() != tc.want {
@@ -1582,7 +1595,7 @@ func runOrchestrationFixture(t *testing.T, sp *scriptSpawner, yes bool) orchResu
 	code := runOrchestration(context.Background(), orchestration{
 		gw: gw, bind: engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
 		orch: orch, reg: reg, menu: menu, admitted: menu, prompt: "hi", store: sp.store,
-		log: log, logger: logger, yes: yes, interactive: false,
+		log: log, logger: logger, approve: approveSet(yes, "dev", "generic-chat"), interactive: false,
 		in: strings.NewReader(""), out: &out, msg: &msg, served: &served,
 	})
 	if err := log.Close(); err != nil {
@@ -1697,7 +1710,7 @@ func TestOrchestrationFailsClosedOnLedgerWriteError(t *testing.T) {
 	code := runOrchestration(context.Background(), orchestration{
 		gw: gw, bind: engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
 		orch: orch, reg: reg, menu: menu, admitted: menu, prompt: "hi", store: store,
-		log: log, logger: logger, yes: true, in: strings.NewReader(""), out: &out, msg: &msg, served: &servedLeaf{},
+		log: log, logger: logger, approve: approveDev, in: strings.NewReader(""), out: &out, msg: &msg, served: &servedLeaf{},
 	})
 	if code != 1 || sp.calls != 0 || out.Len() != 0 {
 		t.Fatalf("a ledger write failure must fail closed: code=%d spawns=%d out=%q", code, sp.calls, out.String())
@@ -1718,7 +1731,7 @@ func TestGroundedWriterStillConfirms(t *testing.T) {
 	// Non-terminal: refused, with write-aware wording.
 	e := runPickTools(t, "grounded", rw, "dev", "generic-chat", true, false, false, "", "x")
 	msg := e.msg.String()
-	if e.code == 0 || e.sp.role != "" || !strings.Contains(msg, "write") || !strings.Contains(msg, "cannot be undone") || !strings.Contains(msg, "--yes") {
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(msg, "write") || !strings.Contains(msg, "cannot be undone") || !strings.Contains(msg, "--approve") {
 		t.Fatalf("grounded writer without a terminal must refuse with write wording: code=%d role=%q msg=%q", e.code, e.sp.role, msg)
 	}
 	// Terminal: prompted with write wording; n aborts.
@@ -1814,7 +1827,7 @@ func TestFailedLeafStillReportsItsWrites(t *testing.T) {
 			code := runOrchestration(context.Background(), orchestration{
 				gw: gw, bind: engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: "r-orch"},
 				orch: orch, reg: reg, menu: menu, admitted: menu, prompt: "hi", store: store,
-				log: log, logger: logger, yes: true,
+				log: log, logger: logger, approve: approveDev,
 				in: strings.NewReader(""), out: &out, msg: &msg, served: &served,
 			})
 			if err := log.Close(); err != nil {
@@ -1980,12 +1993,12 @@ func TestConfirmClosedInputNamesTheReason(t *testing.T) {
 	rw := []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
 	e := runPickTools(t, "grounded", rw, "dev", "generic-chat", true, false, true, "", "x")
 	msg := e.msg.String()
-	if e.code == 0 || e.sp.role != "" || !strings.Contains(msg, "no confirmation available: this run will write to your store, which cannot be undone, so it needs --yes") || strings.Contains(msg, "not grounded") {
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(msg, "no confirmation available: this run will write to your store, which cannot be undone, so it needs --approve") || strings.Contains(msg, "not grounded") {
 		t.Fatalf("a grounded writer with closed input must refuse with write wording: code=%d msg=%q", e.code, msg)
 	}
 	e = runPick(t, "generated", "dev", "generic-chat", true, false, true, "", "x")
 	msg = e.msg.String()
-	if e.code == 0 || e.sp.role != "" || !strings.Contains(msg, "no confirmation available: this answer is not grounded, so it needs --yes") {
+	if e.code == 0 || e.sp.role != "" || !strings.Contains(msg, "no confirmation available: this answer is not grounded, so it needs --approve") {
 		t.Fatalf("an ungrounded reader with closed input keeps the provenance wording: code=%d msg=%q", e.code, msg)
 	}
 }
@@ -2010,5 +2023,161 @@ func TestReceiptNotesUnterminatedLeafLedger(t *testing.T) {
 	if !strings.Contains(block, "    ledger completeness unterminated: this ledger has no final record, so calls made after its last record are not counted below\n") ||
 		!strings.Contains(block, "    write-tool calls succeeded: 1 (memory_upsert on memory ×1)\n") {
 		t.Errorf("an unterminated leaf ledger must be noted on its block, its counts unqualified:\n%s", b.String())
+	}
+}
+
+// roleRecorder is a scriptSpawner that also records which roles it was asked
+// to start, so a consent test can prove the leaf was or was not spawned.
+type roleRecorder struct {
+	*scriptSpawner
+	roles []string
+}
+
+func (r *roleRecorder) Spawn(ctx context.Context, role, wf, in string, b engine.Binding) (rungateway.SpawnResult, error) {
+	r.roles = append(r.roles, role)
+	return r.scriptSpawner.Spawn(ctx, role, wf, in, b)
+}
+
+// runConsentFixture drives runOrchestration with the classifier picking
+// dev/generic-chat, whose "chat" agent has the given grounding, and reads the
+// ledger back from disk.
+func runConsentFixture(t *testing.T, grounding string, approve map[string]bool, interactive bool, input string) (orchResult, *roleRecorder, identity.Invoker) {
+	t.Helper()
+	cfg := askCfg()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "chat" {
+			cfg.Agents[i].Grounding = grounding
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if len(errs) > 0 {
+		t.Fatalf("registry: %v", errs)
+	}
+	orch, _ := reg.Agent(orchestratorAgent)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, err := newStore(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &roleRecorder{scriptSpawner: &scriptSpawner{store: store, byRole: map[string]string{
+		routerRole: `{"role":"dev","workflow":"generic-chat"}`, "dev": "the answer",
+	}}}
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
+	dir := t.TempDir()
+	runID := engine.NewRunID()
+	log, err := engine.OpenLog(dir, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := identity.Invoker{Subject: "dana@example.com", Groups: []string{"eng"}}
+	menu := projectMenu(orch, reg)
+	var served servedLeaf
+	var out, msg strings.Builder
+	code := runOrchestration(context.Background(), orchestration{
+		gw: gw, bind: engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
+		orch: orch, reg: reg, menu: menu, admitted: menu, prompt: "hi", store: store,
+		log: log, logger: logger, approve: approve, interactive: interactive,
+		in: strings.NewReader(input), out: &out, msg: &msg, served: &served,
+	})
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := engine.ReadLog(dir, runID)
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	return orchResult{events: events, code: code, out: out.String(), msg: msg.String(), answered: served.answered}, sp, inv
+}
+
+// consentEvents returns the approval events on the ledger, in order.
+func consentEvents(events []engine.Event) (reqs, resolved []engine.Event) {
+	for _, e := range events {
+		switch e.Type {
+		case "approval_requested":
+			reqs = append(reqs, e)
+		case "approval_resolved":
+			resolved = append(resolved, e)
+		}
+	}
+	return reqs, resolved
+}
+
+func TestAskConsent(t *testing.T) {
+	devPick := map[string]bool{"dev/generic-chat": true}
+	cases := []struct {
+		name        string
+		grounding   string
+		approve     map[string]bool
+		interactive bool
+		input       string
+		wantGate    bool
+		decision    string
+		mode        string
+		wantLeaf    bool
+	}{
+		{name: "grounded pick has no gate", grounding: "grounded", wantLeaf: true},
+		{name: "approve match is granted", grounding: "generated", approve: devPick, wantGate: true, decision: "granted", mode: "pre_consented", wantLeaf: true},
+		{name: "approve mismatch is denied", grounding: "generated", approve: map[string]bool{"dev/other": true}, wantGate: true, decision: "denied", mode: "no_consent"},
+		{name: "non-interactive without approve is denied", grounding: "generated", wantGate: true, decision: "denied", mode: "no_consent"},
+		{name: "interactive yes is granted", grounding: "generated", interactive: true, input: "y\n", wantGate: true, decision: "granted", mode: "interactive", wantLeaf: true},
+		{name: "interactive no is denied", grounding: "generated", interactive: true, input: "n\n", wantGate: true, decision: "denied", mode: "declined"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, sp, inv := runConsentFixture(t, c.grounding, c.approve, c.interactive, c.input)
+			if rep := completeness.Check(r.events); rep.Verdict != completeness.Complete {
+				t.Fatalf("ledger must be complete, got %s — %s", rep.Verdict, rep.Detail)
+			}
+			reqs, resolved := consentEvents(r.events)
+			leaf := 0
+			for _, role := range sp.roles {
+				if role == "dev" {
+					leaf++
+				}
+			}
+			if (leaf == 1) != c.wantLeaf || leaf > 1 {
+				t.Fatalf("leaf spawns = %d, want spawned=%v (msg=%q)", leaf, c.wantLeaf, r.msg)
+			}
+			if !c.wantGate {
+				if len(reqs) != 0 || len(resolved) != 0 || r.code != 0 || !r.answered {
+					t.Fatalf("a grounded pick must not gate: reqs=%d resolved=%d code=%d answered=%v", len(reqs), len(resolved), r.code, r.answered)
+				}
+				return
+			}
+			if len(reqs) != 1 || len(resolved) != 1 {
+				t.Fatalf("want one request and one resolution, got %d and %d", len(reqs), len(resolved))
+			}
+			if q := reqs[0]; q.ConsentKind != "computed_risk" || q.ConsentSubject != "dev/generic-chat" || q.Reason != "grounding" {
+				t.Fatalf("request = %+v", q)
+			}
+			a := resolved[0]
+			if a.Decision != c.decision || a.DecisionMode != c.mode || a.RequestID != "" || a.Approver == nil || a.Approver.Subject != inv.Subject {
+				t.Fatalf("resolution = %+v", a)
+			}
+			if c.wantLeaf {
+				if r.code != 0 || !r.answered {
+					t.Fatalf("granted run must answer: code=%d msg=%q", r.code, r.msg)
+				}
+				return
+			}
+			if r.code != 1 || r.answered || r.out != "" {
+				t.Fatalf("denied run must fail with nothing printed: code=%d out=%q", r.code, r.out)
+			}
+			last := r.events[len(r.events)-1]
+			if last.Type != "workflow_finished" || last.Status != "failed" || last.Reason != "not confirmed" {
+				t.Fatalf("terminal = %+v", last)
+			}
+			// The ordering is part of the contract: request, then resolution,
+			// both before the workflow's terminal.
+			var order []string
+			for _, e := range r.events {
+				if e.Type == "approval_requested" || e.Type == "approval_resolved" {
+					order = append(order, e.Type)
+				}
+			}
+			if strings.Join(order, ",") != "approval_requested,approval_resolved" {
+				t.Fatalf("order = %v", order)
+			}
+		})
 	}
 }

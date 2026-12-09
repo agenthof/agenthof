@@ -40,7 +40,7 @@ real, not a stub.
 
 ```
   your terminal
-      |  agenthof ask --yes "..."
+      |  agenthof ask "..."
       v
   agenthof (trusted)  -->  refspawn (supervisor: Seatbelt tier on macOS,
       |                        |         rootless-podman tier on Linux)
@@ -80,7 +80,7 @@ agenthof ask "summarise what changed in the payments service this week"
 Flags precede the prompt, which is the single trailing argument:
 
 ```
-agenthof ask --as dana@example.com --yes "…"
+agenthof ask --as dana@example.com "…"
 ```
 
 The prompt is exactly one positional argument. A flag written *after* the
@@ -113,7 +113,7 @@ receipt go to stderr, so a piped `ask … | …` carries the answer alone.
       │                       └─ answer read from the artifact store by digest: a pick, or null
       ▼
   6. Act on the pick       null / off-menu ──► print what I can do (succeed)
-      │                     on-menu, not grounded, can write, or can run allowlisted exec commands (or can spawn an agent that does) ──► confirm (or --yes), else stop
+      │                     on-menu, not grounded, can write, or can run allowlisted exec commands (or can spawn an agent that does) ──► confirm (or --approve role/workflow), else stop
       │ confirmed
       ▼
   7. Run the agent         spawn the leaf as a governed child  ──►  read its answer from the store by digest
@@ -223,8 +223,10 @@ grounding, and **only the single most serious reason is named** in the prompt.
 Confirming the run covers every capability it and its reachable spawn tree hold,
 not just the one the prompt names.
 
-`--yes` skips the question. Without it, on a terminal, `ask` asks `[y/N]` and
-runs only on an explicit yes; an interrupt ends the prompt as a decline rather
+`--approve role/workflow` pre-consents to that one pick (repeatable, or a
+comma-separated list): it answers the question for that pick and no other, so a
+different pick is still asked about. Without it, on a terminal, `ask` asks
+`[y/N]` and runs only on an explicit yes; an interrupt ends the prompt as a decline rather
 than blocking. When the workflow can write, the question says so ("It will write
 to your store; this cannot be undone"). When the reason is a reachable child
 rather than the chosen agent itself, the question names the first agent the
@@ -235,7 +237,7 @@ allowlisted commands through its exec runtime, directly or through an agent it
 spawns`, or `... which can give an ungrounded answer, directly or through an agent
 it spawns`. When the chosen agent itself can run commands, the question reads
 `Run role/workflow? It can run allowlisted commands through its exec runtime.`
-With no terminal to ask on and no `--yes`, the pick is refused with a message telling you to re-run with `--yes` —
+With no terminal to ask on and no matching `--approve`, the pick is refused with a message telling you to re-run with `--approve role/workflow` —
 consent is never assumed from a closed input. A terminal whose input is closed
 is refused the same way, and the message names the reason the question was
 asked: the write when the workflow (or a helper it can spawn) can write, the exec

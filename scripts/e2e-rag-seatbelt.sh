@@ -45,7 +45,7 @@
 #               artifact is "indexed N chunks (M undated, K skipped)" with M=0, K=1
 #               (the unreadable note sits mid-list and is skipped); N is checked
 #               against the store, the ledger and the provider's embeddings log;
-#               without --yes the write is refused (the confirm gate);
+#               without --approve the write is refused (the confirm gate);
 #   (idempotent) a second ingest leaves the identical id SET and count; a search
 #               with k>=N returns all N (N<=64, every chunk <=16384 B);
 #   (falsifier 1) retrieve BEFORE ingest, on an empty store: no note text reaches
@@ -592,9 +592,9 @@ ask() {
 	# terminal as a character device, and /dev/null is a character device, so
 	# </dev/null takes the prompt-then-EOF branch. A pipe is not a character
 	# device, so ask takes the non-interactive branch and the confirm gate
-	# reports the "re-run with --yes" refusal this test asserts. (Note: real
+	# reports the "re-run with --approve" refusal this test asserts. (Note: real
 	# cron/systemd/nohup jobs DO pass /dev/null as stdin and hit the former
-	# branch; it still fails closed and names --yes, so the engine is left
+	# branch; it still fails closed and names --approve, so the engine is left
 	# as-is. That heuristic is a separate, tracked limitation.)
 	ASK_OUT="$(printf '' | "$WORK/agenthof" ask "$@" "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "$prompt" 2>"$WORK/ask.err")" || ASK_RC=$?
 	tail -n "+$((SUP_AT + 1))" "$WORK/refspawn.err" >"$WORK/sup-tail.err"
@@ -647,14 +647,14 @@ PY
 
 # ---------------------------------------------------------------- confirm gate
 # Ingest writes to the store (a read-write grant), so ask refuses it without
-# --yes when there is no terminal to confirm on, and writes nothing.
+# --approve when there is no terminal to confirm on, and writes nothing.
 start_provider 1 "$WORK/gate.jsonl"
 ask "index my meeting notes $NONCE"
-[ "$ASK_RC" != 0 ] || fail "ask ran rag-ingest without --yes and without a terminal"
+[ "$ASK_RC" != 0 ] || fail "ask ran rag-ingest without --approve and without a terminal"
 grep -q "will write to your store" "$WORK/ask.err" || fail "the refusal does not say the ingest writes to the store"
-grep -q "re-run with --yes" "$WORK/ask.err" || fail "the refusal does not point at --yes"
+grep -q "re-run with --approve" "$WORK/ask.err" || fail "the refusal does not point at --approve"
 [ ! -e "$STORE_FILE" ] || fail "the refused ingest still wrote the store"
-echo "confirm gate: ingest without --yes is refused with the write reason and wrote nothing — ok"
+echo "confirm gate: ingest without --approve is refused with the write reason and wrote nothing — ok"
 
 # ---------------------------------------------------- falsifier 1: empty store
 # Retrieve BEFORE any ingest. Whatever the agent answers (its exit code is
@@ -662,7 +662,7 @@ echo "confirm gate: ingest without --yes is refused with the write reason and wr
 # NO note text may reach the provider — not in a generation request, not in any
 # embedding input — and nothing may be stored.
 start_provider 2 "$WORK/f1.jsonl"
-ask "entitlement revocation" --yes
+ask "entitlement revocation" --approve rag-retrieve/rag-retrieve
 F1_RC="$ASK_RC"
 if grep -Eq "panic:|fatal error:" "$WORK/ask.err" "$WORK/sup-tail.err"; then fail "falsifier 1: the empty-store retrieve crashed (panic or fatal error)"; fi
 grep -q "picked rag-retrieve/rag-retrieve" "$WORK/ask.err" || fail "falsifier 1: ask did not pick rag-retrieve"
@@ -674,7 +674,7 @@ echo "falsifier 1: retrieve on an empty store (exit $F1_RC) carried no note text
 
 # --------------------------------------------------------------------- ingest
 start_provider 1 "$WORK/ing1.jsonl"
-ask "index my meeting notes $NONCE" --yes
+ask "index my meeting notes $NONCE" --approve rag-ingest/rag-ingest
 ran_ok rag-ingest
 INGEST_LEDGER="$LEAF_LEDGER"
 printf '%s\n' "$ASK_OUT" | grep -Eq '^indexed [0-9]+ chunks \(0 undated, 1 skipped\)$' || { echo "stdout: $ASK_OUT"; fail "the ingest artifact is not exactly \"indexed N chunks (0 undated, 1 skipped)\" (all three readable notes are dated, so M=0; the unreadable note is skipped, so K=1)"; }
@@ -691,7 +691,7 @@ echo "ingest: indexed $N chunks (0 undated, 1 skipped) from note-3/4/5 (the unre
 
 # ----------------------------------------------------------------- idempotency
 start_provider 1 "$WORK/ing2.jsonl"
-ask "index my meeting notes $NONCE" --yes
+ask "index my meeting notes $NONCE" --approve rag-ingest/rag-ingest
 ran_ok rag-ingest
 [ "$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')" = "$N" ] || fail "the second ingest did not index the same $N chunks"
 [ "$(check same-ids "$STORE_FILE" "$WORK/ids.json")" = "$N" ] || fail "the second ingest changed the id set"
@@ -707,7 +707,7 @@ echo "search: $SEARCH_OUT — ok"
 
 # ------------------------------------------------------ retrieve (grounded)
 start_provider 2 "$WORK/ret.jsonl"
-ask "entitlement revocation" --yes
+ask "entitlement revocation" --approve rag-retrieve/rag-retrieve
 ran_ok rag-retrieve
 [ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched all dates." ] || { echo "stdout: $ASK_OUT"; fail "stdout is not the canned answer followed by the all-dates disclosure"; }
 [ "$(tool_ok "$LEAF_LEDGER" memory_search)" -ge 1 ] || fail "the retrieve ledger shows no succeeded memory_search"
@@ -730,7 +730,7 @@ echo "retrieve: grounded answer; the note-3 sentence is in the logged generation
 # sent, so this asserts the date range flowed end-to-end, not just that a filter
 # was requested.
 start_provider 2 "$WORK/ret-dated.jsonl" '{"from":"2026-09-01","to":"2026-09-15"}'
-ask "entitlement revocation" --yes
+ask "entitlement revocation" --approve rag-retrieve/rag-retrieve
 ran_ok rag-retrieve
 [ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched 2026-09-01..2026-09-15; undated notes excluded." ] || { echo "stdout: $ASK_OUT"; fail "the dated retrieve did not disclose the filtered window (the store did not apply the filter end-to-end)"; }
 [ "$(tool_ok "$LEAF_LEDGER" memory_search)" -ge 1 ] || fail "the dated retrieve ledger shows no succeeded memory_search"
@@ -738,7 +738,7 @@ echo "retrieve (dated): the window 2026-09-01..2026-09-15 was applied and disclo
 
 # --------------------------------------------------------- research (mixed)
 start_provider 3 "$WORK/res.jsonl"
-ask "JWT verification" --yes
+ask "JWT verification" --approve rag-research/rag-research
 ran_ok rag-research
 [ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched all dates." ] || { echo "stdout: $ASK_OUT"; fail "research stdout is not the canned answer followed by the all-dates disclosure"; }
 [ "$(tool_ok "$LEAF_LEDGER" memory_search)" -ge 1 ] || fail "the research ledger shows no succeeded memory_search"

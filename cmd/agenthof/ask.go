@@ -173,7 +173,17 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	verifyKey := fs.String("verify-key", "", "path of the pinned operator public key; default verify.pub beside --control-log")
 	logDir := fs.String("log-dir", ".agenthof/runs", "run log directory")
 	artifactDir := fs.String("artifact-dir", ".agenthof/artifacts", "artifact store directory")
-	yes := fs.Bool("yes", false, "run the chosen agent without asking for confirmation")
+	approve := map[string]bool{}
+	fs.Func("approve", "pre-consent to one pick, as role/workflow (repeatable, or a comma-separated list); a pick that needs confirmation and is not approved is asked about on a terminal, else refused", func(v string) error {
+		for _, k := range strings.Split(v, ",") {
+			k = strings.TrimSpace(k)
+			if r, w, ok := strings.Cut(k, "/"); !ok || r == "" || w == "" || strings.Contains(w, "/") {
+				return fmt.Errorf("--approve takes role/workflow, got %q", k)
+			}
+			approve[k] = true
+		}
+		return nil
+	})
 	logLevel := fs.String("log-level", "", "operational log level: debug|info|warn|error (default info; env "+envLogLevel+")")
 	logFormat := fs.String("log-format", "", "operational log format: text|json (default text; env "+envLogFormat+")")
 	fs.SetOutput(stderr)
@@ -311,7 +321,7 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	code := runOrchestration(ctx, orchestration{
 		gw: gw, bind: bind, orch: orch, reg: reg, menu: menu, admitted: admitted, prompt: prompt,
 		store: store, configHash: h, log: log, logger: logger,
-		yes:         *yes,
+		approve:     approve,
 		interactive: statErr == nil && fi.Mode()&os.ModeCharDevice != 0,
 		outTerminal: isCharDevice(out),
 		in:          os.Stdin, out: out, msg: stderr, served: &served,
@@ -355,9 +365,9 @@ type orchestration struct {
 	configHash  string
 	log         *engine.Log
 	logger      *slog.Logger
-	yes         bool
-	interactive bool // stdin is a terminal a person can answer on
-	outTerminal bool // stdout is a terminal, so the answer is control-char-stripped
+	approve     map[string]bool // picks pre-consented with --approve, keyed "role/workflow"
+	interactive bool            // stdin is a terminal a person can answer on
+	outTerminal bool            // stdout is a terminal, so the answer is control-char-stripped
 	in          io.Reader
 	out, msg    io.Writer
 	served      *servedLeaf
@@ -426,7 +436,8 @@ func runOrchestration(ctx context.Context, o orchestration) int {
 	}
 	status, reason, code := dispatchPick(ctx, pickRun{
 		spawn: spawn, reg: o.reg, menu: o.menu, admitted: o.admitted, prompt: o.prompt, store: o.store,
-		yes: o.yes, interactive: o.interactive, outIsTerminal: o.outTerminal,
+		approve: o.approve, appendEvent: appendEvent, invoker: o.bind.Invoker,
+		interactive: o.interactive, outIsTerminal: o.outTerminal,
 		in: o.in, out: o.out, msg: o.msg, runID: o.bind.RunID, logger: o.logger,
 		served: o.served,
 	}, role, workflow, matched)
@@ -489,16 +500,13 @@ func sanitizeForTerminal(s string) string {
 	return b.String()
 }
 
-// confirm asks a yes/no question on w and reads the answer from r. yes skips
-// the question. The read gives way to ctx, so an interrupt ends the prompt
-// instead of leaving it blocked; a cancelled prompt is a decline, with the
-// context's error. With nothing to read (a closed or empty input) and no yes
-// it refuses with a message instead of assuming consent; why is the reason the
-// question was asked, named in that message.
-func confirm(ctx context.Context, w io.Writer, r io.Reader, yes bool, prompt, why string) (bool, error) {
-	if yes {
-		return true, nil
-	}
+// confirm asks a yes/no question on w and reads the answer from r. The read
+// gives way to ctx, so an interrupt ends the prompt instead of leaving it
+// blocked; a cancelled prompt is a decline, with the context's error. With
+// nothing to read (a closed or empty input) it refuses with a message instead
+// of assuming consent; why is the reason the question was asked, named in that
+// message.
+func confirm(ctx context.Context, w io.Writer, r io.Reader, prompt, why string) (bool, error) {
 	_, _ = fmt.Fprintf(w, "%s [y/N] ", prompt)
 	type readResult struct {
 		line string
@@ -520,7 +528,7 @@ func confirm(ctx context.Context, w io.Writer, r io.Reader, yes bool, prompt, wh
 		return false, res.err
 	}
 	if strings.TrimSpace(res.line) == "" && errors.Is(res.err, io.EOF) {
-		_, _ = fmt.Fprintf(w, "\nno confirmation available: %s, so it needs --yes or an interactive confirmation\n", why)
+		_, _ = fmt.Fprintf(w, "\nno confirmation available: %s, so it needs --approve or an interactive confirmation\n", why)
 		return false, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(res.line)) {
@@ -639,9 +647,11 @@ type pickRun struct {
 	admitted      []menuEntry // the invoker-admitted subset, listed on a no-match
 	prompt        string
 	store         *artifact.Store
-	yes           bool
-	interactive   bool // stdin is a terminal a person can answer on
-	outIsTerminal bool // stdout is a terminal, so the answer is control-char-stripped
+	approve       map[string]bool    // picks pre-consented with --approve, keyed "role/workflow"
+	appendEvent   func(engine.Event) // the run's ledger append, for the consent events
+	invoker       identity.Invoker   // who the consent decision is attributed to
+	interactive   bool               // stdin is a terminal a person can answer on
+	outIsTerminal bool               // stdout is a terminal, so the answer is control-char-stripped
 	in            io.Reader
 	out, msg      io.Writer
 	runID         string
@@ -686,12 +696,28 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		return "succeeded", "", 0
 	}
 	_, _ = fmt.Fprintf(p.msg, "ask %s: picked %s/%s\n", p.runID, role, workflow)
-	var d confirmDecision
-	if !p.yes {
-		d = decideConfirm(p.reg, workflow)
-	}
+	d := decideConfirm(p.reg, workflow)
 	if d.confirm {
-		if !p.interactive {
+		subject := role + "/" + workflow
+		if d.viaSpawn {
+			subject += " via " + d.role + "/" + d.workflow
+		}
+		p.appendEvent(engine.Event{Type: "approval_requested", ConsentKind: "computed_risk", ConsentSubject: subject, Reason: string(d.reason)})
+		// resolve records the decision before the leaf is spawned (or not): the
+		// request and its answer are both on the ledger either way. RequestID is
+		// left empty on this synchronous path.
+		resolve := func(granted bool, mode string) {
+			decision := "denied"
+			if granted {
+				decision = "granted"
+			}
+			inv := p.invoker
+			p.appendEvent(engine.Event{Type: "approval_resolved", Decision: decision, DecisionMode: mode, Approver: &inv})
+		}
+		switch {
+		case p.approve[role+"/"+workflow]:
+			resolve(true, "pre_consented")
+		case !p.interactive:
 			why := "is not grounded"
 			switch {
 			case d.viaSpawn && d.reason == reasonExec:
@@ -705,36 +731,41 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			case d.reason == reasonWrite:
 				why = "will write to your store (this cannot be undone)"
 			}
-			_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --yes\n", p.runID, role, workflow, why)
+			_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --approve %s/%s\n", p.runID, role, workflow, why, role, workflow)
+			resolve(false, "no_consent")
 			return "failed", "not confirmed", 1
-		}
-		question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
-		noInput := "this answer is not grounded"
-		switch {
-		case d.viaSpawn && d.reason == reasonExec:
-			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
-			noInput = "this run can spawn an agent that can run allowlisted commands through its exec runtime"
-		case d.reason == reasonExec:
-			question = fmt.Sprintf("Run %s/%s? It can run allowlisted commands through its exec runtime.", role, workflow)
-			noInput = "this run can run allowlisted commands through its exec runtime"
-		case d.viaSpawn && d.reason == reasonWrite:
-			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
-			noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
-		case d.viaSpawn:
-			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
-			noInput = "this run can spawn an agent whose answer is not grounded"
-		case d.reason == reasonWrite:
-			question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
-			noInput = "this run will write to your store, which cannot be undone"
-		}
-		ok, err := confirm(ctx, p.msg, p.in, false, question, noInput)
-		if err != nil {
-			_, _ = fmt.Fprintf(p.msg, "ask %s: confirmation ended: %v\n", p.runID, err)
-			return "failed", "confirmation ended", 1
-		}
-		if !ok {
-			_, _ = fmt.Fprintf(p.msg, "ask %s: not run\n", p.runID)
-			return "failed", "not confirmed", 1
+		default:
+			question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
+			noInput := "this answer is not grounded"
+			switch {
+			case d.viaSpawn && d.reason == reasonExec:
+				question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
+				noInput = "this run can spawn an agent that can run allowlisted commands through its exec runtime"
+			case d.reason == reasonExec:
+				question = fmt.Sprintf("Run %s/%s? It can run allowlisted commands through its exec runtime.", role, workflow)
+				noInput = "this run can run allowlisted commands through its exec runtime"
+			case d.viaSpawn && d.reason == reasonWrite:
+				question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
+				noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
+			case d.viaSpawn:
+				question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
+				noInput = "this run can spawn an agent whose answer is not grounded"
+			case d.reason == reasonWrite:
+				question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
+				noInput = "this run will write to your store, which cannot be undone"
+			}
+			ok, err := confirm(ctx, p.msg, p.in, question, noInput)
+			if err != nil {
+				_, _ = fmt.Fprintf(p.msg, "ask %s: confirmation ended: %v\n", p.runID, err)
+				resolve(false, "declined")
+				return "failed", "confirmation ended", 1
+			}
+			if !ok {
+				_, _ = fmt.Fprintf(p.msg, "ask %s: not run\n", p.runID)
+				resolve(false, "declined")
+				return "failed", "not confirmed", 1
+			}
+			resolve(true, "interactive")
 		}
 	}
 	res, err := p.spawn(ctx, role, workflow, p.prompt)

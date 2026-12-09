@@ -109,7 +109,7 @@ Two places read it, and they treat an empty value differently:
   declares an `exec:` grant; the prompt names the single most serious reason
   (write, then exec, then grounding) and, for a reachable child, the child it can
   spawn. On a write the prompt reads "It will write to your store;
-  this cannot be undone"; with no terminal and no `--yes` the run is refused with
+  this cannot be undone"; with no terminal and no matching `--approve` the run is refused with
   a message saying the same. See [the ask lifecycle](../lifecycle-ask.md#the-confirmation-gate).
 - **The `ask` receipt** reports an empty value as "no provenance declared", never
   as a declared `generated`, and shows the declaration only beside what the
