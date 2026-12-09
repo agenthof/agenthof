@@ -136,9 +136,31 @@ type Event struct {
 	// Origin is set by workflow_started and run_refused when the run arrived
 	// over the API: the request channel's provenance (never a witness;
 	// forwarded_for is unverified). Absent on every CLI run.
-	Origin  *Origin `json:"origin,omitempty"`
-	Binding Binding `json:"binding"`
-	Prev    string  `json:"prev"`
+	Origin *Origin `json:"origin,omitempty"`
+	// The consent-gate fields below are set by approval_requested and
+	// approval_resolved; all are additive (Article VI) and absent on every
+	// other record and on ledgers written before the gate was recorded.
+	// ConsentKind is set by approval_requested: the policy source of the
+	// gate ("computed_risk"; "declared" is reserved).
+	ConsentKind string `json:"consent_kind,omitempty"`
+	// ConsentSubject is set by approval_requested and approval_resolved:
+	// what consent is asked for (for ask, the pick "<role>/<workflow>").
+	ConsentSubject string `json:"consent_subject,omitempty"`
+	// Decision is set by approval_resolved: "granted" or "denied".
+	Decision string `json:"decision,omitempty"`
+	// DecisionMode is set by approval_resolved: how it was resolved
+	// ("interactive", "pre_consented", "no_consent", "declined"; "timeout"
+	// and "cancelled" are reserved). Readers render an unknown value verbatim.
+	DecisionMode string `json:"decision_mode,omitempty"`
+	// RequestID is set by approval_resolved: the ledger hash of the
+	// approval_requested record it resolves. Empty for a synchronous
+	// resolution that does not yet key on it.
+	RequestID string `json:"request_id,omitempty"`
+	// Approver is set by approval_resolved: the invoker identity that
+	// resolved the request (one of the three identities, Article II).
+	Approver *identity.Invoker `json:"approver,omitempty"`
+	Binding  Binding           `json:"binding"`
+	Prev     string            `json:"prev"`
 }
 
 // NewRunID mints an opaque run id: "r-" plus 16 hex characters (8 random

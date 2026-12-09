@@ -499,3 +499,43 @@ func TestEventExecRuntimeRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip lost fields: %+v", got)
 	}
 }
+
+func TestConsentEventRoundTrip(t *testing.T) {
+	in := Event{
+		Type:           "approval_resolved",
+		Decision:       "granted",
+		DecisionMode:   "pre_consented",
+		ConsentSubject: "generic-chat/answer",
+		Approver:       &identity.Invoker{Subject: "dana@example.com", Issuer: "local", Method: "asserted"},
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, absent := range []string{`"request_id"`, `"consent_kind"`} {
+		if strings.Contains(string(raw), absent) {
+			t.Fatalf("%s must be omitted when empty: %s", absent, raw)
+		}
+	}
+	var out Event
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Decision != "granted" || out.DecisionMode != "pre_consented" || out.ConsentSubject != "generic-chat/answer" || out.RequestID != "" || out.ConsentKind != "" {
+		t.Fatalf("round trip lost fields: %+v", out)
+	}
+	if !reflect.DeepEqual(out.Approver, in.Approver) {
+		t.Fatalf("approver: %+v", out.Approver)
+	}
+
+	// A bare approval_requested carries no resolution fields.
+	raw, err = json.Marshal(Event{Type: "approval_requested", ConsentKind: "computed_risk", Reason: "write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, absent := range []string{`"decision"`, `"decision_mode"`, `"approver"`, `"request_id"`} {
+		if strings.Contains(string(raw), absent) {
+			t.Fatalf("%s must be omitted: %s", absent, raw)
+		}
+	}
+}
