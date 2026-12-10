@@ -21,7 +21,7 @@ import (
 // unterminated ledger on a run this process is still running is in_flight.
 func (s *Server) completenessOf(id string, rep completeness.Report) string {
 	if rep.Verdict == completeness.Unterminated {
-		if st, ok := s.runs.get(id); ok && st.status == apiclient.StatusRunning {
+		if st, ok := s.runs.get(id); ok && apiclient.Active(st.status) {
 			return apiclient.CompletenessInFlight
 		}
 	}
@@ -43,7 +43,7 @@ func (s *Server) integrityOf(id string, verr error) (string, int) {
 	case errors.As(verr, &be):
 		return apiclient.IntegrityBroken, be.Line
 	case errors.As(verr, &te):
-		if st, ok := s.runs.get(id); ok && st.status == apiclient.StatusRunning {
+		if st, ok := s.runs.get(id); ok && apiclient.Active(st.status) {
 			return apiclient.IntegrityInFlight, 0
 		}
 		return apiclient.IntegrityTorn, 0

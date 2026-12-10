@@ -249,7 +249,7 @@ func TestInvestigateEndpointIsInvestigate1(t *testing.T) {
 
 func TestIntegrityOfRunningRunOnlyPromotesTorn(t *testing.T) {
 	s := &Server{runs: newRunTable()}
-	id, _ := s.runs.mint(t.TempDir(), func() {}, time.Now())
+	id, _ := s.runs.mint(t.TempDir(), testInvoker, func() {}, time.Now())
 	if got, _ := s.integrityOf(id, &ledger.TornError{}); got != apiclient.IntegrityInFlight {
 		t.Fatalf("torn on a running run = %q, want in_flight", got)
 	}

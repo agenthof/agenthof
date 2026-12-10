@@ -194,7 +194,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, inv identity.I
 	}
 
 	runCtx, cancel := context.WithCancel(s.base)
-	id, err := s.runs.mint(s.cfg.LogDir, cancel, time.Now().UTC())
+	id, err := s.runs.mint(s.cfg.LogDir, inv, cancel, time.Now().UTC())
 	if err != nil {
 		cancel()
 		s.logger.Error("run id mint failed", "err", err)
@@ -281,7 +281,8 @@ type askRequest struct {
 // gate is the orchestrator's own role and workflow, decided synchronously and
 // recorded as a refusal before any run id is minted; the run itself is asked
 // of the host in a goroutine under the server's context. A pick that needs
-// consent is, for now, a recorded denial (denyPause).
+// consent parks the run (approval_required) on the table's arbiter until it is
+// resolved, times out or is cancelled (servePause).
 func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.Invoker, token string) {
 	release, code := s.reserve()
 	if code != 0 {
@@ -327,7 +328,7 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 	}
 
 	runCtx, cancel := context.WithCancel(s.base)
-	id, err := s.runs.mint(s.cfg.LogDir, cancel, time.Now().UTC())
+	id, err := s.runs.mint(s.cfg.LogDir, inv, cancel, time.Now().UTC())
 	if err != nil {
 		cancel()
 		s.logger.Error("run id mint failed", "err", err)
@@ -346,7 +347,7 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 				s.runs.finish(id, engine.Result{RunID: id, Status: "failed"}, "run error", time.Now().UTC())
 			}
 		}()
-		res, err := prep.RunAsk(runCtx, id, body.Prompt, inv, origin, denyPause{})
+		res, err := prep.RunAsk(runCtx, id, body.Prompt, inv, origin, servePause{runs: s.runs, timeout: s.cfg.ApprovalTimeout, cap: s.cfg.MaxPendingPerInvoker, logger: logger})
 		s.runs.finish(id, res, finishReason(s.cfg.LogDir, id, res, err), time.Now().UTC())
 		logger.Info("ask finished", "status", res.Status)
 	}()

@@ -207,14 +207,25 @@ func newTestServer(t *testing.T, host *fakeHost, auth Authenticator, maxRuns int
 // after New.
 func newTestServerWith(t *testing.T, host *fakeHost, auth Authenticator, maxRuns int, opts investigate.Options) *testServer {
 	t.Helper()
+	return newTestServerCfg(t, host, auth, maxRuns, opts, nil)
+}
+
+// newTestServerCfg is newTestServerWith with a hook to set further Config
+// fields (the pause bounds) before New.
+func newTestServerCfg(t *testing.T, host *fakeHost, auth Authenticator, maxRuns int, opts investigate.Options, mutate func(*Config)) *testServer {
+	t.Helper()
 	logDir := filepath.Join(t.TempDir(), "runs")
 	logs := &bytes.Buffer{}
 	cfgHost := &fakeConfigHost{}
-	srv, err := New(Config{
+	cfg := Config{
 		Auth: auth, Host: host, Config: cfgHost, LogDir: logDir, ControlLog: filepath.Join(filepath.Dir(logDir), "control.jsonl"),
 		Investigate:       opts,
 		MaxConcurrentRuns: maxRuns, ServerHost: "127.0.0.1:0", Logger: obs.New(logs, slog.LevelDebug, obs.FormatText),
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	srv, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
