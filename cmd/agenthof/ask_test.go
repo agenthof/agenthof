@@ -2545,6 +2545,16 @@ func servedAskFixture(t *testing.T, pause *stubPause) (status, reason string, co
 // the run recorded.
 func servedAskFixtureLeaf(t *testing.T, pause *stubPause) (status, reason string, code int, events []engine.Event, spawned []string, leaf servedLeaf) {
 	t.Helper()
+	status, reason, code, events, spawned, leaf, _ = servedAskFixtureScript(t, pause,
+		map[string]string{routerRole: `{"role":"dev","workflow":"generic-chat"}`, "dev": "the answer"}, nil)
+	return
+}
+
+// servedAskFixtureScript is the served fixture over a scripted spawner: byRole
+// is what each role answers, fail is a role's refused or failed spawn. It also
+// reports the run id the ask ran under.
+func servedAskFixtureScript(t *testing.T, pause *stubPause, byRole map[string]string, fail map[string]rungateway.SpawnResult) (status, reason string, code int, events []engine.Event, spawned []string, leaf servedLeaf, runID string) {
+	t.Helper()
 	cfg := askCfg()
 	reg, errs := registry.Build(cfg)
 	if len(errs) > 0 {
@@ -2556,12 +2566,12 @@ func servedAskFixtureLeaf(t *testing.T, pause *stubPause) (status, reason string
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	runID := engine.NewRunID()
+	runID = engine.NewRunID()
 	log, err := engine.OpenLog(dir, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp := &recordingSpawner{scriptSpawner: scriptSpawner{store: store, byRole: map[string]string{routerRole: `{"role":"dev","workflow":"generic-chat"}`, "dev": "the answer"}}}
+	sp := &recordingSpawner{scriptSpawner: scriptSpawner{store: store, byRole: byRole, fail: fail}}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
 	menu := projectMenu(orch, reg)
@@ -2578,7 +2588,7 @@ func servedAskFixtureLeaf(t *testing.T, pause *stubPause) (status, reason string
 	if err != nil {
 		t.Fatalf("read ledger: %v", err)
 	}
-	return status, reason, code, events, sp.roles, served
+	return status, reason, code, events, sp.roles, served, runID
 }
 
 // recordingSpawner is a scriptSpawner that records the roles it spawned.
@@ -2683,5 +2693,42 @@ func TestServedLeafRecordsAnswerSHAOnlyWhenAnswered(t *testing.T) {
 	_, _, code, _, _, leaf = servedAskFixtureLeaf(t, &stubPause{mode: "timeout"})
 	if code == 0 || leaf.answered || leaf.answerSHA != "" {
 		t.Fatalf("code %d leaf %+v: a denied pick records no answer", code, leaf)
+	}
+}
+
+// announceAnswer through the real runAsk seam: Answered fires exactly once,
+// with the leaf's answer digest, on an answered run, and never on a denied,
+// no-match or leaf-failed run.
+func TestAnnounceAnswerOnlyForAnsweredRun(t *testing.T) {
+	appr := identity.Static("approver@x")
+	route := `{"role":"dev","workflow":"generic-chat"}`
+	for _, tc := range []struct {
+		name   string
+		pause  *stubPause
+		byRole map[string]string
+		fail   map[string]rungateway.SpawnResult
+		want   bool
+	}{
+		{"answered", &stubPause{granted: true, mode: "resume", approver: &appr}, map[string]string{routerRole: route, "dev": "the answer"}, nil, true},
+		{"denied", &stubPause{mode: "timeout"}, map[string]string{routerRole: route, "dev": "the answer"}, nil, false},
+		{"no match", &stubPause{granted: true, mode: "resume", approver: &appr}, map[string]string{routerRole: `null`}, nil, false},
+		{"leaf failed", &stubPause{granted: true, mode: "resume", approver: &appr}, map[string]string{routerRole: route},
+			map[string]rungateway.SpawnResult{"dev": {Status: "failed", Reason: "boom"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, _, _, _, _, leaf, runID := servedAskFixtureScript(t, tc.pause, tc.byRole, tc.fail)
+			announceAnswer(tc.pause, runID, status, leaf)
+			if !tc.want {
+				if len(tc.pause.answered) != 0 {
+					t.Fatalf("status %q: Answered called %v on a run with no answer", status, tc.pause.answered)
+				}
+				return
+			}
+			sum := sha256.Sum256([]byte("the answer"))
+			want := [][2]string{{runID, hex.EncodeToString(sum[:])}}
+			if !reflect.DeepEqual(tc.pause.answered, want) {
+				t.Fatalf("Answered calls = %v, want %v", tc.pause.answered, want)
+			}
+		})
 	}
 }

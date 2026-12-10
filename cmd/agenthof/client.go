@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -126,9 +128,13 @@ func askViaServer(ctx context.Context, base, token, prompt string, approve map[s
 		if st.Status == apiclient.StatusApprovalRequired && st.Pending != nil && st.Pending.RequestID != resolved {
 			p := st.Pending
 			_, _ = fmt.Fprintf(msg, "ask %s: %s needs your consent: %s\n", id, p.Subject, p.Reason)
+			// --approve names the pick (role/workflow); a gate that fired
+			// through a spawn reports "<pick> via <role>/<workflow>", and
+			// the local path matches on the pick alone.
+			pick, _, _ := strings.Cut(p.Subject, " via ")
 			decision := "deny"
 			switch {
-			case approve[p.Subject]:
+			case approve[pick]:
 				decision = "grant"
 			case interactive:
 				ok, cerr := confirm(ctx, msg, in, "approve "+p.Subject+"?", p.Reason)
@@ -136,7 +142,7 @@ func askViaServer(ctx context.Context, base, token, prompt string, approve map[s
 					decision = "grant"
 				}
 			default:
-				_, _ = fmt.Fprintf(msg, "ask %s: no terminal to confirm on; re-run with --approve %s\n", id, p.Subject)
+				_, _ = fmt.Fprintf(msg, "ask %s: no terminal to confirm on; re-run with --approve %s\n", id, pick)
 			}
 			if err := c.Resume(ctx, id, apiclient.ResumeRequest{RequestID: p.RequestID, Decision: decision}); err != nil {
 				_, _ = fmt.Fprintf(msg, "ask %s: resume: %v\n", id, err)
@@ -145,6 +151,7 @@ func askViaServer(ctx context.Context, base, token, prompt string, approve map[s
 			resolved = p.RequestID
 			if decision == "deny" {
 				_, _ = fmt.Fprintf(msg, "ask %s: consent denied for %s\n", id, p.Subject)
+				printAskReceipt(ctx, c, id, msg)
 				return 1
 			}
 		}
@@ -170,6 +177,14 @@ func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.R
 	}
 	ans, err := c.Answer(ctx, st.RunID)
 	if err != nil {
+		// A run that succeeded with no answer is the no-match end: the
+		// classifier picked nothing on the menu, so no agent ran.
+		var se *apiclient.StatusError
+		if errors.As(err, &se) && se.Code == http.StatusConflict {
+			_, _ = fmt.Fprintf(msg, "ask %s: no agent matched that request\n", st.RunID)
+			printAskReceipt(ctx, c, st.RunID, msg)
+			return 0
+		}
 		_, _ = fmt.Fprintf(msg, "ask %s: answer: %v\n", st.RunID, err)
 		return 1
 	}
@@ -177,12 +192,18 @@ func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.R
 		ans = sanitizeForTerminal(ans)
 	}
 	_, _ = fmt.Fprintln(out, ans)
-	if res, err := c.Audit(ctx, st.RunID); err != nil {
-		_, _ = fmt.Fprintf(msg, "ask %s: receipt: %v\n", st.RunID, err)
-	} else {
-		_, _ = fmt.Fprint(msg, res.Text)
-	}
+	printAskReceipt(ctx, c, st.RunID, msg)
 	return 0
+}
+
+// printAskReceipt prints the server-rendered audit text as the ask's receipt.
+func printAskReceipt(ctx context.Context, c *apiclient.Client, runID string, msg io.Writer) {
+	res, err := c.Audit(ctx, runID)
+	if err != nil {
+		_, _ = fmt.Fprintf(msg, "ask %s: receipt: %v\n", runID, err)
+		return
+	}
+	_, _ = fmt.Fprint(msg, res.Text)
 }
 
 // auditViaServer prints the server-rendered audit — the same text the

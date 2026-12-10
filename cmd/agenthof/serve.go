@@ -341,10 +341,17 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 		out: io.Discard, msg: logWriter{logger: d.logger, runID: runID}, in: strings.NewReader(""),
 		logger: d.logger, served: &served,
 	})
+	announceAnswer(pause, runID, status, served)
+	return engine.Result{RunID: runID, Status: status}, nil
+}
+
+// announceAnswer tells the pause seam which artifact is the run's answer, so
+// the answer endpoint can serve it. Only a run that succeeded with a leaf that
+// answered has one; a denied, no-match or failed run announces nothing.
+func announceAnswer(pause serve.AskPause, runID, status string, served servedLeaf) {
 	if status == "succeeded" && served.answerSHA != "" {
 		pause.Answered(runID, served.answerSHA)
 	}
-	return engine.Result{RunID: runID, Status: status}, nil
 }
 
 // logWriter routes an ask run's progress and failure lines (classification and
