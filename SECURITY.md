@@ -52,10 +52,20 @@ a boundary Agenthof itself holds:
   does any work — the one exception answers nothing but liveness. Running any
   control operation, or applying or reading configuration over the API, without
   passing that authorization — outside the documented first-apply bootstrap —
-  is a vulnerability. (An authenticated caller may read any run and the audit
-  timeline, and cancel any run the server hosts, except that a run awaiting a consent
-  decision can be cancelled only by its own invoker; per-run isolation between
-  invokers is not a boundary Agenthof currently promises.)
+  is a vulnerability. The orchestrated `ask` the API exposes (`POST /v1/ask`)
+  is governed like a run: authenticated, then admitted by the orchestrator's
+  role grant, with a refusal recorded. Resolving a run's consent request
+  (`POST /v1/runs/{id}/resume`) is allowed only to that run's own verified
+  invoker, matched on subject and issuer, and a refused attempt writes nothing
+  to the ledger; and the answer body (`GET /v1/runs/{id}/answer`) is returned
+  only to the invoker who asked. Letting another caller resolve a run's
+  consent, or read its answer body, is a vulnerability. (An authenticated caller
+  may read any run and the audit timeline, and cancel any run the server hosts,
+  except that a run awaiting a consent decision can be cancelled only by its
+  own invoker; that read API carries an answer's digest and a short preview,
+  never the body. Per-run isolation between invokers is otherwise not a
+  boundary Agenthof currently promises.) A paused run is held in the server's
+  memory, so a restart ends it; that is a documented limit, not a bypass.
 - **Ledger forgery or suppression beyond the documented limits.** The hash
   chain catches accidental corruption and casual tampering; a forgery the
   documented guarantees say it should catch, or an action that should be

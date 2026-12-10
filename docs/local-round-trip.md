@@ -165,9 +165,15 @@ catalog entries in `deploy/litellm-config.yaml`:
   right. See [Article III](constitution.md).
 - **The invoker is asserted, not authenticated.** The receipt shows the `--as`
   identity the runner passes; without OIDC the engine does not verify it.
-- **No `serve`.** The loop runs the command-line orchestrator directly; it needs
-  no HTTP server. See
-  [two planes, and `serve`](lifecycle-ask.md#two-planes-and-serve).
+- **Two topologies, and this loop is the first.** The loop here runs the
+  command-line `ask` directly, self-contained: no HTTP server, no OIDC, and the
+  invoker is the asserted `--as`. The other topology drives the same loop from a
+  client through `agenthof serve` (`ask --server`): the invoker is then a
+  verified OIDC identity, so an identity provider (the repo's dex setup, for a
+  local one) is required, and the consent pause is resolved over the API. The
+  serve-backed pause is held in the server's memory, so a restart drops it. See
+  [two planes, and `serve`](lifecycle-ask.md#two-planes-and-serve) and
+  [over `serve`](lifecycle-ask.md#over-serve).
 
 ## See also
 
