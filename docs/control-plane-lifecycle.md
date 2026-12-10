@@ -85,7 +85,11 @@ reader never has to take one of them on faith (Article II):
   method}`. With `--as` it is self-asserted (`method: asserted`, `issuer:
   local`); with `--token` it is an OIDC identity the platform **verified**
   (`method: oidc`), and `AGENTHOF_OIDC_ISSUER` must be set or the command exits
-  with a usage error before doing anything.
+  with a usage error before doing anything. The token must carry a verified
+  email (`email` with `email_verified: true`): a token without one, including
+  a machine or service token or an identity provider that omits the claim, is
+  rejected. This is a deliberate floor, since the invoker is a human; configure
+  the provider's email scope accordingly.
 - **asserted_as** — the raw identity the caller *claimed*, recorded alongside the
   verified invoker when the two can differ, so a mismatch is visible rather than
   silently overwritten.

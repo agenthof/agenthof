@@ -44,6 +44,17 @@ func TestProviderDownIs503(t *testing.T) {
 	}
 }
 
+func TestNoVerifiedEmailIsLoggedSpecificallyButOpaque401(t *testing.T) {
+	ts := newTestServer(t, &fakeHost{}, fakeAuth{err: identity.ErrNoVerifiedEmail}, 1)
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs", "anything", nil)
+	if resp.StatusCode != http.StatusUnauthorized || string(body) != "unauthorized\n" {
+		t.Fatalf("got %d %q, want the opaque 401", resp.StatusCode, body)
+	}
+	if !strings.Contains(ts.logs.String(), identity.ErrNoVerifiedEmail.Error()) {
+		t.Fatalf("operator log lacks the specific reason:\n%s", ts.logs.String())
+	}
+}
+
 func TestBearerIsNeverLogged(t *testing.T) {
 	ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
 	const secret = "secret-bearer-value-9f8e7d"

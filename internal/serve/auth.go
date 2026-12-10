@@ -34,7 +34,13 @@ func (s *Server) authed(next authedHandler) http.HandlerFunc {
 				http.Error(w, "identity provider unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			s.logger.Warn("request rejected", "reason", "token verification failed", "path", r.URL.Path)
+			reason := "token verification failed"
+			if errors.Is(err, identity.ErrNoVerifiedEmail) {
+				// The specific reason is for the operator's log only; the
+				// client still sees the opaque 401.
+				reason = identity.ErrNoVerifiedEmail.Error()
+			}
+			s.logger.Warn("request rejected", "reason", reason, "path", r.URL.Path)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

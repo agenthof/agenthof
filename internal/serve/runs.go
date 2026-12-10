@@ -179,8 +179,8 @@ func resolveLocked(st *runState, d decision) {
 
 // resolvePending is the arbiter's consumer for resume, the timer and a
 // context cancel (an invoker's paused-cancel consumes through cancelRun, via
-// the same resolveLocked, under the same lock), so exactly one wins. It succeeds exactly once
-// for a matching run id and request id — sending d on the buffered channel,
+// the same resolveLocked, under the same lock), so exactly one wins. It
+// succeeds exactly once for a matching run id and request id — sending d on the buffered channel,
 // clearing the request and returning the run to running — and reports false
 // for every later or non-matching call, so two resolvers can never both win.
 func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bool) {
@@ -234,11 +234,12 @@ func (t *runTable) cancelRun(id string, inv identity.Invoker) (st runState, out 
 		}
 		resolveLocked(p, decision{mode: ModeCancelled, approver: &inv})
 	}
-	// Running-cancel residuals, both accepted: (a) if a resume or the timer
-	// already won, this cancel is a 202 via this path (one resolve, nothing
-	// unauthorized); (b) a non-invoker cancel just BEFORE the pause is a
-	// legitimate 202 that pre-empts with a nil-approver cancelled denial (the
-	// run was not paused when asked: not a gate bypass).
+	// Cancelling a run that is not paused. If a resume or the timer already
+	// won the arbiter, the cancel is still accepted (202) through this path:
+	// there is one resolve and nothing unauthorized. A non-invoker cancel
+	// that lands just before the run pauses is likewise a legitimate 202; it
+	// pre-empts the pause with a cancelled denial that has no approver. The
+	// run was not paused when asked, so this is not a gate bypass.
 	p.cancel()
 	return *p, cancelDone
 }

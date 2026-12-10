@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -230,8 +231,8 @@ func TestOIDCRequiresVerifiedEmailAndKeysOnSub(t *testing.T) {
 	for name, v := range map[string]any{"string yes": "yes", "number 1": 1, "bool false": false, `string "false"`: "false", "null": nil, "array": []string{"true"}} {
 		t.Run("rejected: "+name, func(t *testing.T) {
 			_, err := o.Authenticate(ctx, mint(map[string]any{"email": "dana@example.com", "email_verified": v}))
-			if err == nil || err.Error() != wantReason {
-				t.Fatalf("err = %v, want fixed %q", err, wantReason)
+			if err == nil || err.Error() != wantReason || !errors.Is(err, ErrNoVerifiedEmail) {
+				t.Fatalf("err = %v, want fixed %q wrapping ErrNoVerifiedEmail", err, wantReason)
 			}
 		})
 	}

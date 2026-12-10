@@ -85,7 +85,7 @@ The first thing that happens is establishing *who the human is* — the
   `oidc`.
 
 Either way the result is one small, immutable value — the `Invoker`
-(`subject`, `issuer`, `method`, `groups`) — and that is *all* that flows
+(`subject`, `email`, `issuer`, `method`, `groups`) — and that is *all* that flows
 downstream. If a token fails verification, the run never starts: it is recorded
 as a refusal and stops. (The token itself is verified and then discarded; it is
 never stored and never written to the ledger.)

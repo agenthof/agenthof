@@ -24,12 +24,19 @@ default `agenthof`; optionally `AGENTHOF_OIDC_AUDIENCE`). There is no
 
 Every request except `GET /healthz` carries `Authorization: Bearer
 <token>`. The token is verified against the configured issuer on every
-call, and the verified identity — subject, issuer, groups — is the
+call, and the verified identity — subject, email, issuer, groups — is the
 invoker the run is attributed to, exactly as with `run --token`. The
 provider's discovery document and keys are fetched once for the
 configured issuer and reused (a discovery that failed is not cached, so
 the next call tries again); a token that names a different issuer is
 simply rejected — the server never fetches anything a token tells it to.
+
+Every OIDC invoker token must carry a verified email (`email` with
+`email_verified: true`). A token without one — including a machine or service
+token, or one from an identity provider that omits the claim — is rejected
+with `401`. This is a deliberate floor, since the invoker is a human;
+configure the provider's email scope accordingly. The specific reason is
+written to the server's operational log only, never to the client.
 
 A missing or invalid token gets `401` with the fixed body `unauthorized`
 and nothing else: no run is created, nothing is written to any ledger,

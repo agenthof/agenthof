@@ -88,7 +88,7 @@ func (o OIDC) verify(clientCtx context.Context, provider *oidc.Provider, rawToke
 	// The invoker is a person the issuer vouches for by email. The reason is
 	// fixed: the claim values are token input and are never echoed.
 	if claims.Email == "" || !bool(claims.EmailVerified) {
-		return Invoker{}, errors.New("oidc: token has no verified email")
+		return Invoker{}, ErrNoVerifiedEmail
 	}
 	// sub is the authorization anchor: an issuer that omits it would make
 	// every such token the same identity.
@@ -107,6 +107,11 @@ func (o OIDC) verify(clientCtx context.Context, provider *oidc.Provider, rawToke
 		Groups:  claims.Groups,
 	}, nil
 }
+
+// ErrNoVerifiedEmail marks a token rejected for lacking a verified email
+// (no email claim, or email_verified not true). Its text is fixed and carries
+// no claim value, so a server may log it; it is never relayed to a client.
+var ErrNoVerifiedEmail = errors.New("oidc: token has no verified email")
 
 // flexVerified decodes the email_verified claim tolerantly: JSON true or the
 // exact string "true" is verified (some providers send a string); every other
