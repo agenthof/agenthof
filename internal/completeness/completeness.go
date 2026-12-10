@@ -77,6 +77,7 @@ func Check(events []engine.Event) Report {
 		step  string
 		doors int
 	}
+	pending := false   // an approval_requested in the open window awaiting its approval_resolved
 	prev := first.Type // the last lifecycle event, for the terminal's consistency
 	total := 0
 	for i, e := range events[1:] {
@@ -93,9 +94,22 @@ func Check(events []engine.Event) Report {
 			// Consent-gate lifecycle events: recorded in-window between the
 			// classifier spawn and the leaf spawn, carry no door semantics, and are
 			// not counted toward door_calls. They do not advance `prev`, like door
-			// events. Outside a step window they are a gap. Additive (Article VI).
+			// events. Outside a step window they are a gap, and within it each request
+			// must be resolved before the next request or the step terminal (a paused run
+			// is unterminated, never judged here). Additive (Article VI).
 			if open == nil {
 				return gap(fmt.Sprintf("%s event outside a step window", e.Type))
+			}
+			if e.Type == "approval_requested" {
+				if pending {
+					return gap("approval_requested while a request is already pending")
+				}
+				pending = true
+			} else {
+				if !pending {
+					return gap("approval_resolved without a pending approval_requested")
+				}
+				pending = false
 			}
 			continue
 		case e.Type == "step_started":
@@ -109,6 +123,9 @@ func Check(events []engine.Event) Report {
 		case e.Type == "step_succeeded" || e.Type == "step_failed":
 			if open == nil || open.step != e.Step {
 				return gap(fmt.Sprintf("%s for step %s without a matching step_started", e.Type, e.Step))
+			}
+			if pending {
+				return gap(fmt.Sprintf("step %s ends with an unresolved approval_requested", e.Step))
 			}
 			if e.DoorCalls == nil {
 				return gap(fmt.Sprintf("step %s terminal lacks door_calls", e.Step))

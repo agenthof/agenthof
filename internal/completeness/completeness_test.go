@@ -96,6 +96,32 @@ func TestCheckConsentEventsOutsideWindowGap(t *testing.T) {
 	}
 }
 
+func TestCheckConsentPairing(t *testing.T) {
+	req, res := ev("approval_requested"), ev("approval_resolved")
+	for name, c := range map[string]struct {
+		events []engine.Event
+		detail string
+	}{
+		"resolve with no request": {[]engine.Event{started(), stepStart("o"), door("spawn"), res, stepOK("o", 1), finished("succeeded")}, "approval_resolved without a pending approval_requested"},
+		"two requests in a row":   {[]engine.Event{started(), stepStart("o"), door("spawn"), req, req, res, stepOK("o", 1), finished("succeeded")}, "approval_requested while a request is already pending"},
+		"resolve twice":           {[]engine.Event{started(), stepStart("o"), door("spawn"), req, res, res, stepOK("o", 1), finished("succeeded")}, "approval_resolved without a pending approval_requested"},
+		"step ends mid-consent":   {[]engine.Event{started(), stepStart("o"), door("spawn"), req, stepFail("o", 1), finished("failed")}, "step o ends with an unresolved approval_requested"},
+	} {
+		if r := Check(c.events); r.Verdict != Gap || r.Detail != c.detail {
+			t.Errorf("%s: got %+v, want gap %q", name, r, c.detail)
+		}
+	}
+}
+
+// A paused run is not terminated: its last event is the request, so it reads
+// unterminated, never gap.
+func TestCheckConsentPausedIsUnterminated(t *testing.T) {
+	events := []engine.Event{started(), stepStart("o"), door("spawn"), ev("approval_requested")}
+	if r := Check(events); r.Verdict != Unterminated {
+		t.Errorf("%+v, want unterminated", r)
+	}
+}
+
 func TestCheckUnterminated(t *testing.T) {
 	for name, events := range map[string][]engine.Event{
 		"zero events":        nil,
