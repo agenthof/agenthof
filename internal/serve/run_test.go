@@ -406,3 +406,159 @@ func TestStartRunUnknownPrepareErrorIs500AndUnrecorded(t *testing.T) {
 		t.Fatalf("an unknown Prepare error records nothing: %v", entries)
 	}
 }
+
+// askRun is a fakeHost.ask that writes a real ask-shaped ledger under logDir:
+// workflow_started (origin stamped), a step window, and the terminal. consent,
+// when set, drives the pause seam the way the real orchestration does — an
+// approval_requested, the pause, then approval_resolved keyed on its hash.
+func askRun(t *testing.T, logDir string, consent bool) func(context.Context, string, string, *engine.Origin, AskPause) (engine.Result, error) {
+	return func(ctx context.Context, runID, _ string, origin *engine.Origin, pause AskPause) (engine.Result, error) {
+		log, err := engine.OpenLog(logDir, runID)
+		if err != nil {
+			return engine.Result{}, err
+		}
+		defer func() { _ = log.Close() }()
+		bind := engine.Binding{Invoker: testInvoker, Role: "orchestrator", Workflow: "ask", RunID: runID}
+		app := func(e engine.Event) {
+			e.Time = time.Now().UTC()
+			e.Binding = bind
+			if err := log.Append(e); err != nil {
+				t.Error(err)
+			}
+		}
+		app(engine.Event{Type: "workflow_started", Origin: origin})
+		app(engine.Event{Type: "step_started", Step: "orchestrate", Agent: "orchestrator"})
+		status, reason := "succeeded", ""
+		if consent {
+			app(engine.Event{Type: "approval_requested", ConsentKind: "computed_risk", ConsentSubject: "dev/write"})
+			reqID := log.Head()
+			granted, mode, approver := pause.Pause(ctx, runID, reqID, "dev/write", "writes")
+			decision := "denied"
+			if granted {
+				decision = "granted"
+			}
+			app(engine.Event{Type: "approval_resolved", ConsentSubject: "dev/write", Decision: decision, DecisionMode: mode, Approver: approver, RequestID: reqID})
+			if !granted {
+				status, reason = "failed", "consent not given"
+			}
+		}
+		term := "step_succeeded"
+		if status != "succeeded" {
+			term = "step_failed"
+		}
+		app(engine.Event{Type: term, Step: "orchestrate"})
+		app(engine.Event{Type: "workflow_finished", Status: status, Reason: reason})
+		return engine.Result{RunID: runID, Status: status}, nil
+	}
+}
+
+func eventTypes(events []engine.Event) []string {
+	var out []string
+	for _, e := range events {
+		out = append(out, e.Type)
+	}
+	return out
+}
+
+func TestPostAskGroundedRunsToSucceeded(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServer(t, host, fakeAuth{}, 2)
+	host.ask = askRun(t, ts.logDir, false)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "what is our refund policy"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusAccepted || acc.Status != apiclient.StatusRunning || !runIDPattern.MatchString(acc.RunID) {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/v1/runs/"+acc.RunID {
+		t.Fatalf("Location = %q", loc)
+	}
+	if st := ts.waitStatus(t, acc.RunID); st.Status != "succeeded" || st.Finished == nil {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Type == "approval_requested" {
+			t.Fatalf("grounded pick must not ask for consent: %v", eventTypes(events))
+		}
+	}
+	if o := events[0].Origin; o == nil || o.Via != "api" || o.ServerHost != "127.0.0.1:0" {
+		t.Fatalf("workflow_started origin = %+v", o)
+	}
+	if got := host.admitted; len(got) != 1 || got[0] != [2]string{"orchestrator", "ask"} {
+		t.Fatalf("admitted = %v, want the orchestrator's own role/workflow", got)
+	}
+}
+
+func TestPostAskUnadmittedRefused(t *testing.T) {
+	reason := `role "orchestrator" requires membership in one of its allowed groups (finance)`
+	host := &fakeHost{admitReason: reason}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "hi"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusForbidden || acc.Status != apiclient.StatusRefused || acc.Reason != reason {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil || len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != reason {
+		t.Fatalf("events=%+v err=%v", events, err)
+	}
+	if b := events[0].Binding; b.Role != "orchestrator" || b.Workflow != "ask" {
+		t.Fatalf("binding = %+v", b)
+	}
+	if o := events[0].Origin; o == nil || o.Via != "api" {
+		t.Fatalf("origin = %+v", o)
+	}
+	if host.askCalls.Load() != 0 {
+		t.Fatal("a refused ask must not run")
+	}
+	if entries, _ := os.ReadDir(ts.logDir); len(entries) != 1 {
+		t.Fatalf("only the refusal may be on disk: %v", entries)
+	}
+}
+
+func TestPostAskBadBodies(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	for name, body := range map[string]any{"empty prompt": map[string]string{"prompt": ""}, "malformed": "not-an-object"} {
+		resp, _ := ts.do(t, http.MethodPost, "/v1/ask", goodToken, body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, resp.StatusCode)
+		}
+	}
+	if host.prepared.Load() != 0 || host.askCalls.Load() != 0 {
+		t.Fatal("a bad body must not prepare or run")
+	}
+}
+
+func TestPostAskConfirmRequiredDeniedUntilResume(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	host.ask = askRun(t, ts.logDir, true)
+	_, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "update the doc"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if st := ts.waitStatus(t, acc.RunID); st.Status != "failed" {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req, res *engine.Event
+	for i := range events {
+		switch events[i].Type {
+		case "approval_requested":
+			req = &events[i]
+		case "approval_resolved":
+			res = &events[i]
+		}
+	}
+	if req == nil || res == nil {
+		t.Fatalf("want approval_requested then approval_resolved: %v", eventTypes(events))
+	}
+	if res.Decision != "denied" || res.DecisionMode != "no_consent" || res.Approver != nil || res.RequestID == "" {
+		t.Fatalf("approval_resolved = %+v", res)
+	}
+}

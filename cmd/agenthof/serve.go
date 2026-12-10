@@ -11,15 +11,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/artifact"
 	"github.com/agenthof/agenthof/internal/broker"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/obs"
 	"github.com/agenthof/agenthof/internal/refspawn"
+	"github.com/agenthof/agenthof/internal/rungateway"
 	"github.com/agenthof/agenthof/internal/serve"
 )
 
@@ -293,4 +296,60 @@ func (p preparedRun) Run(ctx context.Context, runID, role, workflow, input strin
 	opts := p.deps.options(nil)
 	opts.RunID = runID
 	return engine.Run(ctx, p.deps.reg, role, workflow, input, inv, p.deps.executor(), opts)
+}
+
+// RunAsk is `agenthof ask`'s orchestration over this process: the same
+// assembly cmdAsk builds, bound to the request's run id, origin and invoker,
+// with consent decided by pause instead of a terminal. The ask run writes its
+// own ledger (workflow_started through workflow_finished); its Result carries
+// no output sha — an ask's step_succeeded has none, as summarizeOnDisk reads
+// it. Admit has already passed the orchestrator's own gate.
+func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv identity.Invoker, origin *engine.Origin, pause serve.AskPause) (engine.Result, error) {
+	d := p.deps
+	orch, ok := d.reg.Agent(orchestratorAgent)
+	if !ok {
+		return engine.Result{}, fmt.Errorf("the installed configuration has no %q agent", orchestratorAgent)
+	}
+	menu := projectMenu(orch, d.reg)
+	if len(menu) == 0 {
+		return engine.Result{}, fmt.Errorf("the %q agent's may_spawn lists no workflow to route to", orchestratorAgent)
+	}
+	store, err := artifact.NewStore(d.artifactDir)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	// deps is this run's alone (one Prepare per POST): the origin set here
+	// reaches every leaf the orchestrator spawns through options().
+	d.origin = origin
+	bind := engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: runID}
+	log, err := engine.OpenLog(d.logDir, runID)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	defer func() { _ = log.Close() }()
+	gw := rungateway.New(d.cfg.Gateway, ".", d.broker, d.logger, d.subjectToken).WithSpawner(d)
+	var served servedLeaf
+	status, _, _ := runAsk(ctx, askAssembly{
+		reg: d.reg, gw: gw, orch: orch, configHash: d.configHash, store: store, log: log, bind: bind,
+		prompt: prompt, resolver: servePauseResolver{runID: runID, pause: pause}, origin: origin,
+		menu: menu, admitted: admittedMenu(d.reg, menu, inv),
+		out: io.Discard, msg: io.Discard, in: strings.NewReader(""),
+		logger: d.logger, served: &served,
+	})
+	if status != "succeeded" && ctx.Err() != nil {
+		status = "cancelled"
+	}
+	return engine.Result{RunID: runID, Status: status}, nil
+}
+
+// servePauseResolver decides a consent request by handing it to the run's
+// pause seam, which blocks until the request is resolved.
+type servePauseResolver struct {
+	runID string
+	pause serve.AskPause
+}
+
+func (r servePauseResolver) resolve(ctx context.Context, req approvalRequest, requestID string) resolution {
+	granted, mode, approver := r.pause.Pause(ctx, r.runID, requestID, req.Subject, req.Reason)
+	return resolution{Granted: granted, Mode: mode, Approver: approver, RequestID: requestID}
 }

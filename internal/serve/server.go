@@ -55,6 +55,27 @@ type Prepared interface {
 	// Run executes the run under runID with origin stamped, blocking until
 	// it is over. ctx is the run's context: cancel it to cancel the run.
 	Run(ctx context.Context, runID, role, workflow, input string, inv identity.Invoker, origin *engine.Origin) (engine.Result, error)
+	// RunAsk runs the ask orchestration (classify, then dispatch the pick)
+	// under runID with origin stamped, blocking until it is over. A pick that
+	// needs consent is decided by pause. ctx is the run's context.
+	RunAsk(ctx context.Context, runID, prompt string, inv identity.Invoker, origin *engine.Origin, pause AskPause) (engine.Result, error)
+}
+
+// AskPause is the seam a consent-gated ask pick waits on. Pause blocks until
+// the request is resolved (a resume, a timeout or a cancel) and returns the
+// decision; mode is the ledger's decision mode and approver is set only when
+// an identity actually decided. It carries primitives only so the host's
+// orchestration does not depend on serve's run bookkeeping.
+type AskPause interface {
+	Pause(ctx context.Context, runID, requestID, subject, reason string) (granted bool, mode string, approver *identity.Invoker)
+}
+
+// denyPause resolves every consent request as a recorded refusal: nobody is
+// there to decide, so no consent was given.
+type denyPause struct{}
+
+func (denyPause) Pause(context.Context, string, string, string, string) (bool, string, *identity.Invoker) {
+	return false, "no_consent", nil
 }
 
 // ConfigHost is what serve needs to apply, and to read for distribution, a
@@ -191,6 +212,7 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.healthz)
 	s.mux.HandleFunc("POST /v1/runs", s.authed(s.startRun))
+	s.mux.HandleFunc("POST /v1/ask", s.authed(s.startAsk))
 	s.mux.HandleFunc("GET /v1/runs", s.authed(s.listRuns))
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.authed(s.getRun))
 	s.mux.HandleFunc("GET /v1/runs/{id}/events", s.authed(s.getEvents))

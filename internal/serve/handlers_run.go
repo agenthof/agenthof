@@ -184,36 +184,8 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, inv identity.I
 	}
 	origin := originFrom(r, s.cfg.ServerHost)
 
-	prep, err := s.cfg.Host.Prepare(inv, token)
-	if err != nil {
-		if errors.Is(err, ErrConfigInvalid) {
-			s.refuse(w, inv, req, origin, err.Error(), "configuration invalid", http.StatusUnprocessableEntity)
-			return
-		}
-		if errors.Is(err, ErrNoConfigInstalled) {
-			// The configuration is the problem, not the caller: 422 like
-			// "configuration invalid", after auth and the slot reservation.
-			s.refuse(w, inv, req, origin, ErrNoConfigInstalled.Error(), ErrNoConfigInstalled.Error(), http.StatusUnprocessableEntity)
-			return
-		}
-		var nv *ConfigNotVerifiedError
-		if errors.As(err, &nv) {
-			// The operator's verdict on the configuration: recorded like
-			// "configuration invalid" — 422, the headline in the body, the
-			// whole reason in the ledger.
-			s.refuse(w, inv, req, origin, nv.Reason, nv.Headline, http.StatusUnprocessableEntity)
-			return
-		}
-		if errors.Is(err, ErrConfigBusy) {
-			// Availability, not a verdict: nothing recorded, retry — the
-			// PullBusy shape.
-			s.logger.Info("run not started", "status", "busy")
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, ErrConfigBusy.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		s.logger.Error("run preparation failed", "err", err)
-		http.Error(w, "run could not be prepared", http.StatusInternalServerError)
+	prep, ok := s.prepare(w, inv, token, req, origin)
+	if !ok {
 		return
 	}
 	if reason, ok := prep.Admit(req.Role, req.Workflow, inv); !ok {
@@ -247,6 +219,135 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, inv identity.I
 		res, err := prep.Run(runCtx, id, req.Role, req.Workflow, req.Input, inv, origin)
 		s.runs.finish(id, res, finishReason(s.cfg.LogDir, id, res, err), time.Now().UTC())
 		logger.Info("run finished", "status", res.Status)
+	}()
+	w.Header().Set("Location", "/v1/runs/"+id)
+	writeJSON(w, http.StatusAccepted, apiclient.RunAccepted{RunID: id, Status: apiclient.StatusRunning})
+}
+
+// prepare resolves one run's configuration and answers the failure itself:
+// the mapping from Prepare's errors to a recorded 422, an unrecorded 503 or a
+// 500, shared by POST /v1/runs and POST /v1/ask. ok is false when w has been
+// written.
+func (s *Server) prepare(w http.ResponseWriter, inv identity.Invoker, token string, req apiclient.RunRequest, origin *engine.Origin) (Prepared, bool) {
+	prep, err := s.cfg.Host.Prepare(inv, token)
+	if err == nil {
+		return prep, true
+	}
+	if errors.Is(err, ErrConfigInvalid) {
+		s.refuse(w, inv, req, origin, err.Error(), "configuration invalid", http.StatusUnprocessableEntity)
+		return nil, false
+	}
+	if errors.Is(err, ErrNoConfigInstalled) {
+		// The configuration is the problem, not the caller: 422 like
+		// "configuration invalid", after auth and the slot reservation.
+		s.refuse(w, inv, req, origin, ErrNoConfigInstalled.Error(), ErrNoConfigInstalled.Error(), http.StatusUnprocessableEntity)
+		return nil, false
+	}
+	var nv *ConfigNotVerifiedError
+	if errors.As(err, &nv) {
+		// The operator's verdict on the configuration: recorded like
+		// "configuration invalid" — 422, the headline in the body, the
+		// whole reason in the ledger.
+		s.refuse(w, inv, req, origin, nv.Reason, nv.Headline, http.StatusUnprocessableEntity)
+		return nil, false
+	}
+	if errors.Is(err, ErrConfigBusy) {
+		// Availability, not a verdict: nothing recorded, retry — the
+		// PullBusy shape.
+		s.logger.Info("run not started", "status", "busy")
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, ErrConfigBusy.Error(), http.StatusServiceUnavailable)
+		return nil, false
+	}
+	s.logger.Error("run preparation failed", "err", err)
+	http.Error(w, "run could not be prepared", http.StatusInternalServerError)
+	return nil, false
+}
+
+// The orchestrator's own run is labelled with the same role and workflow the
+// ask command stamps, so a served ask and a local one admit and read alike.
+const (
+	orchestratorRole = "orchestrator"
+	askWorkflow      = "ask"
+)
+
+// askRequest is POST /v1/ask's body.
+type askRequest struct {
+	Prompt string `json:"prompt"`
+}
+
+// startAsk is POST /v1/ask: startRun's shape for the orchestration loop. The
+// gate is the orchestrator's own role and workflow, decided synchronously and
+// recorded as a refusal before any run id is minted; the run itself is asked
+// of the host in a goroutine under the server's context. A pick that needs
+// consent is, for now, a recorded denial (denyPause).
+func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.Invoker, token string) {
+	release, code := s.reserve()
+	if code != 0 {
+		if code == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many concurrent runs", code)
+			return
+		}
+		http.Error(w, "server is shutting down", code)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
+
+	var body askRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRunBody)).Decode(&body); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+		return
+	}
+	if body.Prompt == "" {
+		http.Error(w, "prompt is required", http.StatusBadRequest)
+		return
+	}
+	origin := originFrom(r, s.cfg.ServerHost)
+	req := apiclient.RunRequest{Role: orchestratorRole, Workflow: askWorkflow}
+
+	prep, ok := s.prepare(w, inv, token, req, origin)
+	if !ok {
+		return
+	}
+	if reason, ok := prep.Admit(orchestratorRole, askWorkflow, inv); !ok {
+		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
+		return
+	}
+
+	runCtx, cancel := context.WithCancel(s.base)
+	id, err := s.runs.mint(s.cfg.LogDir, cancel, time.Now().UTC())
+	if err != nil {
+		cancel()
+		s.logger.Error("run id mint failed", "err", err)
+		http.Error(w, "could not mint a run id", http.StatusInternalServerError)
+		return
+	}
+	started = true
+	logger := s.logger.With("run", id, "role", orchestratorRole, "workflow", askWorkflow)
+	logger.Info("ask accepted", "invoker", inv.Subject)
+	go func() {
+		defer release()
+		defer cancel()
+		defer func() {
+			if rec := recover(); rec != nil {
+				logger.Error("ask panicked", "panic", rec)
+				s.runs.finish(id, engine.Result{RunID: id, Status: "failed"}, "run error", time.Now().UTC())
+			}
+		}()
+		res, err := prep.RunAsk(runCtx, id, body.Prompt, inv, origin, denyPause{})
+		s.runs.finish(id, res, finishReason(s.cfg.LogDir, id, res, err), time.Now().UTC())
+		logger.Info("ask finished", "status", res.Status)
 	}()
 	w.Header().Set("Location", "/v1/runs/"+id)
 	writeJSON(w, http.StatusAccepted, apiclient.RunAccepted{RunID: id, Status: apiclient.StatusRunning})
