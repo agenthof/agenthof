@@ -44,7 +44,8 @@ type pendingApproval struct {
 }
 
 // decision is how a consent request was resolved. approver is set only when
-// an identity actually decided (a resume), never for a timeout or a cancel.
+// an identity actually decided: a resume, or the run's own invoker cancelling
+// it while paused. A timeout, a shutdown and a no-consent denial name none.
 type decision struct {
 	granted  bool
 	mode     string
@@ -164,8 +165,19 @@ func (t *runTable) pause(id string, p *pendingApproval, maxPending int) (ok bool
 	return true
 }
 
-// resolvePending is the arbiter's only consumer: resume, the timer and a
-// cancel all go through it, under the table lock. It succeeds exactly once
+// resolveLocked is the one place a pending request is consumed: it sends d on
+// the buffered channel (never blocks: sent at most once, since pending is
+// cleared with it), clears the request and returns the run to running. The
+// caller holds the table lock and has checked st is paused on a pending.
+func resolveLocked(st *runState, d decision) {
+	st.pending.resolve <- d
+	st.pending = nil
+	st.status = apiclient.StatusRunning
+}
+
+// resolvePending is the arbiter's consumer for resume, the timer and a
+// context cancel (an invoker's paused-cancel consumes through cancelRun, via
+// the same resolveLocked, under the same lock), so exactly one wins. It succeeds exactly once
 // for a matching run id and request id — sending d on the buffered channel,
 // clearing the request and returning the run to running — and reports false
 // for every later or non-matching call, so two resolvers can never both win.
@@ -176,9 +188,7 @@ func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bo
 	if !found || st.status != apiclient.StatusApprovalRequired || st.pending == nil || st.pending.requestID != requestID {
 		return false
 	}
-	st.pending.resolve <- d // buffered(1) and sent at most once: never blocks
-	st.pending = nil
-	st.status = apiclient.StatusRunning
+	resolveLocked(st, d)
 	return true
 }
 
@@ -186,10 +196,11 @@ func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bo
 type cancelOutcome int
 
 const (
-	cancelNotFound  cancelOutcome = iota // not hosted here
-	cancelNotActive                      // already over
-	cancelDone                           // cancelled (running), or denied-and-cancelled (paused, by its invoker)
-	cancelForbidden                      // paused, and the caller is not the run's invoker: nothing happened
+	cancelNotFound     cancelOutcome = iota // not hosted here
+	cancelNotActive                         // already over
+	cancelDone                              // cancelled (running), or denied-and-cancelled (paused, by its invoker)
+	cancelForbidden                         // paused, and the caller is not the run's invoker: nothing happened
+	cancelInconsistent                      // paused with no pending request (a defect): refused, nothing happened
 )
 
 // cancelRun cancels an active run. A running run is cancelled for any
@@ -210,14 +221,22 @@ func (t *runTable) cancelRun(id string, inv identity.Invoker) (st runState, out 
 	if !apiclient.Active(p.status) {
 		return *p, cancelNotActive
 	}
-	if p.status == apiclient.StatusApprovalRequired && p.pending != nil {
+	if p.status == apiclient.StatusApprovalRequired {
 		if p.invoker.Subject != inv.Subject || p.invoker.Issuer != inv.Issuer {
 			return *p, cancelForbidden
 		}
-		p.pending.resolve <- decision{mode: ModeCancelled, approver: &inv} // buffered(1), sent at most once: never blocks
-		p.pending = nil
-		p.status = apiclient.StatusRunning
+		if p.pending == nil {
+			// Paused without a request is a defect; fail closed rather than
+			// fall through to an any-invoker cancel.
+			return *p, cancelInconsistent
+		}
+		resolveLocked(p, decision{mode: ModeCancelled, approver: &inv})
 	}
+	// Running-cancel residuals, both accepted: (a) if a resume or the timer
+	// already won, this cancel is a 202 via this path (one resolve, nothing
+	// unauthorized); (b) a non-invoker cancel just BEFORE the pause is a
+	// legitimate 202 that pre-empts with a nil-approver cancelled denial (the
+	// run was not paused when asked: not a gate bypass).
 	p.cancel()
 	return *p, cancelDone
 }

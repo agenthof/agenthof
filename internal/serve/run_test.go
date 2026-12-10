@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -676,6 +677,25 @@ func TestCancelPausedWrongIdentity403NoWrite(t *testing.T) {
 	if code := ts.resume(t, id, goodToken, resumeBody{p.RequestID, "grant"}); code != http.StatusAccepted {
 		t.Fatalf("invoker resume after refused cancels = %d", code)
 	}
+	// The refused cancels neither resolved nor cancelled the run: it proceeds
+	// to success and records exactly one resolution, the invoker's grant.
+	if st := ts.waitStatus(t, id); st.Status != "succeeded" {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range events {
+		if e.Type == "approval_resolved" {
+			n++
+		}
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if n != 1 || res.Decision != "granted" || res.DecisionMode != ModeResume {
+		t.Fatalf("want one granted/resume resolution, got %d: %+v", n, res)
+	}
 }
 
 // TestCancelPausedByInvokerAttributed: the run's own invoker cancelling a
@@ -715,6 +735,9 @@ func TestCancelRunningUnchanged(t *testing.T) {
 	resp, _ := ts.do(t, http.MethodPost, "/v1/runs/"+acc.RunID+"/cancel", otherToken, nil)
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("cancel of a running run by another identity = %d, want 202", resp.StatusCode)
+	}
+	if st := ts.waitStatus(t, acc.RunID); st.Status != "cancelled" {
+		t.Fatalf("%+v, want cancelled", st)
 	}
 	close(release)
 }
@@ -816,5 +839,41 @@ func TestServedAskCompletenessComplete(t *testing.T) {
 	}
 	if rep := completeness.Check(events); rep.Verdict != completeness.Complete || rep.DoorCalls != 0 {
 		t.Fatalf("completeness = %+v over %v", rep, eventTypes(events))
+	}
+}
+
+// TestCancelRacesResumeExactlyOnce: the invoker's cancel and resume fire at
+// once at one paused run; the arbiter lets exactly one consume the request,
+// so the ledger records exactly one approval_resolved.
+func TestCancelRacesResumeExactlyOnce(t *testing.T) {
+	for range 10 {
+		ts := newResumeServer(t, time.Minute)
+		id := ts.startPausingAsk(t)
+		p := ts.waitPaused(t, id).Pending
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = ts.resumeErr(id, goodToken, resumeBody{p.RequestID, "grant"})
+		}()
+		go func() {
+			defer wg.Done()
+			ts.doErr(http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken)
+		}()
+		wg.Wait()
+		ts.waitStatus(t, id)
+		events, _, err := engine.ReadLog(ts.logDir, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, e := range events {
+			if e.Type == "approval_resolved" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("approval_resolved recorded %d times: %v", n, eventTypes(events))
+		}
 	}
 }

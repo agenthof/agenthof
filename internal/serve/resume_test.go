@@ -72,6 +72,19 @@ func (ts *testServer) resumeErr(id, token string, b any) (int, error) {
 	return resp.StatusCode, nil
 }
 
+// doErr is a bodiless POST for use off the test goroutine; the outcome is
+// asserted through the ledger, so transport errors are ignored here.
+func (ts *testServer) doErr(method, path, token string) {
+	req, err := http.NewRequest(method, ts.http.URL+path, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
 func newResumeServer(t *testing.T, timeout time.Duration) *testServer {
 	t.Helper()
 	return newTestServerCfg(t, &fakeHost{}, twoUserAuth{}, 3, investigate.Options{}, shortApproval(timeout, 0))

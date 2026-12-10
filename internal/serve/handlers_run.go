@@ -114,6 +114,9 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, inv identity.
 	case cancelForbidden:
 		s.logger.Warn("cancel refused: caller is not the paused run's invoker", "run", id, "caller", inv.Subject, "issuer", inv.Issuer)
 		http.Error(w, "forbidden", http.StatusForbidden)
+	case cancelInconsistent:
+		s.logger.Error("cancel refused: run is paused with no pending request", "run", id)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 	default:
 		s.logger.Info("run cancel requested", "run", id, "invoker", inv.Subject)
 		writeJSON(w, http.StatusAccepted, st.wire())
