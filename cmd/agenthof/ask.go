@@ -29,6 +29,7 @@ import (
 	"github.com/agenthof/agenthof/internal/refspawn"
 	"github.com/agenthof/agenthof/internal/registry"
 	"github.com/agenthof/agenthof/internal/rungateway"
+	"github.com/agenthof/agenthof/internal/serve"
 )
 
 const (
@@ -37,8 +38,10 @@ const (
 	orchestratorAgent = "orchestrator"
 	// orchestratorRole and askWorkflow label the orchestrator's own run in
 	// its ledger; ask drives spawns directly and runs no workflow steps.
-	orchestratorRole = "orchestrator"
-	askWorkflow      = "ask"
+	// They are serve's constants: the HTTP door's admission gate and the run's
+	// binding must name the same role and workflow.
+	orchestratorRole = serve.OrchestratorRole
+	askWorkflow      = serve.AskWorkflow
 	// routerRole and routerWorkflow are the installed classifier the
 	// orchestrator spawns first. It must be on the orchestrator's may_spawn
 	// like any other child, and is never offered as a menu choice.

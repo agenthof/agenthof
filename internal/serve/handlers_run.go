@@ -264,11 +264,12 @@ func (s *Server) prepare(w http.ResponseWriter, inv identity.Invoker, token stri
 	return nil, false
 }
 
-// The orchestrator's own run is labelled with the same role and workflow the
-// ask command stamps, so a served ask and a local one admit and read alike.
+// The orchestrator's own run is labelled with one role and workflow, shared
+// with the ask command (which takes them from here), so the admission gate
+// here and the binding the run carries cannot drift apart.
 const (
-	orchestratorRole = "orchestrator"
-	askWorkflow      = "ask"
+	OrchestratorRole = "orchestrator"
+	AskWorkflow      = "ask"
 )
 
 // askRequest is POST /v1/ask's body.
@@ -314,13 +315,13 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 		return
 	}
 	origin := originFrom(r, s.cfg.ServerHost)
-	req := apiclient.RunRequest{Role: orchestratorRole, Workflow: askWorkflow}
+	req := apiclient.RunRequest{Role: OrchestratorRole, Workflow: AskWorkflow}
 
 	prep, ok := s.prepare(w, inv, token, req, origin)
 	if !ok {
 		return
 	}
-	if reason, ok := prep.Admit(orchestratorRole, askWorkflow, inv); !ok {
+	if reason, ok := prep.Admit(OrchestratorRole, AskWorkflow, inv); !ok {
 		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
 		return
 	}
@@ -334,7 +335,7 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 		return
 	}
 	started = true
-	logger := s.logger.With("run", id, "role", orchestratorRole, "workflow", askWorkflow)
+	logger := s.logger.With("run", id, "role", OrchestratorRole, "workflow", AskWorkflow)
 	logger.Info("ask accepted", "invoker", inv.Subject)
 	go func() {
 		defer release()

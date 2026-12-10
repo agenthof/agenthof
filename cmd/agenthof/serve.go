@@ -329,6 +329,11 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 	defer func() { _ = log.Close() }()
 	gw := rungateway.New(d.cfg.Gateway, ".", d.broker, d.logger, d.subjectToken).WithSpawner(d)
 	var served servedLeaf
+	// runAsk's reason and exit code are dropped on purpose: its finish step
+	// writes the reason on workflow_finished (the ledger serve's finishReason
+	// reads back) and the code is the CLI's exit status. The one path where a
+	// reason never reaches the ledger is a ledger write failure, which serve
+	// reports as the fixed "run error".
 	status, _, _ := runAsk(ctx, askAssembly{
 		reg: d.reg, gw: gw, orch: orch, configHash: d.configHash, store: store, log: log, bind: bind,
 		prompt: prompt, resolver: servePauseResolver{runID: runID, pause: pause}, origin: origin,

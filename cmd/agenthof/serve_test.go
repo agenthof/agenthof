@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/config"
+	"github.com/agenthof/agenthof/internal/identity"
 )
 
 func TestLoopbackAddr(t *testing.T) {
@@ -557,5 +558,36 @@ func TestServeStartupWarnsWhenTheInstallIsNotOnRecord(t *testing.T) {
 	}
 	if strings.Count(logs, "level=WARN") != 1 || !strings.Contains(logs, "serve started") {
 		t.Fatalf("one Warn, serve starts:\n%s", logs)
+	}
+}
+
+// stubPause records what the resolver handed the pause seam and answers with
+// a fixed decision.
+type stubPause struct {
+	runID, requestID, subject, reason string
+	granted                           bool
+	mode                              string
+	approver                          *identity.Invoker
+}
+
+func (s *stubPause) Pause(_ context.Context, runID, requestID, subject, reason string) (bool, string, *identity.Invoker) {
+	s.runID, s.requestID, s.subject, s.reason = runID, requestID, subject, reason
+	return s.granted, s.mode, s.approver
+}
+
+func TestServePauseResolverMapsDecision(t *testing.T) {
+	appr := &identity.Invoker{Subject: "dana@example.com", Issuer: "https://idp.test", Method: "oidc"}
+	sp := &stubPause{granted: true, mode: "interactive", approver: appr}
+	got := servePauseResolver{runID: "r-1", pause: sp}.resolve(context.Background(),
+		approvalRequest{Subject: "dev/write", Reason: "writes"}, "req-hash")
+	if !got.Granted || got.Mode != "interactive" || got.Approver != appr || got.RequestID != "req-hash" {
+		t.Fatalf("resolution = %+v", got)
+	}
+	if sp.runID != "r-1" || sp.requestID != "req-hash" || sp.subject != "dev/write" || sp.reason != "writes" {
+		t.Fatalf("pause saw %+v", sp)
+	}
+	denied := servePauseResolver{runID: "r-1", pause: &stubPause{mode: "no_consent"}}.resolve(context.Background(), approvalRequest{}, "h")
+	if denied.Granted || denied.Mode != "no_consent" || denied.Approver != nil || denied.RequestID != "h" {
+		t.Fatalf("denied = %+v", denied)
 	}
 }
