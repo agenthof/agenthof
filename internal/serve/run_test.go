@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/artifact"
 	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/investigate"
@@ -905,5 +907,147 @@ func TestCancelPausedWithoutPendingFailsClosed(t *testing.T) {
 	st, out := tbl.cancelRun(id, testInvoker)
 	if out != cancelInconsistent || cancelled || st.status != apiclient.StatusApprovalRequired || tbl.m[id].status != apiclient.StatusApprovalRequired {
 		t.Fatalf("out=%v cancelled=%v status=%q", out, cancelled, st.status)
+	}
+}
+
+// answerAsk is an askRun that also records the served leaf the way the real
+// orchestration does: the answer body goes to the artifact store and the ask's
+// own ledger gets a spawn event carrying only its sha256. leafStatus and
+// body choose what the spawn recorded (body empty: no sha).
+func answerAsk(t *testing.T, logDir, artDir, leafStatus, body string) func(context.Context, string, string, *engine.Origin, AskPause) (engine.Result, error) {
+	return func(_ context.Context, runID, _ string, origin *engine.Origin, _ AskPause) (engine.Result, error) {
+		log, err := engine.OpenLog(logDir, runID)
+		if err != nil {
+			return engine.Result{}, err
+		}
+		defer func() { _ = log.Close() }()
+		bind := engine.Binding{Invoker: testInvoker, Role: "orchestrator", Workflow: "ask", RunID: runID}
+		app := func(e engine.Event) {
+			e.Time = time.Now().UTC()
+			e.Binding = bind
+			if err := log.Append(e); err != nil {
+				t.Error(err)
+			}
+		}
+		app(engine.Event{Type: "workflow_started", Origin: origin, DoorAccounting: engine.DoorAccountingAdmission})
+		app(engine.Event{Type: "step_started", Step: "orchestrate", Agent: "orchestrator"})
+		sha := ""
+		if body != "" {
+			store, err := artifact.NewStore(artDir)
+			if err != nil {
+				t.Error(err)
+			}
+			if sha, _, err = store.Put(body); err != nil {
+				t.Error(err)
+			}
+		}
+		app(engine.Event{Type: "spawn", Agent: "orchestrator", Status: leafStatus, ChildRunID: "child", OutputSHA: sha})
+		zero := 0
+		app(engine.Event{Type: "step_succeeded", Step: "orchestrate", DoorCalls: &zero})
+		app(engine.Event{Type: "workflow_finished", Status: "succeeded"})
+		return engine.Result{RunID: runID, Status: "succeeded"}, nil
+	}
+}
+
+func newAnswerServer(t *testing.T) *testServer {
+	t.Helper()
+	artDir := filepath.Join(t.TempDir(), "arts")
+	return newTestServerCfg(t, &fakeHost{}, twoUserAuth{}, 3, investigate.Options{}, func(c *Config) { c.ArtifactDir = artDir })
+}
+
+func (ts *testServer) askAnswer(t *testing.T, leafStatus, body string) string {
+	t.Helper()
+	ts.host.ask = answerAsk(t, ts.logDir, ts.srv.cfg.ArtifactDir, leafStatus, body)
+	resp, b := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "q"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+	id := decode[apiclient.RunAccepted](t, b).RunID
+	ts.waitStatus(t, id)
+	return id
+}
+
+func TestGetAnswerInvokerGetsExactBytes(t *testing.T) {
+	ts := newAnswerServer(t)
+	want := "Refunds take 14 days.\n\n  Trailing  \n"
+	id := ts.askAnswer(t, "succeeded", want)
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusOK || string(body) != want {
+		t.Fatalf("%d %q, want 200 %q", resp.StatusCode, body, want)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	// The status view still carries only a sha-free summary, never the body.
+	_, sb := ts.do(t, http.MethodGet, "/v1/runs/"+id, goodToken, nil)
+	if strings.Contains(string(sb), "Refunds take") {
+		t.Fatalf("status leaked the answer body: %s", sb)
+	}
+}
+
+func TestGetAnswerOtherInvokerForbiddenNoBody(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, "succeeded", "secret answer")
+	for _, tok := range []string{otherToken, otherIssuerToken} {
+		resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", tok, nil)
+		if resp.StatusCode != http.StatusForbidden || strings.Contains(string(body), "secret") {
+			t.Fatalf("%d %q, want 403 with no answer", resp.StatusCode, body)
+		}
+	}
+	if !strings.Contains(ts.logs.String(), "answer refused") {
+		t.Fatalf("want an operational-log line:\n%s", ts.logs.String())
+	}
+	if resp, _ := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("invoker after refused reads = %d", resp.StatusCode)
+	}
+}
+
+func TestGetAnswerUnknownRunIs404(t *testing.T) {
+	ts := newAnswerServer(t)
+	resp, _ := ts.do(t, http.MethodGet, "/v1/runs/r-deadbeef/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("= %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestGetAnswerUnauthenticatedIs401(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, "succeeded", "a")
+	if resp, _ := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", "", nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("= %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestGetAnswerNotAnswerableIs409(t *testing.T) {
+	ts := newAnswerServer(t)
+	// Still paused: never a stale 200.
+	pid := ts.startPausingAsk(t)
+	ts.waitPaused(t, pid)
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+pid+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusConflict || string(body) != "run has no answer yet\n" {
+		t.Fatalf("paused: %d %q", resp.StatusCode, body)
+	}
+	// A leaf that failed, and a leaf that recorded no sha.
+	for name, c := range map[string]struct{ status, body string }{
+		"leaf failed": {"failed", "partial"},
+		"no sha":      {"succeeded", ""},
+	} {
+		id := ts.askAnswer(t, c.status, c.body)
+		resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+		if resp.StatusCode != http.StatusConflict || string(body) != "run has no answer\n" {
+			t.Fatalf("%s: %d %q", name, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestGetAnswerMissingArtifactIs410(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, "succeeded", "gone soon")
+	if err := os.RemoveAll(ts.srv.cfg.ArtifactDir); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusGone || strings.Contains(string(body), ts.srv.cfg.ArtifactDir) {
+		t.Fatalf("%d %q, want 410 with no path", resp.StatusCode, body)
 	}
 }

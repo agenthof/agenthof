@@ -188,6 +188,10 @@ type Config struct {
 	Config     ConfigHost
 	LogDir     string
 	ControlLog string
+	// ArtifactDir is the artifact store GET /v1/runs/{id}/answer reads an
+	// ask's answer body from — the same store the run's leaf wrote it to.
+	// Empty disables the read (500: not configured).
+	ArtifactDir string
 	// Investigate is what GET /v1/investigate may use beyond the two
 	// ledgers: the pinned log key and the verify-side backend for the
 	// anchor verdicts. Resolved per request. The zero value is a complete,
@@ -280,6 +284,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.authed(s.getRun))
 	s.mux.HandleFunc("GET /v1/runs/{id}/events", s.authed(s.getEvents))
 	s.mux.HandleFunc("GET /v1/runs/{id}/audit", s.authed(s.getAudit))
+	s.mux.HandleFunc("GET /v1/runs/{id}/answer", s.authed(s.getAnswer))
 	s.mux.HandleFunc("POST /v1/runs/{id}/cancel", s.authed(s.cancelRun))
 	s.mux.HandleFunc("POST /v1/runs/{id}/resume", s.authed(s.resumeRun))
 	s.mux.HandleFunc("GET /v1/investigate", s.authed(s.investigate))

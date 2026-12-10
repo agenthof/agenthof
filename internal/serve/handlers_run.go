@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/artifact"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 )
@@ -467,4 +470,75 @@ func finishReason(logDir, id string, res engine.Result, err error) string {
 	default:
 		return "run error"
 	}
+}
+
+// shaPattern is an artifact name: the lowercase-hex sha256 the engine records.
+var shaPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// getAnswer is GET /v1/runs/{id}/answer: the one place an ask's answer body
+// travels, and only to the run's own invoker. The order is resumeRun's: not
+// hosted here is 404, a caller who is not the run's invoker (Subject and
+// Issuer) is 403 with a log line and nothing else, and only then is the run's
+// state looked at. The answer's digest is the succeeded spawn event on the
+// ask's own ledger (the child's final artifact; the ask's Result carries
+// none); its body is read from the artifact store by that digest. Non-200
+// bodies are fixed text: no store path ever reaches the client.
+func (s *Server) getAnswer(w http.ResponseWriter, r *http.Request, inv identity.Invoker, _ string) {
+	id, ok := runID(w, r)
+	if !ok {
+		return
+	}
+	st, found := s.runs.get(id)
+	if !found {
+		http.Error(w, "run not hosted here", http.StatusNotFound)
+		return
+	}
+	if st.invoker.Subject != inv.Subject || st.invoker.Issuer != inv.Issuer {
+		s.logger.Warn("answer refused: caller is not the run's invoker", "run", id, "caller", inv.Subject, "issuer", inv.Issuer)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if st.status != "succeeded" {
+		http.Error(w, "run has no answer yet", http.StatusConflict)
+		return
+	}
+	if s.cfg.ArtifactDir == "" {
+		s.logger.Error("answer read refused: no artifact directory configured", "run", id)
+		http.Error(w, "answers are not available on this server", http.StatusInternalServerError)
+		return
+	}
+	events, _, _, ok, err := readLedger(s.cfg.LogDir, id)
+	if err != nil {
+		s.logger.Error("answer ledger read failed", "run", id, "err", err)
+		http.Error(w, "run ledger unreadable", http.StatusInternalServerError)
+		return
+	}
+	sha := ""
+	if ok {
+		for _, e := range events {
+			if e.Type == "spawn" && e.Status == "succeeded" && e.OutputSHA != "" {
+				sha = e.OutputSHA
+			}
+		}
+	}
+	if !shaPattern.MatchString(sha) {
+		http.Error(w, "run has no answer", http.StatusConflict)
+		return
+	}
+	store, err := artifact.NewStore(s.cfg.ArtifactDir)
+	if err != nil {
+		s.logger.Error("answer store unusable", "run", id, "err", err)
+		http.Error(w, "answers are not available on this server", http.StatusInternalServerError)
+		return
+	}
+	body, err := store.Get(sha)
+	if err != nil {
+		s.logger.Warn("answer read failed", "run", id, "sha", sha, "err", err)
+		http.Error(w, "answer is no longer in the artifact store", http.StatusGone)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, body)
 }

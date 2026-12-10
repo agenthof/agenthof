@@ -157,7 +157,7 @@ func cmdServe(ctx context.Context, args []string, out, stderr io.Writer) int {
 	host := &runHost{controlLog: *controlLog, logDir: *logDir, artifactDir: *artifactDir, logger: logger, broker: newBroker(subjectTokenTypeFromEnv(os.Getenv))}
 	cfgHost := &configHost{controlLog: *controlLog, allowBootstrap: *allowAPIBootstrap, logger: logger}
 	srv, err := serve.New(serve.Config{
-		Auth: auth, Host: host, Config: cfgHost, LogDir: *logDir, ControlLog: *controlLog,
+		Auth: auth, Host: host, Config: cfgHost, LogDir: *logDir, ArtifactDir: *artifactDir, ControlLog: *controlLog,
 		Investigate:       investigateOptions(*controlLog, ""),
 		MaxConcurrentRuns: *maxRuns, ServerHost: ln.Addr().String(), Logger: logger,
 	})
