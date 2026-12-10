@@ -587,13 +587,6 @@ func TestPostAskBadBodies(t *testing.T) {
 	}
 }
 
-func TestDenyPauseIsARecordedRefusal(t *testing.T) {
-	granted, mode, approver := denyPause{}.Pause(context.Background(), "r-1", "req", "dev/write", "writes")
-	if granted || mode != ModeNoConsent || approver != nil {
-		t.Fatalf("denyPause = %v %q %v", granted, mode, approver)
-	}
-}
-
 // shortApproval sets a short pause timeout (and optionally the cap).
 func shortApproval(timeout time.Duration, cap int) func(*Config) {
 	return func(c *Config) { c.ApprovalTimeout, c.MaxPendingPerInvoker = timeout, cap }
@@ -627,7 +620,7 @@ func TestCancelReachesPausedRun(t *testing.T) {
 	host := &fakeHost{}
 	ts := newTestServerCfg(t, host, fakeAuth{}, 1, investigate.Options{}, shortApproval(time.Minute, 0))
 	id := ts.startPausingAsk(t)
-	ts.waitPaused(t, id)
+	pending := ts.waitPaused(t, id).Pending
 
 	// A paused run is in flight: its unterminated ledger and torn tail are
 	// in_flight, not damage.
@@ -650,11 +643,64 @@ func TestCancelReachesPausedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, res := consentEvents(t, ts.logDir, id)
-	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.Approver != nil {
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.Approver != nil || res.RequestID != pending.RequestID {
+		t.Fatalf("approval_resolved = %+v (pending request %s)", res, pending.RequestID)
+	}
+	assertResolvedBeforeTerminal(t, events)
+}
+
+// assertResolvedBeforeTerminal: approval_resolved is recorded, and before the
+// run's own workflow_finished, which is the last event.
+func assertResolvedBeforeTerminal(t *testing.T, events []engine.Event) {
+	t.Helper()
+	resolved, finished := -1, -1
+	for i, e := range events {
+		switch e.Type {
+		case "approval_resolved":
+			resolved = i
+		case "workflow_finished":
+			finished = i
+		}
+	}
+	if resolved < 0 || finished != len(events)-1 || resolved > finished {
+		t.Fatalf("want approval_resolved before the final workflow_finished: %v", eventTypes(events))
+	}
+}
+
+// TestShutdownDuringPauseRecordsCancelledDenial: draining the server cancels
+// the run's context, which resolves a parked request as a cancelled denial
+// (the same branch as an API cancel), then the run's terminal follows.
+func TestShutdownDuringPauseRecordsCancelledDenial(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, fakeAuth{}, 1, investigate.Options{}, shortApproval(time.Minute, 0))
+	id := ts.startPausingAsk(t)
+	pending := ts.waitPaused(t, id).Pending
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ts.srv.Shutdown(sctx); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.RequestID != pending.RequestID {
 		t.Fatalf("approval_resolved = %+v", res)
 	}
-	if last := events[len(events)-1]; last.Type != "workflow_finished" {
-		t.Fatalf("no terminal after the cancelled pause: %v", eventTypes(events))
+	assertResolvedBeforeTerminal(t, events)
+}
+
+func TestNegativePauseBoundsAreRefused(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"timeout": func(c *Config) { c.ApprovalTimeout = -time.Second },
+		"cap":     func(c *Config) { c.MaxPendingPerInvoker = -1 },
+	} {
+		cfg := Config{Auth: fakeAuth{}, Host: &fakeHost{}, Config: &fakeConfigHost{}, LogDir: t.TempDir(), MaxConcurrentRuns: 1}
+		mutate(&cfg)
+		if _, err := New(cfg); err == nil {
+			t.Errorf("%s: a negative bound must fail New", name)
+		}
 	}
 }
 
@@ -694,6 +740,9 @@ func TestServedAskCompletenessComplete(t *testing.T) {
 	events, _, err := engine.ReadLog(ts.logDir, id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if req, res := consentEvents(t, ts.logDir, id); req.Type == "" || res.DecisionMode != ModeTimeout {
+		t.Fatalf("the run must have paused and resolved: %v", eventTypes(events))
 	}
 	if rep := completeness.Check(events); rep.Verdict != completeness.Complete || rep.DoorCalls != 0 {
 		t.Fatalf("completeness = %+v over %v", rep, eventTypes(events))

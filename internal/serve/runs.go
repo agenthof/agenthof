@@ -57,7 +57,7 @@ const (
 	ModeTimeout   = "timeout"
 	ModeCancelled = "cancelled"
 	// ModeNoConsent is a recorded denial no identity decided and no timer
-	// fired: nobody was there to ask (the per-invoker cap, or no pause seam).
+	// fired: nobody was there to ask (the per-invoker cap).
 	ModeNoConsent = "no_consent"
 )
 
@@ -129,16 +129,22 @@ func (t *runTable) finish(id string, res engine.Result, reason string, now time.
 	defer t.mu.Unlock()
 	if st, ok := t.m[id]; ok {
 		st.status, st.reason, st.result, st.finished = res.Status, reason, res, now
-		st.pending = nil
+		if st.pending != nil {
+			// Defensive: a waiter still parked on this request must get an
+			// answer, never block. The channel is buffered(1) and, with the
+			// request still pending, empty, so this send cannot block.
+			st.pending.resolve <- decision{mode: ModeCancelled}
+			st.pending = nil
+		}
 	}
 }
 
 // pause is the arbiter's entry: it parks run id on p (status
-// approval_required) unless the run's invoker already has cap paused runs,
+// approval_required) unless the run's invoker already has maxPending paused runs,
 // in which case it reports false and the caller records a denial without
 // pausing. A run that is not running (finished, unknown, or already paused)
 // is never paused.
-func (t *runTable) pause(id string, p *pendingApproval, cap int) (ok bool) {
+func (t *runTable) pause(id string, p *pendingApproval, maxPending int) (ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st, found := t.m[id]
@@ -151,7 +157,7 @@ func (t *runTable) pause(id string, p *pendingApproval, cap int) (ok bool) {
 			paused++
 		}
 	}
-	if paused >= cap {
+	if paused >= maxPending {
 		return false
 	}
 	st.status, st.pending = apiclient.StatusApprovalRequired, p

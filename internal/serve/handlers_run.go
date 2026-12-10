@@ -347,7 +347,7 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 				s.runs.finish(id, engine.Result{RunID: id, Status: "failed"}, "run error", time.Now().UTC())
 			}
 		}()
-		res, err := prep.RunAsk(runCtx, id, body.Prompt, inv, origin, servePause{runs: s.runs, timeout: s.cfg.ApprovalTimeout, cap: s.cfg.MaxPendingPerInvoker, logger: logger})
+		res, err := prep.RunAsk(runCtx, id, body.Prompt, inv, origin, servePause{runs: s.runs, timeout: s.cfg.ApprovalTimeout, maxPending: s.cfg.MaxPendingPerInvoker, logger: logger})
 		s.runs.finish(id, res, finishReason(s.cfg.LogDir, id, res, err), time.Now().UTC())
 		logger.Info("ask finished", "status", res.Status)
 	}()

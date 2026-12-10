@@ -55,7 +55,7 @@ type RunAccepted struct {
 }
 
 // RunStatus answers GET /v1/runs/{id}. Status is engine.Result.Status or
-// StatusRunning/StatusIncomplete. OutputSHA/OutputPreview are set only on
+// StatusRunning/StatusApprovalRequired/StatusIncomplete. OutputSHA/OutputPreview are set only on
 // a succeeded run — the artifact body never travels (Article III).
 type RunStatus struct {
 	RunID         string     `json:"run_id"`

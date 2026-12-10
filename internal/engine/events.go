@@ -154,7 +154,9 @@ type Event struct {
 	// DecisionMode is set by approval_resolved: how it was resolved
 	// ("interactive", "pre_consented", "no_consent" when no consent was
 	// given, "declined" for an explicit no, "cancelled" when the prompt was
-	// interrupted or could not be read; "timeout" is reserved). Readers render an unknown value verbatim.
+	// interrupted or could not be read, "timeout" when a served ask's pause
+	// expired, "resume" when a person resolved it over the API). Readers render
+	// an unknown value verbatim.
 	DecisionMode string `json:"decision_mode,omitempty"`
 	// RequestID is set by approval_resolved: the ledger hash of the
 	// approval_requested record it resolves. Empty for a synchronous

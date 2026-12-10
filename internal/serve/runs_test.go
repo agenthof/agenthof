@@ -325,7 +325,7 @@ func TestPauseVsResumeNeverDoubleResolves(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sp := servePause{runs: tbl, timeout: time.Duration(i%3) * time.Millisecond, cap: 4, logger: slog.New(slog.DiscardHandler)}
+		sp := servePause{runs: tbl, timeout: time.Duration(i%3) * time.Millisecond, maxPending: 4, logger: slog.New(slog.DiscardHandler)}
 		ctx, cancel := context.WithCancel(context.Background())
 		type out struct {
 			granted bool
@@ -337,7 +337,9 @@ func TestPauseVsResumeNeverDoubleResolves(t *testing.T) {
 			done <- out{g, m}
 		}()
 		var resumed atomic.Bool
+		resumerDone := make(chan struct{})
 		go func() {
+			defer close(resumerDone)
 			for range 50 {
 				if tbl.resolvePending(id, "req", decision{granted: true, mode: ModeResume, approver: &testInvoker}) {
 					resumed.Store(true)
@@ -351,8 +353,9 @@ func TestPauseVsResumeNeverDoubleResolves(t *testing.T) {
 		}
 		o := <-done
 		cancel()
-		// Pause returned, so the arbiter already accepted its resolver.
-		time.Sleep(time.Millisecond)
+		// Pause returned, so the arbiter already accepted its resolver and
+		// every later resolve fails fast: join the resumer, then assert.
+		<-resumerDone
 		if resumed.Load() != (o.mode == ModeResume) || o.granted != (o.mode == ModeResume) {
 			t.Fatalf("iter %d: pause says %+v but resume accepted=%v", i, o, resumed.Load())
 		}

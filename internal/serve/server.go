@@ -71,14 +71,6 @@ type AskPause interface {
 	Pause(ctx context.Context, runID, requestID, subject, reason string) (granted bool, mode string, approver *identity.Invoker)
 }
 
-// denyPause resolves every consent request as a recorded refusal: nobody is
-// there to decide, so no consent was given.
-type denyPause struct{}
-
-func (denyPause) Pause(context.Context, string, string, string, string) (bool, string, *identity.Invoker) {
-	return false, ModeNoConsent, nil
-}
-
 // servePause is the real AskPause: it parks the run on the table's arbiter
 // and waits for a resume, the timeout or a cancel — whichever the arbiter
 // accepts first. All three resolve through runTable.resolvePending, so a
@@ -86,15 +78,15 @@ func (denyPause) Pause(context.Context, string, string, string, string) (bool, s
 // a loser reads the winner's decision off the buffered channel instead of
 // inventing its own.
 type servePause struct {
-	runs    *runTable
-	timeout time.Duration
-	cap     int
-	logger  *slog.Logger
+	runs       *runTable
+	timeout    time.Duration
+	maxPending int
+	logger     *slog.Logger
 }
 
 func (sp servePause) Pause(ctx context.Context, runID, requestID, subject, reason string) (bool, string, *identity.Invoker) {
 	p := &pendingApproval{requestID: requestID, subject: subject, reason: reason, resolve: make(chan decision, 1)}
-	if !sp.runs.pause(runID, p, sp.cap) {
+	if !sp.runs.pause(runID, p, sp.maxPending) {
 		sp.logger.Warn("approval not paused; recorded as denied", "run", runID, "subject", subject)
 		return false, ModeNoConsent, nil
 	}
@@ -212,7 +204,9 @@ type Config struct {
 	ApprovalTimeout time.Duration
 	// MaxPendingPerInvoker caps how many paused runs one invoker may hold at
 	// once; a request beyond it is a recorded denial with no pause. Zero
-	// means DefaultMaxPendingPerInvoker.
+	// means DefaultMaxPendingPerInvoker. A paused run keeps its
+	// MaxConcurrentRuns slot for up to ApprovalTimeout, so this cap bounds
+	// the slots one invoker can park only when it is below MaxConcurrentRuns.
 	MaxPendingPerInvoker int
 }
 
@@ -257,10 +251,13 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxConcurrentRuns <= 0 {
 		return nil, errors.New("serve: MaxConcurrentRuns must be positive; there is no unbounded default")
 	}
-	if cfg.ApprovalTimeout <= 0 {
+	if cfg.ApprovalTimeout < 0 || cfg.MaxPendingPerInvoker < 0 {
+		return nil, errors.New("serve: ApprovalTimeout and MaxPendingPerInvoker must not be negative (zero means the default)")
+	}
+	if cfg.ApprovalTimeout == 0 {
 		cfg.ApprovalTimeout = DefaultApprovalTimeout
 	}
-	if cfg.MaxPendingPerInvoker <= 0 {
+	if cfg.MaxPendingPerInvoker == 0 {
 		cfg.MaxPendingPerInvoker = DefaultMaxPendingPerInvoker
 	}
 	base, cancel := context.WithCancel(context.Background())
