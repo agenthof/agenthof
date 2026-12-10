@@ -553,3 +553,34 @@ func TestNonConsentEventOmitsConsentKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestLogHeadIsLastAppendHash(t *testing.T) {
+	id, dir := NewRunID(), t.TempDir()
+	log, err := OpenLog(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	bind := Binding{Invoker: identity.Static("dev@x"), Role: "se", Workflow: "fix-bug", RunID: id}
+	h0 := log.Head()
+	if err := log.Append(Event{Time: time.Now().UTC(), Type: "workflow_started", Binding: bind}); err != nil {
+		t.Fatal(err)
+	}
+	h1 := log.Head()
+	if h1 == h0 {
+		t.Fatal("Head did not change after the first append")
+	}
+	if err := log.Append(Event{Time: time.Now().UTC(), Type: "workflow_finished", Status: "succeeded", Binding: bind}); err != nil {
+		t.Fatal(err)
+	}
+	if log.Head() == h1 {
+		t.Fatal("Head did not change after the second append")
+	}
+	evs, _, err := ReadLog(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evs[1].Prev != h1 {
+		t.Fatalf("second record's Prev %q is not the Head %q taken after the first append", evs[1].Prev, h1)
+	}
+}

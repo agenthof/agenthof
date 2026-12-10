@@ -26,7 +26,25 @@ const (
 	StatusRunning    = "running"
 	StatusIncomplete = "incomplete"
 	StatusRefused    = "refused"
+	// StatusApprovalRequired is a run in flight that is waiting on a person's
+	// decision. It is non-terminal: the run resumes to StatusRunning once the
+	// request is resolved (a resume, a timeout or a cancel).
+	StatusApprovalRequired = "approval_required"
 )
+
+// Active reports whether status is a run still in flight — running, or
+// paused waiting on an approval. Every place that treats a run as live asks
+// this, so a new live status is added once.
+func Active(status string) bool {
+	return status == StatusRunning || status == StatusApprovalRequired
+}
+
+// PendingApproval is the consent request a paused run is waiting on.
+type PendingApproval struct {
+	Subject   string `json:"subject"`
+	Reason    string `json:"reason"`
+	RequestID string `json:"request_id"`
+}
 
 // RunAccepted answers POST /v1/runs: 202 with StatusRunning, or 403/422
 // with StatusRefused and the reason the client prints.
@@ -37,7 +55,7 @@ type RunAccepted struct {
 }
 
 // RunStatus answers GET /v1/runs/{id}. Status is engine.Result.Status or
-// StatusRunning/StatusIncomplete. OutputSHA/OutputPreview are set only on
+// StatusRunning/StatusApprovalRequired/StatusIncomplete. OutputSHA/OutputPreview are set only on
 // a succeeded run — the artifact body never travels (Article III).
 type RunStatus struct {
 	RunID         string     `json:"run_id"`
@@ -47,6 +65,8 @@ type RunStatus struct {
 	Finished      *time.Time `json:"finished,omitempty"`
 	OutputSHA     string     `json:"output_sha,omitempty"`
 	OutputPreview string     `json:"output_preview,omitempty"`
+	// Pending is set only while Status is StatusApprovalRequired.
+	Pending *PendingApproval `json:"pending,omitempty"`
 }
 
 // RunSummary is one row of GET /v1/runs.

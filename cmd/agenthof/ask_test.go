@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2396,5 +2397,264 @@ func TestAskYesFlagHint(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "use --approve <role>/<workflow> instead of --yes") {
 		t.Fatalf("stderr = %q", errb.String())
+	}
+}
+
+func TestCliResolverDecisions(t *testing.T) {
+	inv := identity.Static("dev@x")
+	d := confirmDecision{confirm: true, reason: reasonWrite}
+	mk := func(approve map[string]bool, interactive bool, in string) (*cliResolver, *bytes.Buffer) {
+		var msg bytes.Buffer
+		return &cliResolver{approve: approve, interactive: interactive, in: strings.NewReader(in), msg: &msg,
+			invoker: inv, runID: "r-1", role: "se", workflow: "fix", d: d}, &msg
+	}
+	req := approvalRequest{Subject: "se/fix", Reason: string(reasonWrite)}
+
+	r, msg := mk(map[string]bool{"se/fix": true}, false, "")
+	if got := r.resolve(context.Background(), req, "h"); !got.Granted || got.Mode != "pre_consented" || got.Approver == nil || !reflect.DeepEqual(*got.Approver, inv) || got.RequestID != "" {
+		t.Fatalf("pre_consented: %+v", got)
+	}
+	if msg.Len() != 0 {
+		t.Fatalf("pre_consented printed %q", msg.String())
+	}
+
+	r, msg = mk(nil, false, "")
+	if got := r.resolve(context.Background(), req, "h"); got.Granted || got.Mode != "no_consent" || got.Approver != nil || got.RequestID != "" {
+		t.Fatalf("no_consent: %+v", got)
+	}
+	want := "ask r-1: se/fix will write to your store (this cannot be undone) and there is no terminal to confirm on; re-run with --approve se/fix\n"
+	if msg.String() != want {
+		t.Fatalf("no_consent msg:\n got %q\nwant %q", msg.String(), want)
+	}
+
+	r, _ = mk(nil, true, "y\n")
+	if got := r.resolve(context.Background(), req, "h"); !got.Granted || got.Mode != "interactive" || got.Approver == nil || !reflect.DeepEqual(*got.Approver, inv) || got.RequestID != "" {
+		t.Fatalf("interactive: %+v", got)
+	}
+
+	r, msg = mk(nil, true, "n\n")
+	if got := r.resolve(context.Background(), req, "h"); got.Granted || got.Mode != "declined" || got.Approver == nil {
+		t.Fatalf("declined: %+v", got)
+	}
+	if !strings.HasSuffix(msg.String(), "ask r-1: not run\n") {
+		t.Fatalf("declined msg %q", msg.String())
+	}
+}
+
+// runAskFixture drives runAsk over a real on-disk log with a grounded "chat"
+// agent and a scripted classifier pick, then reads the ledger back.
+func runAskFixture(t *testing.T, origin *engine.Origin) (status string, code int, events []engine.Event) {
+	t.Helper()
+	cfg := askCfg()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "chat" {
+			cfg.Agents[i].Grounding = "grounded"
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if len(errs) > 0 {
+		t.Fatalf("registry: %v", errs)
+	}
+	orch, _ := reg.Agent(orchestratorAgent)
+	store, err := newStore(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &scriptSpawner{store: store, byRole: map[string]string{routerRole: `{"role":"dev","workflow":"generic-chat"}`, "dev": "the answer"}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
+	dir := t.TempDir()
+	runID := engine.NewRunID()
+	log, err := engine.OpenLog(dir, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu := projectMenu(orch, reg)
+	var served servedLeaf
+	var out, msg strings.Builder
+	status, _, code = runAsk(context.Background(), askAssembly{
+		reg: reg, gw: gw, orch: orch, store: store, log: log,
+		bind:   engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
+		prompt: "hi", origin: origin, menu: menu, admitted: menu,
+		out: &out, msg: &msg, in: strings.NewReader(""), logger: logger, served: &served,
+	})
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err = engine.ReadLog(dir, runID)
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	return status, code, events
+}
+
+func TestRunAskGroundedPick(t *testing.T) {
+	status, code, events := runAskFixture(t, nil)
+	if status != "succeeded" || code != 0 {
+		t.Fatalf("status=%q code=%d, want succeeded/0", status, code)
+	}
+	var types []string
+	for _, e := range events {
+		if e.Type == "approval_requested" {
+			t.Fatalf("a grounded pick must not ask for approval")
+		}
+		switch e.Type {
+		case "workflow_started", "step_started", "step_succeeded", "workflow_finished":
+			types = append(types, e.Type)
+		}
+	}
+	want := []string{"workflow_started", "step_started", "step_succeeded", "workflow_finished"}
+	if strings.Join(types, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", types, want)
+	}
+}
+
+func TestWorkflowStartedCarriesOrigin(t *testing.T) {
+	started := func(events []engine.Event) engine.Event {
+		for _, e := range events {
+			if e.Type == "workflow_started" {
+				return e
+			}
+		}
+		t.Fatal("no workflow_started")
+		return engine.Event{}
+	}
+	_, _, events := runAskFixture(t, &engine.Origin{Via: "api"})
+	if o := started(events).Origin; o == nil || o.Via != "api" {
+		t.Fatalf("workflow_started origin = %+v, want Via api", o)
+	}
+	_, _, events = runAskFixture(t, nil)
+	if o := started(events).Origin; o != nil {
+		t.Fatalf("CLI path must record no origin, got %+v", o)
+	}
+}
+
+// servedAskFixture drives the real runAsk with the serve resolver over a stub
+// AskPause and a confirm-required (ungrounded) pick, over an on-disk ledger.
+func servedAskFixture(t *testing.T, pause *stubPause) (status, reason string, code int, events []engine.Event, spawned []string) {
+	t.Helper()
+	cfg := askCfg()
+	reg, errs := registry.Build(cfg)
+	if len(errs) > 0 {
+		t.Fatalf("registry: %v", errs)
+	}
+	orch, _ := reg.Agent(orchestratorAgent)
+	store, err := newStore(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	runID := engine.NewRunID()
+	log, err := engine.OpenLog(dir, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &recordingSpawner{scriptSpawner: scriptSpawner{store: store, byRole: map[string]string{routerRole: `{"role":"dev","workflow":"generic-chat"}`, "dev": "the answer"}}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
+	menu := projectMenu(orch, reg)
+	var served servedLeaf
+	var out, msg strings.Builder
+	status, reason, code = runAsk(context.Background(), askAssembly{
+		reg: reg, gw: gw, orch: orch, store: store, log: log,
+		bind:   engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
+		prompt: "hi", resolver: servePauseResolver{runID: runID, pause: pause}, menu: menu, admitted: menu,
+		out: &out, msg: &msg, in: strings.NewReader(""), logger: logger, served: &served,
+	})
+	_ = log.Close()
+	events, _, err = engine.ReadLog(dir, runID)
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	return status, reason, code, events, sp.roles
+}
+
+// recordingSpawner is a scriptSpawner that records the roles it spawned.
+type recordingSpawner struct {
+	scriptSpawner
+	roles []string
+}
+
+func (s *recordingSpawner) Spawn(ctx context.Context, role, wf, in string, b engine.Binding) (rungateway.SpawnResult, error) {
+	s.roles = append(s.roles, role)
+	return s.scriptSpawner.Spawn(ctx, role, wf, in, b)
+}
+
+// The served resolver through the real runAsk seam: the resolved event keys on
+// the chain hash of the request record, carries the decision the pause gave,
+// and the leaf spawns only on a grant.
+func TestRunAskServedPauseSeam(t *testing.T) {
+	appr := identity.Static("approver@x")
+	for _, tc := range []struct {
+		name    string
+		pause   *stubPause
+		want    string
+		spawned bool
+		code    int
+	}{
+		{"grant", &stubPause{granted: true, mode: "resume", approver: &appr}, "granted", true, 0},
+		{"deny", &stubPause{mode: "timeout"}, "denied", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, _, code, events, roles := servedAskFixture(t, tc.pause)
+			leaf := false
+			for _, r := range roles {
+				if r == "dev" {
+					leaf = true
+				}
+			}
+			if leaf != tc.spawned || code != tc.code {
+				t.Fatalf("status=%q code=%d roles=%v, want spawned=%v code=%d", status, code, roles, tc.spawned, tc.code)
+			}
+			ri, qi := -1, -1
+			for i, e := range events {
+				switch e.Type {
+				case "approval_requested":
+					qi = i
+				case "approval_resolved":
+					ri = i
+				}
+			}
+			if qi < 0 || ri != qi+1 {
+				t.Fatalf("want approval_resolved right after approval_requested: req=%d res=%d", qi, ri)
+			}
+			res := events[ri]
+			if res.RequestID == "" || res.RequestID != events[ri].Prev || res.RequestID != tc.pause.requestID {
+				t.Fatalf("request_id %q, prev %q, handed to pause %q: want all equal (chain hash of the request)", res.RequestID, events[ri].Prev, tc.pause.requestID)
+			}
+			if res.Decision != tc.want || res.DecisionMode != tc.pause.mode || !reflect.DeepEqual(res.Approver, tc.pause.approver) {
+				t.Fatalf("resolved = %+v, want %s/%s/%v", res, tc.want, tc.pause.mode, tc.pause.approver)
+			}
+		})
+	}
+}
+
+// A request that could not be recorded must not reach the served pause: the
+// run fails closed, with nothing parked and nothing spawned.
+func TestDispatchPickLedgerFailedSkipsServedPause(t *testing.T) {
+	reg, errs := registry.Build(askCfg())
+	if len(errs) > 0 {
+		t.Fatalf("registry: %v", errs)
+	}
+	orch, _ := reg.Agent(orchestratorAgent)
+	menu := projectMenu(orch, reg)
+	pause := &stubPause{granted: true, mode: "resume"}
+	spawned := false
+	status, reason, code := dispatchPick(context.Background(), pickRun{
+		spawn: func(context.Context, string, string, string) (rungateway.SpawnResult, error) {
+			spawned = true
+			return rungateway.SpawnResult{}, nil
+		},
+		reg: reg, menu: menu, admitted: menu, prompt: "hi", appendEvent: noEvent,
+		ledgerFailed: func() bool { return true }, head: func() string { return "stale" },
+		resolver: servePauseResolver{runID: "r", pause: pause},
+		in:       strings.NewReader(""), out: io.Discard, msg: io.Discard, runID: "r",
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, "dev", "generic-chat", true)
+	if pause.runID != "" || spawned {
+		t.Fatalf("pause reached=%v spawned=%v although the request was not recorded", pause.runID != "", spawned)
+	}
+	if status != "failed" || reason != "run ledger write failed" || code != 1 {
+		t.Fatalf("status=%q reason=%q code=%d", status, reason, code)
 	}
 }

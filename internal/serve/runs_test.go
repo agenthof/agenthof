@@ -2,16 +2,21 @@ package serve
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/identity"
 )
 
 func TestRunIDPatternRejectsTraversalAndJunk(t *testing.T) {
@@ -90,7 +95,7 @@ func TestListRunsUnionsTableAndDisk(t *testing.T) {
 	}
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hosted, err := ts.srv.runs.mint(ts.logDir, cancel, time.Now())
+	hosted, err := ts.srv.runs.mint(ts.logDir, testInvoker, cancel, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +121,7 @@ func TestCancelUnknownOrFinishedRun(t *testing.T) {
 	}
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	id, _ := ts.srv.runs.mint(ts.logDir, cancel, time.Now())
+	id, _ := ts.srv.runs.mint(ts.logDir, testInvoker, cancel, time.Now())
 	ts.srv.runs.finish(id, engine.Result{RunID: id, Status: "succeeded"}, "", time.Now())
 	resp, _ = ts.do(t, http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken, nil)
 	if resp.StatusCode != http.StatusConflict {
@@ -130,7 +135,7 @@ func TestCancelAHostedRunReadsItsTerminalReasonBack(t *testing.T) {
 	ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
 	ctx, cancel := context.WithCancel(ts.srv.base)
 	defer cancel()
-	id, err := ts.srv.runs.mint(ts.logDir, cancel, time.Now())
+	id, err := ts.srv.runs.mint(ts.logDir, testInvoker, cancel, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +178,7 @@ func TestMintNeverReusesAnInFlightOrOnDiskID(t *testing.T) {
 	dir := t.TempDir()
 	seen := map[string]bool{}
 	for range 200 {
-		id, err := tbl.mint(dir, func() {}, time.Now())
+		id, err := tbl.mint(dir, testInvoker, func() {}, time.Now())
 		if err != nil || seen[id] {
 			t.Fatalf("id=%q err=%v dup=%v", id, err, seen[id])
 		}
@@ -259,5 +264,117 @@ func TestListRunsSkipsTheControlLedgerByIdentity(t *testing.T) {
 	}
 	if strings.Contains(ts.logs.String(), alias) {
 		t.Fatalf("the ledger must not be read as a run:\n%s", ts.logs.String())
+	}
+}
+
+// pausedRun mints a run and parks it on a pending request.
+func pausedRun(t *testing.T, tbl *runTable, inv identity.Invoker, reqID string) (string, *pendingApproval) {
+	t.Helper()
+	id, err := tbl.mint(t.TempDir(), inv, func() {}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pendingApproval{requestID: reqID, subject: "dev/write", reason: "writes", resolve: make(chan decision, 1)}
+	if !tbl.pause(id, p, 4) {
+		t.Fatal("pause refused")
+	}
+	return id, p
+}
+
+// TestResolvePendingSucceedsExactlyOnce: with many concurrent resolvers for
+// one request, exactly one is accepted; a wrong request id never is; the run
+// is back to running and the winner's decision is on the channel.
+func TestResolvePendingSucceedsExactlyOnce(t *testing.T) {
+	tbl := newRunTable()
+	id, p := pausedRun(t, tbl, testInvoker, "req-1")
+	if tbl.resolvePending(id, "other", decision{mode: ModeResume}) || tbl.resolvePending("r-nope", "req-1", decision{mode: ModeResume}) {
+		t.Fatal("a non-matching resolve must be refused")
+	}
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if tbl.resolvePending(id, "req-1", decision{granted: true, mode: fmt.Sprintf("m%d", i)}) {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if accepted.Load() != 1 {
+		t.Fatalf("accepted = %d, want exactly 1", accepted.Load())
+	}
+	if st, _ := tbl.get(id); st.status != apiclient.StatusRunning || st.pending != nil {
+		t.Fatalf("after resolve: %q pending=%v", st.status, st.pending)
+	}
+	if d := <-p.resolve; !d.granted {
+		t.Fatalf("decision = %+v", d)
+	}
+	if tbl.resolvePending(id, "req-1", decision{}) {
+		t.Fatal("a second resolve of the same request must be refused")
+	}
+}
+
+// TestPauseVsResumeNeverDoubleResolves: a resume racing the timer (and a
+// cancel) — whoever the arbiter accepts is the one Pause reports, never both.
+func TestPauseVsResumeNeverDoubleResolves(t *testing.T) {
+	for i := range 200 {
+		tbl := newRunTable()
+		id, err := tbl.mint(t.TempDir(), testInvoker, func() {}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := servePause{runs: tbl, timeout: time.Duration(i%3) * time.Millisecond, maxPending: 4, logger: slog.New(slog.DiscardHandler)}
+		ctx, cancel := context.WithCancel(context.Background())
+		type out struct {
+			granted bool
+			mode    string
+		}
+		done := make(chan out, 1)
+		go func() {
+			g, m, _ := sp.Pause(ctx, id, "req", "dev/write", "writes")
+			done <- out{g, m}
+		}()
+		var resumed atomic.Bool
+		resumerDone := make(chan struct{})
+		go func() {
+			defer close(resumerDone)
+			for range 50 {
+				if tbl.resolvePending(id, "req", decision{granted: true, mode: ModeResume, approver: &testInvoker}) {
+					resumed.Store(true)
+					return
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+		}()
+		if i%2 == 0 {
+			cancel()
+		}
+		o := <-done
+		cancel()
+		// Pause returned, so the arbiter already accepted its resolver and
+		// every later resolve fails fast: join the resumer, then assert.
+		<-resumerDone
+		if resumed.Load() != (o.mode == ModeResume) || o.granted != (o.mode == ModeResume) {
+			t.Fatalf("iter %d: pause says %+v but resume accepted=%v", i, o, resumed.Load())
+		}
+	}
+}
+
+func TestPauseCapIsPerInvoker(t *testing.T) {
+	tbl := newRunTable()
+	pausedRun(t, tbl, testInvoker, "a")
+	other := identity.Invoker{Subject: "someone-else", Issuer: testInvoker.Issuer}
+	id, err := tbl.mint(t.TempDir(), other, func() {}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tbl.pause(id, &pendingApproval{requestID: "b", resolve: make(chan decision, 1)}, 1) {
+		t.Fatal("another invoker's pause must not count against this one's cap")
+	}
+	id2, _ := tbl.mint(t.TempDir(), testInvoker, func() {}, time.Now())
+	if tbl.pause(id2, &pendingApproval{requestID: "c", resolve: make(chan decision, 1)}, 1) {
+		t.Fatal("an invoker at its cap must be refused")
 	}
 }

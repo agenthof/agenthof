@@ -154,16 +154,19 @@ type Event struct {
 	// DecisionMode is set by approval_resolved: how it was resolved
 	// ("interactive", "pre_consented", "no_consent" when no consent was
 	// given, "declined" for an explicit no, "cancelled" when the prompt was
-	// interrupted or could not be read; "timeout" is reserved). Readers render an unknown value verbatim.
+	// interrupted or could not be read, "timeout" when a served ask's pause
+	// expired, "resume" when a person resolved it over the API). Readers render
+	// an unknown value verbatim.
 	DecisionMode string `json:"decision_mode,omitempty"`
 	// RequestID is set by approval_resolved: the ledger hash of the
 	// approval_requested record it resolves. Empty for a synchronous
 	// resolution that does not yet key on it.
 	RequestID string `json:"request_id,omitempty"`
 	// Approver is set by approval_resolved only when an identity actually
-	// decided (interactive, pre_consented, declined): the invoker identity
-	// that resolved the request (one of the three identities, Article II).
-	// It is absent on no_consent and cancelled, where nobody decided.
+	// decided (interactive, pre_consented, declined, resume): the invoker
+	// identity that resolved the request (one of the three identities,
+	// Article II). It is absent on no_consent, cancelled and timeout, where
+	// nobody decided.
 	Approver *identity.Invoker `json:"approver,omitempty"`
 	Binding  Binding           `json:"binding"`
 	Prev     string            `json:"prev"`
@@ -219,6 +222,14 @@ func (l *Log) Append(e Event) error {
 		return err
 	}
 	return l.c.Append(data)
+}
+
+// Head returns the chain hash of the last appended record (the genesis hash
+// before any append): a stable id for "the record just written".
+func (l *Log) Head() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.c.Prev()
 }
 
 func (l *Log) Close() error { return l.c.Close() }

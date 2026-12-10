@@ -48,6 +48,12 @@ type fakeHost struct {
 	prepErr     error
 	admitReason string
 	run         func(ctx context.Context, runID string, origin *engine.Origin) (engine.Result, error)
+	// ask stands in for Prepared.RunAsk; askCalls counts its invocations and
+	// admitted records the (role, workflow) every Admit saw.
+	ask      func(ctx context.Context, runID, prompt string, origin *engine.Origin, pause AskPause) (engine.Result, error)
+	askCalls atomic.Int32
+	mu       sync.Mutex
+	admitted [][2]string
 }
 
 func (h *fakeHost) Prepare(_ identity.Invoker, _ string) (Prepared, error) {
@@ -58,7 +64,10 @@ func (h *fakeHost) Prepare(_ identity.Invoker, _ string) (Prepared, error) {
 	return h, nil
 }
 
-func (h *fakeHost) Admit(_, _ string, _ identity.Invoker) (string, bool) {
+func (h *fakeHost) Admit(role, workflow string, _ identity.Invoker) (string, bool) {
+	h.mu.Lock()
+	h.admitted = append(h.admitted, [2]string{role, workflow})
+	h.mu.Unlock()
 	if h.admitReason != "" {
 		return h.admitReason, false
 	}
@@ -68,6 +77,14 @@ func (h *fakeHost) Admit(_, _ string, _ identity.Invoker) (string, bool) {
 func (h *fakeHost) Run(ctx context.Context, runID, _, _, _ string, _ identity.Invoker, origin *engine.Origin) (engine.Result, error) {
 	if h.run != nil {
 		return h.run(ctx, runID, origin)
+	}
+	return engine.Result{RunID: runID, Status: "succeeded"}, nil
+}
+
+func (h *fakeHost) RunAsk(ctx context.Context, runID, prompt string, _ identity.Invoker, origin *engine.Origin, pause AskPause) (engine.Result, error) {
+	h.askCalls.Add(1)
+	if h.ask != nil {
+		return h.ask(ctx, runID, prompt, origin, pause)
 	}
 	return engine.Result{RunID: runID, Status: "succeeded"}, nil
 }
@@ -190,14 +207,25 @@ func newTestServer(t *testing.T, host *fakeHost, auth Authenticator, maxRuns int
 // after New.
 func newTestServerWith(t *testing.T, host *fakeHost, auth Authenticator, maxRuns int, opts investigate.Options) *testServer {
 	t.Helper()
+	return newTestServerCfg(t, host, auth, maxRuns, opts, nil)
+}
+
+// newTestServerCfg is newTestServerWith with a hook to set further Config
+// fields (the pause bounds) before New.
+func newTestServerCfg(t *testing.T, host *fakeHost, auth Authenticator, maxRuns int, opts investigate.Options, mutate func(*Config)) *testServer {
+	t.Helper()
 	logDir := filepath.Join(t.TempDir(), "runs")
 	logs := &bytes.Buffer{}
 	cfgHost := &fakeConfigHost{}
-	srv, err := New(Config{
+	cfg := Config{
 		Auth: auth, Host: host, Config: cfgHost, LogDir: logDir, ControlLog: filepath.Join(filepath.Dir(logDir), "control.jsonl"),
 		Investigate:       opts,
 		MaxConcurrentRuns: maxRuns, ServerHost: "127.0.0.1:0", Logger: obs.New(logs, slog.LevelDebug, obs.FormatText),
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	srv, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

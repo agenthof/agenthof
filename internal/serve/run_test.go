@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/investigate"
+	"github.com/agenthof/agenthof/internal/ledger"
 )
 
 func mustRead(t *testing.T, resp *http.Response) []byte {
@@ -26,21 +29,71 @@ func mustRead(t *testing.T, resp *http.Response) []byte {
 
 var runReq = apiclient.RunRequest{Role: "se", Workflow: "fix-bug", Input: "x"}
 
-// waitStatus polls GET /v1/runs/{id} until it leaves running (or the test
-// deadline).
+// waitStatus polls GET /v1/runs/{id} until the run is over: neither running
+// nor paused (or the test deadline).
 func (ts *testServer) waitStatus(t *testing.T, id string) apiclient.RunStatus {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		_, body := ts.do(t, http.MethodGet, "/v1/runs/"+id, goodToken, nil)
 		st := decode[apiclient.RunStatus](t, body)
-		if st.Status != apiclient.StatusRunning {
+		if !apiclient.Active(st.Status) {
 			return st
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("run %s never left running", id)
 	return apiclient.RunStatus{}
+}
+
+// waitPaused polls GET /v1/runs/{id} until the run is approval_required.
+func (ts *testServer) waitPaused(t *testing.T, id string) apiclient.RunStatus {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, body := ts.do(t, http.MethodGet, "/v1/runs/"+id, goodToken, nil)
+		st := decode[apiclient.RunStatus](t, body)
+		if st.Status == apiclient.StatusApprovalRequired {
+			return st
+		}
+		if !apiclient.Active(st.Status) {
+			t.Fatalf("run %s ended without pausing: %+v", id, st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("run %s never paused", id)
+	return apiclient.RunStatus{}
+}
+
+// startPausingAsk POSTs /v1/ask against a host whose ask drives the consent
+// seam, and returns the run id.
+func (ts *testServer) startPausingAsk(t *testing.T) string {
+	t.Helper()
+	ts.host.ask = askRun(t, ts.logDir, true)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "update the doc"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	return acc.RunID
+}
+
+// consentEvents returns a run's approval_requested and approval_resolved.
+func consentEvents(t *testing.T, logDir, id string) (req, res engine.Event) {
+	t.Helper()
+	events, _, err := engine.ReadLog(logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		switch e.Type {
+		case "approval_requested":
+			req = e
+		case "approval_resolved":
+			res = e
+		}
+	}
+	return req, res
 }
 
 func TestStartRunIs202WithLocationAndFinishesSucceeded(t *testing.T) {
@@ -404,5 +457,294 @@ func TestStartRunUnknownPrepareErrorIs500AndUnrecorded(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(ts.logDir); len(entries) != 0 {
 		t.Fatalf("an unknown Prepare error records nothing: %v", entries)
+	}
+}
+
+// askRun is a fakeHost.ask that writes a real ask-shaped ledger under logDir:
+// workflow_started (origin stamped), a step window, and the terminal. consent,
+// when set, drives the pause seam the way the real orchestration does — an
+// approval_requested, the pause, then approval_resolved keyed on its hash.
+func askRun(t *testing.T, logDir string, consent bool) func(context.Context, string, string, *engine.Origin, AskPause) (engine.Result, error) {
+	return func(ctx context.Context, runID, _ string, origin *engine.Origin, pause AskPause) (engine.Result, error) {
+		log, err := engine.OpenLog(logDir, runID)
+		if err != nil {
+			return engine.Result{}, err
+		}
+		defer func() { _ = log.Close() }()
+		bind := engine.Binding{Invoker: testInvoker, Role: "orchestrator", Workflow: "ask", RunID: runID}
+		app := func(e engine.Event) {
+			e.Time = time.Now().UTC()
+			e.Binding = bind
+			if err := log.Append(e); err != nil {
+				t.Error(err)
+			}
+		}
+		app(engine.Event{Type: "workflow_started", Origin: origin, DoorAccounting: engine.DoorAccountingAdmission})
+		app(engine.Event{Type: "step_started", Step: "orchestrate", Agent: "orchestrator"})
+		status, reason := "succeeded", ""
+		if consent {
+			app(engine.Event{Type: "approval_requested", ConsentKind: "computed_risk", ConsentSubject: "dev/write"})
+			reqID := log.Head()
+			granted, mode, approver := pause.Pause(ctx, runID, reqID, "dev/write", "writes")
+			decision := "denied"
+			if granted {
+				decision = "granted"
+			}
+			app(engine.Event{Type: "approval_resolved", ConsentSubject: "dev/write", Decision: decision, DecisionMode: mode, Approver: approver, RequestID: reqID})
+			if !granted {
+				status, reason = "failed", "consent not given"
+			}
+		}
+		term := "step_succeeded"
+		if status != "succeeded" {
+			term = "step_failed"
+		}
+		zero := 0
+		app(engine.Event{Type: term, Step: "orchestrate", DoorCalls: &zero})
+		app(engine.Event{Type: "workflow_finished", Status: status, Reason: reason})
+		return engine.Result{RunID: runID, Status: status}, nil
+	}
+}
+
+func eventTypes(events []engine.Event) []string {
+	var out []string
+	for _, e := range events {
+		out = append(out, e.Type)
+	}
+	return out
+}
+
+func TestPostAskGroundedRunsToSucceeded(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServer(t, host, fakeAuth{}, 2)
+	host.ask = askRun(t, ts.logDir, false)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "what is our refund policy"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusAccepted || acc.Status != apiclient.StatusRunning || !runIDPattern.MatchString(acc.RunID) {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/v1/runs/"+acc.RunID {
+		t.Fatalf("Location = %q", loc)
+	}
+	if st := ts.waitStatus(t, acc.RunID); st.Status != "succeeded" || st.Finished == nil {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Type == "approval_requested" {
+			t.Fatalf("grounded pick must not ask for consent: %v", eventTypes(events))
+		}
+	}
+	if o := events[0].Origin; o == nil || o.Via != "api" || o.ServerHost != "127.0.0.1:0" {
+		t.Fatalf("workflow_started origin = %+v", o)
+	}
+	if got := host.admitted; len(got) != 1 || got[0] != [2]string{"orchestrator", "ask"} {
+		t.Fatalf("admitted = %v, want the orchestrator's own role/workflow", got)
+	}
+}
+
+func TestPostAskUnadmittedRefused(t *testing.T) {
+	reason := `role "orchestrator" requires membership in one of its allowed groups (finance)`
+	host := &fakeHost{admitReason: reason}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "hi"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusForbidden || acc.Status != apiclient.StatusRefused || acc.Reason != reason {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil || len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != reason {
+		t.Fatalf("events=%+v err=%v", events, err)
+	}
+	if b := events[0].Binding; b.Role != "orchestrator" || b.Workflow != "ask" {
+		t.Fatalf("binding = %+v", b)
+	}
+	if o := events[0].Origin; o == nil || o.Via != "api" {
+		t.Fatalf("origin = %+v", o)
+	}
+	if host.askCalls.Load() != 0 {
+		t.Fatal("a refused ask must not run")
+	}
+	if entries, _ := os.ReadDir(ts.logDir); len(entries) != 1 {
+		t.Fatalf("only the refusal may be on disk: %v", entries)
+	}
+}
+
+func TestPostAskBadBodies(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	for name, body := range map[string]any{"empty prompt": map[string]string{"prompt": ""}, "malformed": "not-an-object"} {
+		resp, _ := ts.do(t, http.MethodPost, "/v1/ask", goodToken, body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, resp.StatusCode)
+		}
+	}
+	if host.prepared.Load() != 0 || host.askCalls.Load() != 0 {
+		t.Fatal("a bad body must not prepare or run")
+	}
+}
+
+// shortApproval sets a short pause timeout (and optionally the cap).
+func shortApproval(timeout time.Duration, maxPending int) func(*Config) {
+	return func(c *Config) { c.ApprovalTimeout, c.MaxPendingPerInvoker = timeout, maxPending }
+}
+
+func TestPauseSurfacesPendingThenTimeoutDenies(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, fakeAuth{}, 1, investigate.Options{}, shortApproval(400*time.Millisecond, 0))
+	id := ts.startPausingAsk(t)
+	paused := ts.waitPaused(t, id)
+	p := paused.Pending
+	if p == nil || p.Subject != "dev/write" || p.Reason != "writes" || p.RequestID == "" {
+		t.Fatalf("pending = %+v", p)
+	}
+	if st := ts.waitStatus(t, id); st.Status != "failed" || st.Pending != nil {
+		t.Fatalf("%+v", st)
+	}
+	req, res := consentEvents(t, ts.logDir, id)
+	if req.Type == "" || res.Type == "" {
+		t.Fatal("want approval_requested then approval_resolved")
+	}
+	if res.Decision != "denied" || res.DecisionMode != ModeTimeout || res.Approver != nil || res.RequestID != p.RequestID {
+		t.Fatalf("approval_resolved = %+v (pending request %s)", res, p.RequestID)
+	}
+}
+
+// TestCancelReachesPausedRun: cancelling a run parked on an approval is
+// accepted (the run is active), the pause resolves itself as a recorded
+// cancelled denial, and the run's own terminal follows — both in the ledger.
+func TestCancelReachesPausedRun(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, fakeAuth{}, 1, investigate.Options{}, shortApproval(time.Minute, 0))
+	id := ts.startPausingAsk(t)
+	pending := ts.waitPaused(t, id).Pending
+
+	// A paused run is in flight: its unterminated ledger and torn tail are
+	// in_flight, not damage.
+	if got := ts.srv.completenessOf(id, completeness.Report{Verdict: completeness.Unterminated}); got != apiclient.CompletenessInFlight {
+		t.Fatalf("completenessOf(paused) = %q", got)
+	}
+	if got, _ := ts.srv.integrityOf(id, &ledger.TornError{}); got != apiclient.IntegrityInFlight {
+		t.Fatalf("integrityOf(paused) = %q", got)
+	}
+
+	resp, body := ts.do(t, http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel of a paused run = %d (%s), want 202", resp.StatusCode, body)
+	}
+	if st := ts.waitStatus(t, id); st.Status != "failed" {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.Approver != nil || res.RequestID != pending.RequestID {
+		t.Fatalf("approval_resolved = %+v (pending request %s)", res, pending.RequestID)
+	}
+	assertResolvedBeforeTerminal(t, events)
+}
+
+// assertResolvedBeforeTerminal: approval_resolved is recorded, and before the
+// run's own workflow_finished, which is the last event.
+func assertResolvedBeforeTerminal(t *testing.T, events []engine.Event) {
+	t.Helper()
+	resolved, finished := -1, -1
+	for i, e := range events {
+		switch e.Type {
+		case "approval_resolved":
+			resolved = i
+		case "workflow_finished":
+			finished = i
+		}
+	}
+	if resolved < 0 || finished != len(events)-1 || resolved > finished {
+		t.Fatalf("want approval_resolved before the final workflow_finished: %v", eventTypes(events))
+	}
+}
+
+// TestShutdownDuringPauseRecordsCancelledDenial: draining the server cancels
+// the run's context, which resolves a parked request as a cancelled denial
+// (the same branch as an API cancel), then the run's terminal follows.
+func TestShutdownDuringPauseRecordsCancelledDenial(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, fakeAuth{}, 1, investigate.Options{}, shortApproval(time.Minute, 0))
+	id := ts.startPausingAsk(t)
+	pending := ts.waitPaused(t, id).Pending
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ts.srv.Shutdown(sctx); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.RequestID != pending.RequestID {
+		t.Fatalf("approval_resolved = %+v", res)
+	}
+	assertResolvedBeforeTerminal(t, events)
+}
+
+func TestNegativePauseBoundsAreRefused(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"timeout": func(c *Config) { c.ApprovalTimeout = -time.Second },
+		"cap":     func(c *Config) { c.MaxPendingPerInvoker = -1 },
+	} {
+		cfg := Config{Auth: fakeAuth{}, Host: &fakeHost{}, Config: &fakeConfigHost{}, LogDir: t.TempDir(), MaxConcurrentRuns: 1}
+		mutate(&cfg)
+		if _, err := New(cfg); err == nil {
+			t.Errorf("%s: a negative bound must fail New", name)
+		}
+	}
+}
+
+// TestPendingCapDenies: an invoker already holding the cap of paused runs
+// gets a recorded denial for the next one, with no pause — and the ledger
+// pairs the request with its resolution (nothing dangling).
+func TestPendingCapDenies(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, fakeAuth{}, 3, investigate.Options{}, shortApproval(time.Minute, 1))
+	first := ts.startPausingAsk(t)
+	ts.waitPaused(t, first)
+
+	second := ts.startPausingAsk(t)
+	st := ts.waitStatus(t, second)
+	if st.Status != "failed" {
+		t.Fatalf("second = %+v", st)
+	}
+	req, res := consentEvents(t, ts.logDir, second)
+	if req.Type == "" || res.Decision != "denied" || res.DecisionMode != ModeNoConsent || res.RequestID == "" {
+		t.Fatalf("second: req=%+v res=%+v", req, res)
+	}
+	// The first is still parked.
+	if got, _ := ts.srv.runs.get(first); got.status != apiclient.StatusApprovalRequired {
+		t.Fatalf("first = %q, want still paused", got.status)
+	}
+	ts.do(t, http.MethodPost, "/v1/runs/"+first+"/cancel", goodToken, nil)
+	ts.waitStatus(t, first)
+}
+
+// TestServedAskCompletenessComplete: a served ask that paused and resolved
+// still reads complete, the approval events counted as non-door records.
+func TestServedAskCompletenessComplete(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, fakeAuth{}, 1, investigate.Options{}, shortApproval(100*time.Millisecond, 0))
+	id := ts.startPausingAsk(t)
+	ts.waitStatus(t, id)
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req, res := consentEvents(t, ts.logDir, id); req.Type == "" || res.DecisionMode != ModeTimeout {
+		t.Fatalf("the run must have paused and resolved: %v", eventTypes(events))
+	}
+	if rep := completeness.Check(events); rep.Verdict != completeness.Complete || rep.DoorCalls != 0 {
+		t.Fatalf("completeness = %+v over %v", rep, eventTypes(events))
 	}
 }

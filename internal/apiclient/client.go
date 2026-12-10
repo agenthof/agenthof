@@ -164,14 +164,14 @@ func (c *Client) GetRun(ctx context.Context, id string) (RunStatus, error) {
 	return st, nil
 }
 
-// WaitRun polls GetRun every interval until the run is no longer running.
+// WaitRun polls GetRun every interval until the run is no longer active (running or awaiting approval).
 func (c *Client) WaitRun(ctx context.Context, id string, every time.Duration) (RunStatus, error) {
 	for {
 		st, err := c.GetRun(ctx, id)
 		if err != nil {
 			return RunStatus{}, err
 		}
-		if st.Status != StatusRunning {
+		if !Active(st.Status) {
 			return st, nil
 		}
 		select {

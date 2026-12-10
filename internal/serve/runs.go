@@ -13,12 +13,14 @@ import (
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
 )
 
 // runState is one hosted run as the table knows it. status is
 // apiclient.StatusRunning until the goroutine finishes, then the engine's
-// Result.Status.
+// Result.Status; while a consent request is outstanding it is
+// apiclient.StatusApprovalRequired and pending holds the request.
 type runState struct {
 	id       string
 	status   string
@@ -27,7 +29,37 @@ type runState struct {
 	finished time.Time
 	result   engine.Result
 	cancel   context.CancelFunc
+	// invoker is who started the run (the verified identity at POST); the
+	// per-invoker cap on paused runs is counted against it.
+	invoker identity.Invoker
+	pending *pendingApproval
 }
+
+// pendingApproval is the one outstanding consent request of a paused run.
+// resolve is buffered(1): the arbiter sends the decision under the table
+// lock and must never block on a receiver that has already left.
+type pendingApproval struct {
+	requestID, subject, reason string
+	resolve                    chan decision
+}
+
+// decision is how a consent request was resolved. approver is set only when
+// an identity actually decided (a resume), never for a timeout or a cancel.
+type decision struct {
+	granted  bool
+	mode     string
+	approver *identity.Invoker
+}
+
+// Decision modes the serve side records on approval_resolved.
+const (
+	ModeResume    = "resume"
+	ModeTimeout   = "timeout"
+	ModeCancelled = "cancelled"
+	// ModeNoConsent is a recorded denial no identity decided and no timer
+	// fired: nobody was there to ask (the per-invoker cap).
+	ModeNoConsent = "no_consent"
+)
 
 func (st runState) wire() apiclient.RunStatus {
 	out := apiclient.RunStatus{RunID: st.id, Status: st.status, Reason: st.reason, Started: st.started}
@@ -37,6 +69,9 @@ func (st runState) wire() apiclient.RunStatus {
 	}
 	if st.status == "succeeded" {
 		out.OutputSHA, out.OutputPreview = st.result.OutputSHA, st.result.OutputPreview
+	}
+	if st.status == apiclient.StatusApprovalRequired && st.pending != nil {
+		out.Pending = &apiclient.PendingApproval{Subject: st.pending.subject, Reason: st.pending.reason, RequestID: st.pending.requestID}
 	}
 	return out
 }
@@ -55,7 +90,7 @@ func newRunTable() *runTable { return &runTable{m: map[string]*runState{}} }
 // or already on disk under logDir is skipped; the on-disk check is a cheap
 // pre-check — the exclusive create inside the engine is what closes the
 // cross-process race, and a loss there surfaces as the run's outcome.
-func (t *runTable) mint(logDir string, cancel context.CancelFunc, now time.Time) (string, error) {
+func (t *runTable) mint(logDir string, inv identity.Invoker, cancel context.CancelFunc, now time.Time) (string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for range 3 {
@@ -63,7 +98,7 @@ func (t *runTable) mint(logDir string, cancel context.CancelFunc, now time.Time)
 		if !t.fresh(logDir, id) {
 			continue
 		}
-		t.m[id] = &runState{id: id, status: apiclient.StatusRunning, started: now, cancel: cancel}
+		t.m[id] = &runState{id: id, status: apiclient.StatusRunning, started: now, cancel: cancel, invoker: inv}
 		return id, nil
 	}
 	return "", errors.New("could not mint a fresh run id")
@@ -94,11 +129,62 @@ func (t *runTable) finish(id string, res engine.Result, reason string, now time.
 	defer t.mu.Unlock()
 	if st, ok := t.m[id]; ok {
 		st.status, st.reason, st.result, st.finished = res.Status, reason, res, now
+		if st.pending != nil {
+			// Defensive: a waiter still parked on this request must get an
+			// answer, never block. The channel is buffered(1) and, with the
+			// request still pending, empty, so this send cannot block.
+			st.pending.resolve <- decision{mode: ModeCancelled}
+			st.pending = nil
+		}
 	}
 }
 
-// cancelRun cancels a running run's context. It reports whether the run is
-// hosted here and whether it was still running.
+// pause is the arbiter's entry: it parks run id on p (status
+// approval_required) unless the run's invoker already has maxPending paused runs,
+// in which case it reports false and the caller records a denial without
+// pausing. A run that is not running (finished, unknown, or already paused)
+// is never paused.
+func (t *runTable) pause(id string, p *pendingApproval, maxPending int) (ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, found := t.m[id]
+	if !found || st.status != apiclient.StatusRunning {
+		return false
+	}
+	paused := 0
+	for _, o := range t.m {
+		if o.status == apiclient.StatusApprovalRequired && o.invoker.Subject == st.invoker.Subject && o.invoker.Issuer == st.invoker.Issuer {
+			paused++
+		}
+	}
+	if paused >= maxPending {
+		return false
+	}
+	st.status, st.pending = apiclient.StatusApprovalRequired, p
+	return true
+}
+
+// resolvePending is the arbiter's only consumer: resume, the timer and a
+// cancel all go through it, under the table lock. It succeeds exactly once
+// for a matching run id and request id — sending d on the buffered channel,
+// clearing the request and returning the run to running — and reports false
+// for every later or non-matching call, so two resolvers can never both win.
+func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, found := t.m[id]
+	if !found || st.status != apiclient.StatusApprovalRequired || st.pending == nil || st.pending.requestID != requestID {
+		return false
+	}
+	st.pending.resolve <- d // buffered(1) and sent at most once: never blocks
+	st.pending = nil
+	st.status = apiclient.StatusRunning
+	return true
+}
+
+// cancelRun cancels an active run's context (running, or paused on an
+// approval: the pause sees the cancellation and resolves itself). It reports
+// whether the run is hosted here and whether it was still active.
 func (t *runTable) cancelRun(id string) (st runState, found, running bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -106,7 +192,7 @@ func (t *runTable) cancelRun(id string) (st runState, found, running bool) {
 	if !ok {
 		return runState{}, false, false
 	}
-	if p.status != apiclient.StatusRunning {
+	if !apiclient.Active(p.status) {
 		return *p, true, false
 	}
 	p.cancel()

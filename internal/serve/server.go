@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/engine"
@@ -55,6 +56,59 @@ type Prepared interface {
 	// Run executes the run under runID with origin stamped, blocking until
 	// it is over. ctx is the run's context: cancel it to cancel the run.
 	Run(ctx context.Context, runID, role, workflow, input string, inv identity.Invoker, origin *engine.Origin) (engine.Result, error)
+	// RunAsk runs the ask orchestration (classify, then dispatch the pick)
+	// under runID with origin stamped, blocking until it is over. A pick that
+	// needs consent is decided by pause. ctx is the run's context.
+	RunAsk(ctx context.Context, runID, prompt string, inv identity.Invoker, origin *engine.Origin, pause AskPause) (engine.Result, error)
+}
+
+// AskPause is the seam a consent-gated ask pick waits on. Pause blocks until
+// the request is resolved (a resume, a timeout or a cancel) and returns the
+// decision; mode is the ledger's decision mode and approver is set only when
+// an identity actually decided. It carries primitives only so the host's
+// orchestration does not depend on serve's run bookkeeping.
+type AskPause interface {
+	Pause(ctx context.Context, runID, requestID, subject, reason string) (granted bool, mode string, approver *identity.Invoker)
+}
+
+// servePause is the real AskPause: it parks the run on the table's arbiter
+// and waits for a resume, the timeout or a cancel — whichever the arbiter
+// accepts first. All three resolve through runTable.resolvePending, so a
+// resume racing the timer (or a cancel) can never resolve one request twice:
+// a loser reads the winner's decision off the buffered channel instead of
+// inventing its own.
+type servePause struct {
+	runs       *runTable
+	timeout    time.Duration
+	maxPending int
+	logger     *slog.Logger
+}
+
+func (sp servePause) Pause(ctx context.Context, runID, requestID, subject, reason string) (bool, string, *identity.Invoker) {
+	p := &pendingApproval{requestID: requestID, subject: subject, reason: reason, resolve: make(chan decision, 1)}
+	if !sp.runs.pause(runID, p, sp.maxPending) {
+		sp.logger.Warn("approval not paused; recorded as denied", "run", runID, "subject", subject)
+		return false, ModeNoConsent, nil
+	}
+	sp.logger.Info("run paused for approval", "run", runID, "subject", subject)
+	timer := time.NewTimer(sp.timeout)
+	defer timer.Stop()
+	select {
+	case d := <-p.resolve:
+		return d.granted, d.mode, d.approver
+	case <-timer.C:
+		if sp.runs.resolvePending(runID, requestID, decision{mode: ModeTimeout}) {
+			return false, ModeTimeout, nil
+		}
+	case <-ctx.Done():
+		if sp.runs.resolvePending(runID, requestID, decision{mode: ModeCancelled}) {
+			return false, ModeCancelled, nil
+		}
+	}
+	// Lost the claim: another resolver (a resume, or the run finishing) won
+	// and its decision is on the buffered channel.
+	d := <-p.resolve
+	return d.granted, d.mode, d.approver
 }
 
 // ConfigHost is what serve needs to apply, and to read for distribution, a
@@ -142,7 +196,25 @@ type Config struct {
 	// Origin.ServerHost on every run it starts.
 	ServerHost string
 	Logger     *slog.Logger
+	// ApprovalTimeout bounds how long a paused ask waits for a decision
+	// before it is recorded as denied (mode "timeout"); zero means
+	// DefaultApprovalTimeout. Stated limit: the default assumes the
+	// invoker's token lifetime exceeds it — the token's own expiry is not
+	// yet plumbed into the pause (reserved).
+	ApprovalTimeout time.Duration
+	// MaxPendingPerInvoker caps how many paused runs one invoker may hold at
+	// once; a request beyond it is a recorded denial with no pause. Zero
+	// means DefaultMaxPendingPerInvoker. A paused run keeps its
+	// MaxConcurrentRuns slot for up to ApprovalTimeout, so this cap bounds
+	// the slots one invoker can park only when it is below MaxConcurrentRuns.
+	MaxPendingPerInvoker int
 }
+
+// Defaults for the pause bounds in Config.
+const (
+	DefaultApprovalTimeout      = 5 * time.Minute
+	DefaultMaxPendingPerInvoker = 4
+)
 
 // Server is the API over one log directory and one control ledger.
 type Server struct {
@@ -179,6 +251,15 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxConcurrentRuns <= 0 {
 		return nil, errors.New("serve: MaxConcurrentRuns must be positive; there is no unbounded default")
 	}
+	if cfg.ApprovalTimeout < 0 || cfg.MaxPendingPerInvoker < 0 {
+		return nil, errors.New("serve: ApprovalTimeout and MaxPendingPerInvoker must not be negative (zero means the default)")
+	}
+	if cfg.ApprovalTimeout == 0 {
+		cfg.ApprovalTimeout = DefaultApprovalTimeout
+	}
+	if cfg.MaxPendingPerInvoker == 0 {
+		cfg.MaxPendingPerInvoker = DefaultMaxPendingPerInvoker
+	}
 	base, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, logger: obs.OrDiscard(cfg.Logger), base: base, cancel: cancel,
@@ -191,11 +272,13 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.healthz)
 	s.mux.HandleFunc("POST /v1/runs", s.authed(s.startRun))
+	s.mux.HandleFunc("POST /v1/ask", s.authed(s.startAsk))
 	s.mux.HandleFunc("GET /v1/runs", s.authed(s.listRuns))
 	s.mux.HandleFunc("GET /v1/runs/{id}", s.authed(s.getRun))
 	s.mux.HandleFunc("GET /v1/runs/{id}/events", s.authed(s.getEvents))
 	s.mux.HandleFunc("GET /v1/runs/{id}/audit", s.authed(s.getAudit))
 	s.mux.HandleFunc("POST /v1/runs/{id}/cancel", s.authed(s.cancelRun))
+	s.mux.HandleFunc("POST /v1/runs/{id}/resume", s.authed(s.resumeRun))
 	s.mux.HandleFunc("GET /v1/investigate", s.authed(s.investigate))
 	s.mux.HandleFunc("POST /v1/config/apply", s.authed(s.applyConfig))
 	s.mux.HandleFunc("GET /v1/config", s.authed(s.getConfig))

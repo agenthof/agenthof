@@ -135,3 +135,16 @@ func TestConfigSnapshotSignatureKeysArePinned(t *testing.T) {
 		t.Fatal("the 503 body is a wire constant")
 	}
 }
+
+func TestActivePredicate(t *testing.T) {
+	for _, st := range []string{StatusRunning, StatusApprovalRequired} {
+		if !Active(st) {
+			t.Errorf("Active(%q) = false", st)
+		}
+	}
+	for _, st := range []string{"succeeded", "failed", "cancelled", StatusIncomplete, StatusRefused, ""} {
+		if Active(st) {
+			t.Errorf("Active(%q) = true", st)
+		}
+	}
+}
