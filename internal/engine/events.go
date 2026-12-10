@@ -163,9 +163,10 @@ type Event struct {
 	// resolution that does not yet key on it.
 	RequestID string `json:"request_id,omitempty"`
 	// Approver is set by approval_resolved only when an identity actually
-	// decided (interactive, pre_consented, declined): the invoker identity
-	// that resolved the request (one of the three identities, Article II).
-	// It is absent on no_consent and cancelled, where nobody decided.
+	// decided (interactive, pre_consented, declined, resume): the invoker
+	// identity that resolved the request (one of the three identities,
+	// Article II). It is absent on no_consent, cancelled and timeout, where
+	// nobody decided.
 	Approver *identity.Invoker `json:"approver,omitempty"`
 	Binding  Binding           `json:"binding"`
 	Prev     string            `json:"prev"`

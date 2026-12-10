@@ -105,8 +105,8 @@ func (sp servePause) Pause(ctx context.Context, runID, requestID, subject, reaso
 			return false, ModeCancelled, nil
 		}
 	}
-	// Lost the claim: a resume already won and its decision is on the
-	// buffered channel.
+	// Lost the claim: another resolver (a resume, or the run finishing) won
+	// and its decision is on the buffered channel.
 	d := <-p.resolve
 	return d.granted, d.mode, d.approver
 }

@@ -588,8 +588,8 @@ func TestPostAskBadBodies(t *testing.T) {
 }
 
 // shortApproval sets a short pause timeout (and optionally the cap).
-func shortApproval(timeout time.Duration, cap int) func(*Config) {
-	return func(c *Config) { c.ApprovalTimeout, c.MaxPendingPerInvoker = timeout, cap }
+func shortApproval(timeout time.Duration, maxPending int) func(*Config) {
+	return func(c *Config) { c.ApprovalTimeout, c.MaxPendingPerInvoker = timeout, maxPending }
 }
 
 func TestPauseSurfacesPendingThenTimeoutDenies(t *testing.T) {

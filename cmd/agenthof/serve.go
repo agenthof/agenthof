@@ -308,15 +308,15 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 	d := p.deps
 	orch, ok := d.reg.Agent(orchestratorAgent)
 	if !ok {
-		return engine.Result{}, fmt.Errorf("the installed configuration has no %q agent", orchestratorAgent)
+		return engine.Result{RunID: runID, Status: "failed"}, fmt.Errorf("the installed configuration has no %q agent", orchestratorAgent)
 	}
 	menu := projectMenu(orch, d.reg)
 	if len(menu) == 0 {
-		return engine.Result{}, fmt.Errorf("the %q agent's may_spawn lists no workflow to route to", orchestratorAgent)
+		return engine.Result{RunID: runID, Status: "failed"}, fmt.Errorf("the %q agent's may_spawn lists no workflow to route to", orchestratorAgent)
 	}
 	store, err := artifact.NewStore(d.artifactDir)
 	if err != nil {
-		return engine.Result{}, err
+		return engine.Result{RunID: runID, Status: "failed"}, err
 	}
 	// deps is this run's alone (one Prepare per POST): the origin set here
 	// reaches every leaf the orchestrator spawns through options().
@@ -324,7 +324,7 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 	bind := engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: runID}
 	log, err := engine.OpenLog(d.logDir, runID)
 	if err != nil {
-		return engine.Result{}, err
+		return engine.Result{RunID: runID, Status: "failed"}, err
 	}
 	defer func() { _ = log.Close() }()
 	gw := rungateway.New(d.cfg.Gateway, ".", d.broker, d.logger, d.subjectToken).WithSpawner(d)
@@ -338,13 +338,25 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 		reg: d.reg, gw: gw, orch: orch, configHash: d.configHash, store: store, log: log, bind: bind,
 		prompt: prompt, resolver: servePauseResolver{runID: runID, pause: pause}, origin: origin,
 		menu: menu, admitted: admittedMenu(d.reg, menu, inv),
-		out: io.Discard, msg: io.Discard, in: strings.NewReader(""),
+		out: io.Discard, msg: logWriter{logger: d.logger, runID: runID}, in: strings.NewReader(""),
 		logger: d.logger, served: &served,
 	})
-	if status != "succeeded" && ctx.Err() != nil {
-		status = "cancelled"
-	}
 	return engine.Result{RunID: runID, Status: status}, nil
+}
+
+// logWriter routes an ask run's progress and failure lines (classification and
+// spawn errors) to the run's logger, so a served run's failures are
+// observable server-side instead of dropped.
+type logWriter struct {
+	logger *slog.Logger
+	runID  string
+}
+
+func (w logWriter) Write(b []byte) (int, error) {
+	if line := strings.TrimSpace(string(b)); line != "" {
+		w.logger.Info("ask", "run", w.runID, "msg", line)
+	}
+	return len(b), nil
 }
 
 // servePauseResolver decides a consent request by handing it to the run's

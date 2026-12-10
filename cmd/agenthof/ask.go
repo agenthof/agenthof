@@ -405,8 +405,9 @@ func runAsk(ctx context.Context, a askAssembly) (status, reason string, code int
 
 // orchestration is the ask run's own-ledger orchestration: the gateway and
 // binding it spawns through, the offered and admitted menus, the artifact
-// store, the open run log, and the streams. It is the testable core of cmdAsk
-// — everything from the first ledger event through the run's terminal — so the
+// store, the open run log, and the streams. It is the ask run's core, reached
+// through runAsk (and runOrchestrationStatus) by both cmdAsk and serve —
+// everything from the first ledger event through the run's terminal — so the
 // ledger shape and its completeness are exercised without disk configuration.
 type orchestration struct {
 	gw          *rungateway.Gateway
@@ -779,6 +780,12 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			subject += " via " + d.role + "/" + d.workflow
 		}
 		p.appendEvent(engine.Event{Type: "approval_requested", ConsentKind: "computed_risk", ConsentSubject: subject, Reason: string(d.reason)})
+		// A request that could not be recorded cannot be answered either, and
+		// a served resolver would otherwise pause on a request id that is the
+		// previous record's hash: fail closed before any resolver runs.
+		if p.ledgerFailed != nil && p.ledgerFailed() {
+			return "failed", "run ledger write failed", 1
+		}
 		// The resolver only decides; dispatchPick stays the sole appender of
 		// both consent events, so the request and its answer are on the ledger
 		// either way, before the leaf is spawned (or not).
