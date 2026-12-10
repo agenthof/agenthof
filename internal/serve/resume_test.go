@@ -1,7 +1,9 @@
 package serve
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -15,7 +17,11 @@ import (
 	"github.com/agenthof/agenthof/internal/investigate"
 )
 
-const otherToken = "other-token-0123456789"
+const (
+	otherToken = "other-token-0123456789"
+	// otherIssuerToken is the run invoker's Subject under a DIFFERENT issuer.
+	otherIssuerToken = "other-issuer-token-0123456789"
+)
 
 var otherInvoker = identity.Invoker{Subject: "eve@example.com", Issuer: testInvoker.Issuer, Method: "oidc"}
 
@@ -29,6 +35,8 @@ func (twoUserAuth) Authenticate(_ context.Context, raw string) (identity.Invoker
 		return testInvoker, nil
 	case otherToken:
 		return otherInvoker, nil
+	case otherIssuerToken:
+		return identity.Invoker{Subject: testInvoker.Subject, Issuer: "https://other-idp.test", Method: "oidc"}, nil
 	}
 	return identity.Invoker{}, errors.New("bad token")
 }
@@ -42,6 +50,26 @@ func (ts *testServer) resume(t *testing.T, id, token string, b any) int {
 	t.Helper()
 	resp, _ := ts.do(t, http.MethodPost, "/v1/runs/"+id+"/resume", token, b)
 	return resp.StatusCode
+}
+
+// resumeErr is resume for use off the test goroutine: it never calls t.Fatal,
+// returning the transport error for the main goroutine to assert on.
+func (ts *testServer) resumeErr(id, token string, b any) (int, error) {
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequest(http.MethodPost, ts.http.URL+"/v1/runs/"+id+"/resume", bytes.NewReader(raw))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
 }
 
 func newResumeServer(t *testing.T, timeout time.Duration) *testServer {
@@ -109,20 +137,49 @@ func TestResumeWrongIdentity403NoWrite(t *testing.T) {
 	ts.waitStatus(t, id)
 }
 
+// TestResumeSameSubjectOtherIssuer403NoWrite pins the Issuer half of the
+// identity check: the run invoker's Subject under another issuer is a
+// different identity.
+func TestResumeSameSubjectOtherIssuer403NoWrite(t *testing.T) {
+	ts := newResumeServer(t, time.Minute)
+	id := ts.startPausingAsk(t)
+	p := ts.waitPaused(t, id).Pending
+	if code := ts.resume(t, id, otherIssuerToken, resumeBody{p.RequestID, "grant"}); code != http.StatusForbidden {
+		t.Fatalf("same subject, other issuer = %d, want 403", code)
+	}
+	if !strings.Contains(ts.logs.String(), "resume refused") {
+		t.Fatalf("want an operational-log line:\n%s", ts.logs.String())
+	}
+	if st := ts.waitPaused(t, id); st.Pending == nil || st.Pending.RequestID != p.RequestID {
+		t.Fatalf("a refused resume must leave the run paused: %+v", st)
+	}
+	if _, res := consentEvents(t, ts.logDir, id); res.Type != "" {
+		t.Fatalf("a refused resume must write nothing: %+v", res)
+	}
+	if code := ts.resume(t, id, goodToken, resumeBody{p.RequestID, "deny"}); code != http.StatusAccepted {
+		t.Fatalf("invoker resume = %d", code)
+	}
+	ts.waitStatus(t, id)
+}
+
 func TestResumeExactlyOnce(t *testing.T) {
 	ts := newResumeServer(t, time.Minute)
 	id := ts.startPausingAsk(t)
 	p := ts.waitPaused(t, id).Pending
 	codes := make([]int, 2)
+	errs := make([]error, 2)
 	var wg sync.WaitGroup
 	for i := range codes {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			codes[i] = ts.resume(t, id, goodToken, resumeBody{p.RequestID, "grant"})
+			codes[i], errs[i] = ts.resumeErr(id, goodToken, resumeBody{p.RequestID, "grant"})
 		}()
 	}
 	wg.Wait()
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("transport errors: %v, %v", errs[0], errs[1])
+	}
 	if codes[0]+codes[1] != 202+409 || codes[0] == codes[1] {
 		t.Fatalf("codes = %v, want one 202 and one 409", codes)
 	}
