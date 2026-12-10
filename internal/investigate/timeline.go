@@ -317,7 +317,7 @@ func matches(r Record, f Filter) bool {
 	if f.Until != nil && !r.Time.Before(*f.Until) {
 		return false
 	}
-	if f.Invoker != "" && r.Invoker.Subject != f.Invoker {
+	if f.Invoker != "" && r.Invoker.Subject != f.Invoker && r.Invoker.Email != f.Invoker {
 		return false
 	}
 	if f.Agent != "" && r.Agent != f.Agent {

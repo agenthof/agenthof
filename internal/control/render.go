@@ -321,9 +321,9 @@ func RenderView(v View, verr error) string {
 		// An API-recorded action names its way in beside the method; a CLI
 		// record (no origin) renders exactly as before. The remote address
 		// and user agent stay in the record for raw readers, not here.
-		who := fmt.Sprintf("%s (%s)", rec.Invoker.Subject, rec.Invoker.Method)
+		who := fmt.Sprintf("%s (%s)", rec.Invoker.Display(), rec.Invoker.Method)
 		if rec.Origin != nil {
-			who = fmt.Sprintf("%s (%s, via %s)", rec.Invoker.Subject, rec.Invoker.Method, rec.Origin.Via)
+			who = fmt.Sprintf("%s (%s, via %s)", rec.Invoker.Display(), rec.Invoker.Method, rec.Origin.Via)
 		}
 		// A record with a detail renders it after the label, for any action:
 		// the renderer does not know which actions set it.

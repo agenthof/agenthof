@@ -38,7 +38,7 @@ grep '"method":"oidc"' logs/$RUNID.jsonl
 # config-join line included
 exec agenthof audit $RUNID --log-dir logs --control-log control.jsonl
 stdout 'status: succeeded'
-stdout 'invoked by u-123 \(oidc'
+stdout 'invoked by dana@example.com \(oidc'
 stdout 'ledger integrity: verified'
 cp stdout local-audit.txt
 exec agenthof audit $RUNID --server $SERVER

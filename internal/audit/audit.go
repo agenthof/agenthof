@@ -72,7 +72,7 @@ func Render(events []engine.Event, head ledger.Head, verr error, comp completene
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "run %s — %s (role %s)\n", b.RunID, b.Workflow, b.Role)
-	fmt.Fprintf(&sb, "invoked by %s (%s, issuer %s)\n", b.Invoker.Subject, b.Invoker.Method, b.Invoker.Issuer)
+	fmt.Fprintf(&sb, "invoked by %s (%s, issuer %s)\n", b.Invoker.Display(), b.Invoker.Method, b.Invoker.Issuer)
 	fmt.Fprintf(&sb, "status: %s\n", status)
 	sb.WriteString(refusalHeadline(events))
 	sb.WriteString(integrityLine(head, verr))

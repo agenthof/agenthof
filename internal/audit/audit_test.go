@@ -761,3 +761,21 @@ func TestRenderConsent(t *testing.T) {
 		}
 	}
 }
+
+// An OIDC invoker (Subject = opaque sub, Email = verified email) renders as
+// the email; one without an email falls back to the subject.
+func TestRenderInvokerPrefersEmail(t *testing.T) {
+	render := func(inv identity.Invoker) string {
+		bind := engine.Binding{Invoker: inv, Role: "r", Workflow: "w", RunID: "r-1a2b3c4d"}
+		events := []engine.Event{{Time: ts(5), Type: "workflow_started", Binding: bind}}
+		return Render(events, ledger.Head{Count: 1}, nil, completeness.Check(events), "")
+	}
+	oidc := identity.Invoker{Subject: "s-1", Email: "dana@example.com", Issuer: "iss", Method: "oidc"}
+	if out := render(oidc); !strings.Contains(out, "invoked by dana@example.com (oidc, issuer iss)") || strings.Contains(out, "s-1") {
+		t.Fatalf("want email shown, not sub:\n%s", out)
+	}
+	asserted := identity.Invoker{Subject: "s-1", Issuer: "local", Method: "asserted"}
+	if out := render(asserted); !strings.Contains(out, "invoked by s-1 (asserted") {
+		t.Fatalf("want subject fallback:\n%s", out)
+	}
+}

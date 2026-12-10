@@ -14,6 +14,16 @@ type Invoker struct {
 	Groups []string `json:"groups,omitempty"`
 }
 
+// Display is the human-readable identity: the verified email when there is
+// one, else the subject. For rendering and filtering only, never for
+// authorization.
+func (inv Invoker) Display() string {
+	if inv.Email != "" {
+		return inv.Email
+	}
+	return inv.Subject
+}
+
 func Static(as string) Invoker {
 	subject := as
 	if subject == "" {

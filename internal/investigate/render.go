@@ -103,7 +103,7 @@ func RenderText(r Result) string {
 		// A spawned child is indented under its parent: two spaces per level
 		// of depth, so the tree reads off the left margin.
 		fmt.Fprintf(&b, "%s%s %s %s — %s (%s)", strings.Repeat("  ", e.Depth),
-			e.Time.UTC().Format(time.RFC3339), e.Source, e.Kind, e.Invoker.Subject, e.Invoker.Method)
+			e.Time.UTC().Format(time.RFC3339), e.Source, e.Kind, e.Invoker.Display(), e.Invoker.Method)
 
 		var tags []string
 		if e.Agent != "" {
