@@ -73,9 +73,10 @@ type AskPause interface {
 
 // servePause is the real AskPause: it parks the run on the table's arbiter
 // and waits for a resume, the timeout or a cancel — whichever the arbiter
-// accepts first. Every resolver consumes the request under the table lock
-// through runTable.resolveLocked (resume, timer and context cancel via
-// resolvePending; the invoker's paused-cancel via cancelRun), so a resume
+// accepts first. Every resolver resolves the request under the table lock
+// through resolveLocked (resume, timer and context cancel via
+// resolvePending; the invoker's paused-cancel via cancelRun; finish drains a
+// waiter still parked at teardown separately), so a resume
 // racing the timer (or a cancel) can never resolve one request twice:
 // a loser reads the winner's decision off the buffered channel instead of
 // inventing its own.

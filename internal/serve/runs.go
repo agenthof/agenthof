@@ -165,10 +165,12 @@ func (t *runTable) pause(id string, p *pendingApproval, maxPending int) (ok bool
 	return true
 }
 
-// resolveLocked is the one place a pending request is consumed: it sends d on
-// the buffered channel (never blocks: sent at most once, since pending is
-// cleared with it), clears the request and returns the run to running. The
-// caller holds the table lock and has checked st is paused on a pending.
+// resolveLocked is the one place a paused run is resolved back to running: it
+// sends d on the buffered channel (never blocks: sent at most once, since
+// pending is cleared with it), clears the request and sets status running.
+// The caller holds the table lock and has checked st is paused on a pending.
+// finish drains a still-parked waiter separately on teardown (it must keep
+// the terminal status, which this would overwrite).
 func resolveLocked(st *runState, d decision) {
 	st.pending.resolve <- d
 	st.pending = nil

@@ -850,16 +850,20 @@ func TestCancelRacesResumeExactlyOnce(t *testing.T) {
 		ts := newResumeServer(t, time.Minute)
 		id := ts.startPausingAsk(t)
 		p := ts.waitPaused(t, id).Pending
+		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
+			<-start
 			_, _ = ts.resumeErr(id, goodToken, resumeBody{p.RequestID, "grant"})
 		}()
 		go func() {
 			defer wg.Done()
+			<-start
 			ts.doErr(http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken)
 		}()
+		close(start)
 		wg.Wait()
 		ts.waitStatus(t, id)
 		events, _, err := engine.ReadLog(ts.logDir, id)
@@ -875,5 +879,31 @@ func TestCancelRacesResumeExactlyOnce(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("approval_resolved recorded %d times: %v", n, eventTypes(events))
 		}
+		// Exactly one of the two legal outcomes, never a blend of them.
+		_, res := consentEvents(t, ts.logDir, id)
+		granted := res.Decision == "granted" && res.DecisionMode == ModeResume
+		cancelled := res.Decision == "denied" && res.DecisionMode == ModeCancelled &&
+			res.Approver != nil && res.Approver.Subject == testInvoker.Subject && res.Approver.Issuer == testInvoker.Issuer
+		if granted == cancelled {
+			t.Fatalf("approval_resolved is not exactly one legal shape: %+v", res)
+		}
+	}
+}
+
+// TestCancelPausedWithoutPendingFailsClosed pins the defensive branch: a run
+// in approval_required with no pending request is a defect, so even its
+// invoker's cancel is refused (cancelInconsistent) with no ctx cancel and no
+// state change. (Racing the timer too is impractical at the 1-minute timeout.)
+func TestCancelPausedWithoutPendingFailsClosed(t *testing.T) {
+	tbl := newRunTable()
+	cancelled := false
+	id, err := tbl.mint(t.TempDir(), testInvoker, func() { cancelled = true }, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.m[id].status = apiclient.StatusApprovalRequired // pending left nil
+	st, out := tbl.cancelRun(id, testInvoker)
+	if out != cancelInconsistent || cancelled || st.status != apiclient.StatusApprovalRequired || tbl.m[id].status != apiclient.StatusApprovalRequired {
+		t.Fatalf("out=%v cancelled=%v status=%q", out, cancelled, st.status)
 	}
 }
