@@ -46,6 +46,18 @@ type PendingApproval struct {
 	RequestID string `json:"request_id"`
 }
 
+// AskRequest is the body of POST /v1/ask. The server's key is "prompt".
+type AskRequest struct {
+	Prompt string `json:"prompt"`
+}
+
+// ResumeRequest is the body of POST /v1/runs/{id}/resume: the pending
+// request id and "grant" or "deny".
+type ResumeRequest struct {
+	RequestID string `json:"request_id"`
+	Decision  string `json:"decision"`
+}
+
 // RunAccepted answers POST /v1/runs: 202 with StatusRunning, or 403/422
 // with StatusRefused and the reason the client prints.
 type RunAccepted struct {
