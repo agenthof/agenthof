@@ -2047,7 +2047,7 @@ func TestRunOIDCHappyPathEndToEnd(t *testing.T) {
 	if code := cmdAudit([]string{m[1], "--log-dir", logs}, &out); code != 0 {
 		t.Fatalf("audit: %s", out.String())
 	}
-	want := fmt.Sprintf("invoked by dana@example.com (oidc, issuer %s)", srv.URL)
+	want := fmt.Sprintf("invoked by u-123 (oidc, issuer %s)", srv.URL)
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("audit missing %q:\n%s", want, out.String())
 	}

@@ -63,9 +63,9 @@ stdout 'apply: invalid config path: "../escape.yaml"'
 
 # the ledger reads back with the way in on every API record
 exec agenthof audit control --control-log control.jsonl
-stdout 'config apply refused — dana@example.com \(oidc, via api\)'
-stdout 'config applied \(bootstrap\) — dana@example.com \(oidc, via api\)'
-stdout 'config applied — dana@example.com \(oidc, via api\)'
+stdout 'config apply refused — u-123 \(oidc, via api\)'
+stdout 'config applied \(bootstrap\) — u-123 \(oidc, via api\)'
+stdout 'config applied — u-123 \(oidc, via api\)'
 stdout 'control ledger integrity: verified \(4 events\)'
 exec agenthof audit verify control --control-log control.jsonl
 stdout 'installed config: sha256:[0-9a-f]{64} — matches the last recorded install \(apply\)'

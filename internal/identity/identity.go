@@ -3,10 +3,15 @@ package identity
 import "os"
 
 type Invoker struct {
-	Subject string   `json:"subject"`
-	Issuer  string   `json:"issuer"`
-	Method  string   `json:"method"`
-	Groups  []string `json:"groups,omitempty"`
+	// Subject is the authorization anchor: for OIDC the immutable, issuer-
+	// scoped `sub` claim; for --as the asserted name.
+	Subject string `json:"subject"`
+	// Email is the verified email of an OIDC invoker, recorded for display
+	// only — never an authorization key. Empty for an asserted invoker.
+	Email  string   `json:"email,omitempty"`
+	Issuer string   `json:"issuer"`
+	Method string   `json:"method"`
+	Groups []string `json:"groups,omitempty"`
 }
 
 func Static(as string) Invoker {

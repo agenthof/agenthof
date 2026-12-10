@@ -60,8 +60,8 @@ func TestResolveInvokerVerifiedToken(t *testing.T) {
 	if inv.Method != "oidc" {
 		t.Fatalf("Method = %q, want oidc: %+v", inv.Method, inv)
 	}
-	if inv.Subject != "dana@example.com" {
-		t.Fatalf("Subject = %q, want dana@example.com (must not be overwritten by --as)", inv.Subject)
+	if inv.Subject != "u-123" || inv.Email != "dana@example.com" {
+		t.Fatalf("Subject/Email = %q/%q, want u-123/dana@example.com (the sub, not overwritten by --as)", inv.Subject, inv.Email)
 	}
 	if aa != "ignored-as" {
 		t.Fatalf("assertedAs = %q, want the --as value", aa)

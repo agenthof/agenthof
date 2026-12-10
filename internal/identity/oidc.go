@@ -77,20 +77,25 @@ func (o OIDC) verify(clientCtx context.Context, provider *oidc.Provider, rawToke
 	}
 
 	var claims struct {
-		Email  string   `json:"email"`
-		Groups []string `json:"groups"`
+		Email         string   `json:"email"`
+		EmailVerified bool     `json:"email_verified"`
+		Groups        []string `json:"groups"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		return Invoker{}, fmt.Errorf("oidc claims: %w", err)
 	}
-
-	subject := claims.Email
-	if subject == "" {
-		subject = idToken.Subject
+	// The invoker is a person the issuer vouches for by email. The reason is
+	// fixed: the claim values are token input and are never echoed.
+	if claims.Email == "" || !claims.EmailVerified {
+		return Invoker{}, errors.New("oidc: token has no verified email")
 	}
 
+	// Subject is the issuer-scoped sub, not the email: an email is mutable
+	// and a provider may let a user pick one, so per-object authorization
+	// must not rest on it. The email is carried for display only.
 	return Invoker{
-		Subject: subject,
+		Subject: idToken.Subject,
+		Email:   claims.Email,
 		Issuer:  o.IssuerURL,
 		Method:  "oidc",
 		Groups:  claims.Groups,

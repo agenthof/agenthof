@@ -48,32 +48,14 @@ func TestOIDCAuthenticate(t *testing.T) {
 			t.Fatalf("Authenticate: %v", err)
 		}
 		want := Invoker{
-			Subject: "dana@example.com",
+			Subject: "u-123",
+			Email:   "dana@example.com",
 			Issuer:  srv.URL,
 			Method:  "oidc",
 			Groups:  []string{"engineering", "finance"},
 		}
 		if !reflect.DeepEqual(inv, want) {
 			t.Fatalf("got %+v, want %+v", inv, want)
-		}
-	})
-
-	t.Run("no email claim falls back to subject", func(t *testing.T) {
-		token := mintToken(t, key, map[string]any{
-			"iss": srv.URL,
-			"aud": "agenthof",
-			"exp": time.Now().Add(time.Hour).Unix(),
-			"sub": "u-123",
-		})
-		inv, err := o.Authenticate(ctx, token)
-		if err != nil {
-			t.Fatalf("Authenticate: %v", err)
-		}
-		if inv.Subject != "u-123" {
-			t.Fatalf("got subject %q, want u-123", inv.Subject)
-		}
-		if inv.Groups != nil {
-			t.Fatalf("got groups %+v, want nil", inv.Groups)
 		}
 	})
 
@@ -207,4 +189,51 @@ func TestOIDCAuthenticateAudience(t *testing.T) {
 			t.Fatalf("multi-valued aud containing the audience must be accepted: %v", err)
 		}
 	})
+}
+
+// TestOIDCRequiresVerifiedEmailAndKeysOnSub pins the identity anchor: the
+// Subject is the sub, a verified email is required and recorded for display,
+// and the rejection reason is fixed (no claim value leaks into it).
+func TestOIDCRequiresVerifiedEmailAndKeysOnSub(t *testing.T) {
+	key := oidctest.NewKey(t)
+	srv := testOIDCServer(t, key)
+	o := OIDC{IssuerURL: srv.URL, ClientID: "agenthof", HTTP: srv.Client()}
+	ctx := context.Background()
+	mint := func(extra map[string]any) string {
+		c := map[string]any{"iss": srv.URL, "aud": "agenthof", "exp": time.Now().Add(time.Hour).Unix(), "sub": "s-1"}
+		for k, v := range extra {
+			c[k] = v
+		}
+		return mintToken(t, key, c)
+	}
+
+	t.Run("verified email: Subject is sub, Email recorded", func(t *testing.T) {
+		inv, err := o.Authenticate(ctx, mint(map[string]any{"email": "dana@example.com", "email_verified": true}))
+		if err != nil {
+			t.Fatalf("Authenticate: %v", err)
+		}
+		want := Invoker{Subject: "s-1", Email: "dana@example.com", Issuer: srv.URL, Method: "oidc"}
+		if !reflect.DeepEqual(inv, want) {
+			t.Fatalf("got %+v, want %+v", inv, want)
+		}
+	})
+
+	const wantReason = "oidc: token has no verified email"
+	for name, claims := range map[string]map[string]any{
+		"email_verified false": {"email": "attacker-secret@example.com", "email_verified": false},
+		"no email":             {"email": "", "email_verified": true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv, err := o.Authenticate(ctx, mint(claims))
+			if err == nil {
+				t.Fatalf("expected error, got %+v", inv)
+			}
+			if err.Error() != wantReason {
+				t.Fatalf("reason = %q, want fixed %q", err.Error(), wantReason)
+			}
+			if strings.Contains(err.Error(), "attacker-secret") || strings.Contains(err.Error(), "s-1") {
+				t.Fatalf("error leaks a claim value: %v", err)
+			}
+		})
+	}
 }
