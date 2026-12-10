@@ -112,6 +112,62 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, inv identity.
 	}
 }
 
+// maxResumeBody caps POST /v1/runs/{id}/resume's body: a request id and a verdict.
+const maxResumeBody = 1 << 12
+
+// resumeRequest is the body of POST /v1/runs/{id}/resume.
+type resumeRequest struct {
+	RequestID string `json:"request_id"`
+	Decision  string `json:"decision"`
+}
+
+// resumeRun is POST /v1/runs/{id}/resume: it resolves a paused run's pending
+// consent request exactly once, and only for the run's own verified invoker
+// (the request id is a name, never a capability). Order is the point: a run
+// not hosted here is 404; a caller who is not the run's invoker is 403 with
+// an operational-log line and NO ledger write; only then is the body read
+// (400) and the claim made through the table's arbiter, where every loser
+// (not paused, stale request id, or a timer/cancel/other resume that won) is
+// 409. The handler never appends: the run goroutine records
+// approval_resolved from the decision it is handed.
+func (s *Server) resumeRun(w http.ResponseWriter, r *http.Request, inv identity.Invoker, _ string) {
+	id, ok := runID(w, r)
+	if !ok {
+		return
+	}
+	st, found := s.runs.get(id)
+	if !found {
+		http.Error(w, "run not hosted here", http.StatusNotFound)
+		return
+	}
+	if st.invoker.Subject != inv.Subject || st.invoker.Issuer != inv.Issuer {
+		s.logger.Warn("resume refused: caller is not the run's invoker", "run", id, "caller", inv.Subject, "issuer", inv.Issuer)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var body resumeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxResumeBody)).Decode(&body); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+		return
+	}
+	if body.RequestID == "" || (body.Decision != "grant" && body.Decision != "deny") {
+		http.Error(w, `request_id is required and decision must be "grant" or "deny"`, http.StatusBadRequest)
+		return
+	}
+	d := decision{granted: body.Decision == "grant", mode: ModeResume, approver: &inv}
+	if !s.runs.resolvePending(id, body.RequestID, d) {
+		http.Error(w, "run is not awaiting that approval", http.StatusConflict)
+		return
+	}
+	s.logger.Info("run resumed", "run", id, "decision", body.Decision, "invoker", inv.Subject)
+	writeJSON(w, http.StatusAccepted, map[string]string{"run_id": id, "status": apiclient.StatusRunning})
+}
+
 // maxRunBody caps POST /v1/runs' body: role, workflow and an input.
 const maxRunBody = 1 << 20
 

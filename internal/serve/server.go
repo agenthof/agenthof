@@ -278,6 +278,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/runs/{id}/events", s.authed(s.getEvents))
 	s.mux.HandleFunc("GET /v1/runs/{id}/audit", s.authed(s.getAudit))
 	s.mux.HandleFunc("POST /v1/runs/{id}/cancel", s.authed(s.cancelRun))
+	s.mux.HandleFunc("POST /v1/runs/{id}/resume", s.authed(s.resumeRun))
 	s.mux.HandleFunc("GET /v1/investigate", s.authed(s.investigate))
 	s.mux.HandleFunc("POST /v1/config/apply", s.authed(s.applyConfig))
 	s.mux.HandleFunc("GET /v1/config", s.authed(s.getConfig))
