@@ -643,10 +643,80 @@ func TestCancelReachesPausedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, res := consentEvents(t, ts.logDir, id)
-	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.Approver != nil || res.RequestID != pending.RequestID {
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.RequestID != pending.RequestID ||
+		res.Approver == nil || res.Approver.Subject != testInvoker.Subject || res.Approver.Issuer != testInvoker.Issuer {
 		t.Fatalf("approval_resolved = %+v (pending request %s)", res, pending.RequestID)
 	}
 	assertResolvedBeforeTerminal(t, events)
+}
+
+// TestCancelPausedWrongIdentity403NoWrite: a paused run's cancel is the run's
+// invoker's alone. Another subject, or the same subject under another issuer,
+// gets 403 and an operational-log line; nothing is consumed or recorded and
+// the run stays paused (the invoker can still resolve it).
+func TestCancelPausedWrongIdentity403NoWrite(t *testing.T) {
+	ts := newResumeServer(t, time.Minute)
+	id := ts.startPausingAsk(t)
+	p := ts.waitPaused(t, id).Pending
+	for _, tok := range []string{otherToken, otherIssuerToken} {
+		resp, _ := ts.do(t, http.MethodPost, "/v1/runs/"+id+"/cancel", tok, nil)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("cancel by another identity = %d, want 403", resp.StatusCode)
+		}
+	}
+	if !strings.Contains(ts.logs.String(), "cancel refused") {
+		t.Fatalf("want an operational-log line:\n%s", ts.logs.String())
+	}
+	if st := ts.waitPaused(t, id); st.Pending == nil || st.Pending.RequestID != p.RequestID {
+		t.Fatalf("a refused cancel must leave the run paused: %+v", st)
+	}
+	if _, res := consentEvents(t, ts.logDir, id); res.Type != "" {
+		t.Fatalf("a refused cancel must write nothing: %+v", res)
+	}
+	if code := ts.resume(t, id, goodToken, resumeBody{p.RequestID, "grant"}); code != http.StatusAccepted {
+		t.Fatalf("invoker resume after refused cancels = %d", code)
+	}
+}
+
+// TestCancelPausedByInvokerAttributed: the run's own invoker cancelling a
+// paused run is a recorded denial attributed to them, before the terminal.
+func TestCancelPausedByInvokerAttributed(t *testing.T) {
+	ts := newResumeServer(t, time.Minute)
+	id := ts.startPausingAsk(t)
+	p := ts.waitPaused(t, id).Pending
+	resp, body := ts.do(t, http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel = %d (%s), want 202", resp.StatusCode, body)
+	}
+	if st := ts.waitStatus(t, id); st.Status != "failed" {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.RequestID != p.RequestID ||
+		res.Approver == nil || res.Approver.Subject != testInvoker.Subject || res.Approver.Issuer != testInvoker.Issuer {
+		t.Fatalf("approval_resolved = %+v", res)
+	}
+	assertResolvedBeforeTerminal(t, events)
+}
+
+// TestCancelRunningUnchanged: a run that is not paused cancels as before,
+// whoever asks (any authenticated invoker, 202).
+func TestCancelRunningUnchanged(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, twoUserAuth{}, 1, investigate.Options{}, shortApproval(time.Minute, 0))
+	release := make(chan struct{})
+	host.run = engineRun(t, ts.logDir, gateExec{release: release})
+	_, body := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	acc := decode[apiclient.RunAccepted](t, body)
+	resp, _ := ts.do(t, http.MethodPost, "/v1/runs/"+acc.RunID+"/cancel", otherToken, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel of a running run by another identity = %d, want 202", resp.StatusCode)
+	}
+	close(release)
 }
 
 // assertResolvedBeforeTerminal: approval_resolved is recorded, and before the

@@ -182,21 +182,44 @@ func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bo
 	return true
 }
 
-// cancelRun cancels an active run's context (running, or paused on an
-// approval: the pause sees the cancellation and resolves itself). It reports
-// whether the run is hosted here and whether it was still active.
-func (t *runTable) cancelRun(id string) (st runState, found, running bool) {
+// cancelOutcome is how a cancel request resolved.
+type cancelOutcome int
+
+const (
+	cancelNotFound  cancelOutcome = iota // not hosted here
+	cancelNotActive                      // already over
+	cancelDone                           // cancelled (running), or denied-and-cancelled (paused, by its invoker)
+	cancelForbidden                      // paused, and the caller is not the run's invoker: nothing happened
+)
+
+// cancelRun cancels an active run. A running run is cancelled for any
+// authenticated caller. A run paused on an approval is the run's invoker's
+// to cancel alone (same Subject and Issuer): their cancel is resolved through
+// the same arbiter as resume and timeout, as a denial attributed to them, so
+// it wins or loses exactly once against those; anyone else gets
+// cancelForbidden and NOTHING is consumed or cancelled. The paused check, the
+// identity compare and the resolve share one critical section, so a run that
+// pauses mid-request can never be cancelled unattributed.
+func (t *runTable) cancelRun(id string, inv identity.Invoker) (st runState, out cancelOutcome) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	p, ok := t.m[id]
 	if !ok {
-		return runState{}, false, false
+		return runState{}, cancelNotFound
 	}
 	if !apiclient.Active(p.status) {
-		return *p, true, false
+		return *p, cancelNotActive
+	}
+	if p.status == apiclient.StatusApprovalRequired && p.pending != nil {
+		if p.invoker.Subject != inv.Subject || p.invoker.Issuer != inv.Issuer {
+			return *p, cancelForbidden
+		}
+		p.pending.resolve <- decision{mode: ModeCancelled, approver: &inv} // buffered(1), sent at most once: never blocks
+		p.pending = nil
+		p.status = apiclient.StatusRunning
 	}
 	p.cancel()
-	return *p, true, true
+	return *p, cancelDone
 }
 
 func (t *runTable) snapshot() []runState {
