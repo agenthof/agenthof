@@ -278,6 +278,12 @@ show it verbatim:
 An approver appears only when someone decided; a timeout or a closed input
 names nobody, because nobody decided.
 
+Over `serve`, a decision a client makes programmatically is still a decision
+by the invoker who ran that client: a non-interactive `ask --server` that has
+no matching `--approve` sends a denial, and the ledger records it as resolved
+over the API (`resume`) by that invoker. That differs from the local
+`no_consent` case, where nobody was asked and no approver is recorded.
+
 The gate is **fail-closed**. If the request cannot be recorded on the ledger,
 the run fails and the leaf is not started: consent that left no record is not
 asked for. A denied, timed-out, or cancelled request likewise ends the run
@@ -482,9 +488,11 @@ The loop is the one above; `serve` hosts it and the client steers it:
   identity, and only that identity may steer it.
 - **The pause.** When the pick needs consent, the run does not stop; it parks
   in the `approval_required` state and `GET /v1/runs/{id}` shows a `pending`
-  block: the picked `subject` (`role/workflow`), the `reason` the gate fired,
-  and a `request_id`. The client decides as the local command does: a matching
-  `--approve role/workflow` grants, an interactive prompt asks you, and with
+  block: the picked `subject` (`role/workflow`, or `role/workflow via
+  role/workflow` when the gate fired on an agent the pick can spawn), the
+  `reason` the gate fired, and a `request_id`. The client decides as the local
+  command does: a `--approve role/workflow` matching the pick (the part of the
+  subject before any ` via `) grants, an interactive prompt asks you, and with
   neither the client records a denial. It answers with
   `POST /v1/runs/{id}/resume` carrying that `request_id` and a decision of
   `grant` or `deny`.
@@ -503,7 +511,9 @@ The loop is the one above; `serve` hosts it and the client steers it:
   going or produced no answer. Everyone else who may read runs sees the same
   run through the read API — `GET /v1/runs/{id}`, the audit and the events —
   and there the answer is only its SHA-256 and a capped preview (about 200
-  characters), never the body. This is Article III again: the body never
+  characters), never the body — though an answer at or under that cap fits
+  wholly in the preview, so a short answer is readable by any authenticated
+  caller. This is Article III again: the body never
   travels on a ledger or in a read-API result; it has one door, scoped to the
   person who asked.
 - **The receipt.** The audit text is `GET /v1/runs/{id}/audit` — the same

@@ -63,7 +63,8 @@ a boundary Agenthof itself holds:
   may read any run and the audit timeline, and cancel any run the server hosts,
   except that a run awaiting a consent decision can be cancelled only by its
   own invoker; that read API carries an answer's digest and a short preview,
-  never the body. Per-run isolation between invokers is otherwise not a
+  never the body, though an answer within the preview's length is wholly
+  visible in it. Per-run isolation between invokers is otherwise not a
   boundary Agenthof currently promises.) A paused run is held in the server's
   memory, so a restart ends it; that is a documented limit, not a bypass.
 - **Ledger forgery or suppression beyond the documented limits.** The hash
