@@ -2440,3 +2440,91 @@ func TestCliResolverMatchesSlice1(t *testing.T) {
 		t.Fatalf("declined msg %q", msg.String())
 	}
 }
+
+// runAskFixture drives runAsk over a real on-disk log with a grounded "chat"
+// agent and a scripted classifier pick, then reads the ledger back.
+func runAskFixture(t *testing.T, origin *engine.Origin) (status string, code int, events []engine.Event) {
+	t.Helper()
+	cfg := askCfg()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "chat" {
+			cfg.Agents[i].Grounding = "grounded"
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if len(errs) > 0 {
+		t.Fatalf("registry: %v", errs)
+	}
+	orch, _ := reg.Agent(orchestratorAgent)
+	store, err := newStore(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &scriptSpawner{store: store, byRole: map[string]string{routerRole: `{"role":"dev","workflow":"generic-chat"}`, "dev": "the answer"}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
+	dir := t.TempDir()
+	runID := engine.NewRunID()
+	log, err := engine.OpenLog(dir, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu := projectMenu(orch, reg)
+	var served servedLeaf
+	var out, msg strings.Builder
+	status, _, code = runAsk(context.Background(), askAssembly{
+		reg: reg, gw: gw, orch: orch, store: store, log: log,
+		bind:   engine.Binding{Role: orchestratorRole, Workflow: askWorkflow, RunID: runID},
+		prompt: "hi", origin: origin, menu: menu, admitted: menu,
+		out: &out, msg: &msg, in: strings.NewReader(""), logger: logger, served: &served,
+	})
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err = engine.ReadLog(dir, runID)
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	return status, code, events
+}
+
+func TestRunAskGroundedPick(t *testing.T) {
+	status, code, events := runAskFixture(t, nil)
+	if status != "succeeded" || code != 0 {
+		t.Fatalf("status=%q code=%d, want succeeded/0", status, code)
+	}
+	var types []string
+	for _, e := range events {
+		if e.Type == "approval_requested" {
+			t.Fatalf("a grounded pick must not ask for approval")
+		}
+		switch e.Type {
+		case "workflow_started", "step_started", "step_succeeded", "workflow_finished":
+			types = append(types, e.Type)
+		}
+	}
+	want := []string{"workflow_started", "step_started", "step_succeeded", "workflow_finished"}
+	if strings.Join(types, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", types, want)
+	}
+}
+
+func TestWorkflowStartedCarriesOrigin(t *testing.T) {
+	started := func(events []engine.Event) engine.Event {
+		for _, e := range events {
+			if e.Type == "workflow_started" {
+				return e
+			}
+		}
+		t.Fatal("no workflow_started")
+		return engine.Event{}
+	}
+	_, _, events := runAskFixture(t, &engine.Origin{Via: "api"})
+	if o := started(events).Origin; o == nil || o.Via != "api" {
+		t.Fatalf("workflow_started origin = %+v, want Via api", o)
+	}
+	_, _, events = runAskFixture(t, nil)
+	if o := started(events).Origin; o != nil {
+		t.Fatalf("CLI path must record no origin, got %+v", o)
+	}
+}

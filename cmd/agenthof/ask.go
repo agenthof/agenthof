@@ -327,13 +327,15 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 
 	fi, statErr := os.Stdin.Stat()
 	var served servedLeaf
-	code := runOrchestration(ctx, orchestration{
-		gw: gw, bind: bind, orch: orch, reg: reg, menu: menu, admitted: admitted, prompt: prompt,
-		store: store, configHash: h, log: log, logger: logger,
-		approve:     approve,
+	// resolver is left nil: the consent decision is per pick, so the default
+	// CLI resolver is built where the pick is known, from approve/interactive.
+	_, _, code := runAsk(ctx, askAssembly{
+		reg: reg, gw: gw, orch: orch, configHash: h, store: store, log: log, bind: bind,
+		prompt: prompt, approve: approve, menu: menu, admitted: admitted,
+		out: out, msg: stderr, in: os.Stdin,
 		interactive: statErr == nil && fi.Mode()&os.ModeCharDevice != 0,
 		outTerminal: isCharDevice(out),
-		in:          os.Stdin, out: out, msg: stderr, served: &served,
+		logger:      logger, served: &served,
 	})
 	// The receipt follows the answer or the failure message, after the run's
 	// own terminal event is on its ledger, so the verdicts it reports cover the
@@ -355,6 +357,47 @@ func receiptAfter(w io.Writer, logDir, runID string, served servedLeaf, tools ma
 	}
 	_, _ = fmt.Fprintln(w)
 	renderReceipt(w, logDir, runID, served, tools)
+}
+
+// askAssembly is everything needed to run one ask run once the caller has
+// resolved configuration, vouched the invoker, minted the run id and opened
+// the run log: the CLI and serve both build one. resolver decides a consent
+// request (nil: the command line's own, driven by approve and interactive);
+// origin is the request channel stamped on the run's workflow_started (nil on
+// the command line).
+type askAssembly struct {
+	reg         *registry.Registry
+	gw          *rungateway.Gateway
+	orch        config.AgentDef
+	configHash  string
+	store       *artifact.Store
+	log         *engine.Log
+	bind        engine.Binding
+	prompt      string
+	resolver    resolver
+	origin      *engine.Origin
+	approve     map[string]bool
+	menu        []menuEntry
+	admitted    []menuEntry
+	out, msg    io.Writer
+	in          io.Reader
+	interactive bool
+	outTerminal bool
+	logger      *slog.Logger
+	served      *servedLeaf
+}
+
+// runAsk builds the ask run's orchestration from the assembly and drives it to
+// its terminal. It resolves no configuration, mints no run id and prints no
+// receipt: those belong to the caller.
+func runAsk(ctx context.Context, a askAssembly) (status, reason string, code int) {
+	return runOrchestrationStatus(ctx, orchestration{
+		gw: a.gw, bind: a.bind, orch: a.orch, reg: a.reg, menu: a.menu, admitted: a.admitted, prompt: a.prompt,
+		store: a.store, configHash: a.configHash, log: a.log, logger: a.logger,
+		approve: a.approve, interactive: a.interactive, outTerminal: a.outTerminal,
+		in: a.in, out: a.out, msg: a.msg, served: a.served,
+		resolver: a.resolver, origin: a.origin,
+	})
 }
 
 // orchestration is the ask run's own-ledger orchestration: the gateway and
@@ -380,7 +423,8 @@ type orchestration struct {
 	in          io.Reader
 	out, msg    io.Writer
 	served      *servedLeaf
-	resolver    resolver // decides a consent request; nil: the CLI's own
+	resolver    resolver       // decides a consent request; nil: the CLI's own
+	origin      *engine.Origin // request channel stamped on workflow_started; nil on the command line
 }
 
 // runOrchestration writes the ask run's ledger and drives the classify →
@@ -393,6 +437,13 @@ type orchestration struct {
 // on any parent-ledger write error: a child's output is never used once the
 // record of it could not be written.
 func runOrchestration(ctx context.Context, o orchestration) int {
+	_, _, code := runOrchestrationStatus(ctx, o)
+	return code
+}
+
+// runOrchestrationStatus is runOrchestration reporting the run's terminal
+// status and reason as well as its exit code.
+func runOrchestrationStatus(ctx context.Context, o orchestration) (string, string, int) {
 	var logErr error
 	appendEvent := func(e engine.Event) {
 		if logErr != nil {
@@ -424,9 +475,9 @@ func runOrchestration(ctx context.Context, o orchestration) int {
 		return res, nil
 	}
 
-	appendEvent(engine.Event{Type: "workflow_started", ConfigHash: o.configHash, DoorAccounting: engine.DoorAccountingAdmission})
+	appendEvent(engine.Event{Type: "workflow_started", ConfigHash: o.configHash, Origin: o.origin, DoorAccounting: engine.DoorAccountingAdmission})
 	appendEvent(engine.Event{Type: "step_started", Step: orchestrateStep, Agent: o.orch.Name})
-	finish := func(status, reason string, code int) int {
+	finish := func(status, reason string, code int) (string, string, int) {
 		dc := doorCalls
 		stepTerm := "step_failed"
 		if status == "succeeded" {
@@ -436,9 +487,9 @@ func runOrchestration(ctx context.Context, o orchestration) int {
 		appendEvent(engine.Event{Type: "workflow_finished", Status: status, Reason: reason})
 		if logErr != nil {
 			_, _ = fmt.Fprintf(o.msg, "ask %s: run ledger write failed\n", o.bind.RunID)
-			return 1
+			return "failed", "run ledger write failed", 1
 		}
-		return code
+		return status, reason, code
 	}
 	if logErr != nil {
 		return finish("failed", "run ledger write failed", 1)
