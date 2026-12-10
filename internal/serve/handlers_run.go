@@ -92,8 +92,10 @@ func (s *Server) listRuns(w http.ResponseWriter, _ *http.Request, _ identity.Inv
 	writeJSON(w, http.StatusOK, out)
 }
 
-// cancelRun cancels a hosted, running run's context; the engine records
-// cancelled at or after the current step. 404 for a run not hosted here
+// cancelRun cancels a hosted, running run's context; a normal run's engine
+// records cancelled at or after the current step, while a hosted ask's
+// orchestration ends its ledger "failed" (reason "confirmation ended" when
+// cancelled while paused). 404 for a run not hosted here
 // (an on-disk run has nothing to cancel), 409 for one already over.
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, inv identity.Invoker, _ string) {
 	id, ok := runID(w, r)

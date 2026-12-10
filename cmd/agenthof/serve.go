@@ -354,7 +354,7 @@ type logWriter struct {
 
 func (w logWriter) Write(b []byte) (int, error) {
 	if line := strings.TrimSpace(string(b)); line != "" {
-		w.logger.Info("ask", "run", w.runID, "msg", line)
+		w.logger.Info("ask", "run", w.runID, "line", line)
 	}
 	return len(b), nil
 }

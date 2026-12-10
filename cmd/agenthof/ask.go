@@ -794,7 +794,6 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			rs = &cliResolver{
 				approve: p.approve, interactive: p.interactive, in: p.in, msg: p.msg,
 				invoker: p.invoker, runID: p.runID, role: role, workflow: workflow, d: d,
-				ledgerFailed: p.ledgerFailed,
 			}
 		}
 		requestID := ""
@@ -802,11 +801,6 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			requestID = p.head()
 		}
 		res := rs.resolve(ctx, approvalRequest{Subject: subject, Reason: string(d.reason)}, requestID)
-		if res.Mode == modeLedgerFailed {
-			// The request could not be recorded, so a consent could not be
-			// recorded either: fail closed, nothing appended.
-			return "failed", "run ledger write failed", 1
-		}
 		decision := "denied"
 		if res.Granted {
 			decision = "granted"
@@ -1365,11 +1359,6 @@ type resolution struct {
 	RequestID string
 }
 
-// modeLedgerFailed is a resolver's report that the request could not be
-// recorded, so no consent may be recorded or asked for: dispatchPick fails
-// closed without appending a resolution.
-const modeLedgerFailed = "ledger_failed"
-
 // resolver decides a consent request. It is called after dispatchPick appends
 // approval_requested (and only if that append succeeded) and never appends
 // itself; requestID is the chain hash of the appended request.
@@ -1380,16 +1369,15 @@ type resolver interface {
 // cliResolver is the command line's resolver: --approve pre-consent, else a
 // terminal prompt, else a refusal.
 type cliResolver struct {
-	approve      map[string]bool
-	interactive  bool
-	in           io.Reader
-	msg          io.Writer
-	invoker      identity.Invoker
-	runID        string
-	role         string
-	workflow     string
-	d            confirmDecision
-	ledgerFailed func() bool
+	approve     map[string]bool
+	interactive bool
+	in          io.Reader
+	msg         io.Writer
+	invoker     identity.Invoker
+	runID       string
+	role        string
+	workflow    string
+	d           confirmDecision
 }
 
 func (c *cliResolver) resolve(ctx context.Context, _ approvalRequest, _ string) resolution {
@@ -1423,11 +1411,6 @@ func (c *cliResolver) resolve(ctx context.Context, _ approvalRequest, _ string) 
 		}
 		_, _ = fmt.Fprintf(c.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --approve %s/%s\n", c.runID, role, workflow, why, role, workflow)
 		return res(false, "no_consent")
-	case c.ledgerFailed != nil && c.ledgerFailed():
-		// The request could not be recorded, so a consent could not be
-		// recorded either: do not ask, fail closed.
-		_, _ = fmt.Fprintf(c.msg, "ask %s: run ledger write failed; not run\n", c.runID)
-		return resolution{Mode: modeLedgerFailed}
 	default:
 		question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
 		noInput := "this answer is not grounded"
