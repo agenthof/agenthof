@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -643,10 +644,102 @@ func TestCancelReachesPausedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, res := consentEvents(t, ts.logDir, id)
-	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.Approver != nil || res.RequestID != pending.RequestID {
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.RequestID != pending.RequestID ||
+		res.Approver == nil || res.Approver.Subject != testInvoker.Subject || res.Approver.Issuer != testInvoker.Issuer {
 		t.Fatalf("approval_resolved = %+v (pending request %s)", res, pending.RequestID)
 	}
 	assertResolvedBeforeTerminal(t, events)
+}
+
+// TestCancelPausedWrongIdentity403NoWrite: a paused run's cancel is the run's
+// invoker's alone. Another subject, or the same subject under another issuer,
+// gets 403 and an operational-log line; nothing is consumed or recorded and
+// the run stays paused (the invoker can still resolve it).
+func TestCancelPausedWrongIdentity403NoWrite(t *testing.T) {
+	ts := newResumeServer(t, time.Minute)
+	id := ts.startPausingAsk(t)
+	p := ts.waitPaused(t, id).Pending
+	for _, tok := range []string{otherToken, otherIssuerToken} {
+		resp, _ := ts.do(t, http.MethodPost, "/v1/runs/"+id+"/cancel", tok, nil)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("cancel by another identity = %d, want 403", resp.StatusCode)
+		}
+	}
+	if !strings.Contains(ts.logs.String(), "cancel refused") {
+		t.Fatalf("want an operational-log line:\n%s", ts.logs.String())
+	}
+	if st := ts.waitPaused(t, id); st.Pending == nil || st.Pending.RequestID != p.RequestID {
+		t.Fatalf("a refused cancel must leave the run paused: %+v", st)
+	}
+	if _, res := consentEvents(t, ts.logDir, id); res.Type != "" {
+		t.Fatalf("a refused cancel must write nothing: %+v", res)
+	}
+	if code := ts.resume(t, id, goodToken, resumeBody{p.RequestID, "grant"}); code != http.StatusAccepted {
+		t.Fatalf("invoker resume after refused cancels = %d", code)
+	}
+	// The refused cancels neither resolved nor cancelled the run: it proceeds
+	// to success and records exactly one resolution, the invoker's grant.
+	if st := ts.waitStatus(t, id); st.Status != "succeeded" {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range events {
+		if e.Type == "approval_resolved" {
+			n++
+		}
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if n != 1 || res.Decision != "granted" || res.DecisionMode != ModeResume {
+		t.Fatalf("want one granted/resume resolution, got %d: %+v", n, res)
+	}
+}
+
+// TestCancelPausedByInvokerAttributed: the run's own invoker cancelling a
+// paused run is a recorded denial attributed to them, before the terminal.
+func TestCancelPausedByInvokerAttributed(t *testing.T) {
+	ts := newResumeServer(t, time.Minute)
+	id := ts.startPausingAsk(t)
+	p := ts.waitPaused(t, id).Pending
+	resp, body := ts.do(t, http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel = %d (%s), want 202", resp.StatusCode, body)
+	}
+	if st := ts.waitStatus(t, id); st.Status != "failed" {
+		t.Fatalf("%+v", st)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, res := consentEvents(t, ts.logDir, id)
+	if res.Decision != "denied" || res.DecisionMode != ModeCancelled || res.RequestID != p.RequestID ||
+		res.Approver == nil || res.Approver.Subject != testInvoker.Subject || res.Approver.Issuer != testInvoker.Issuer {
+		t.Fatalf("approval_resolved = %+v", res)
+	}
+	assertResolvedBeforeTerminal(t, events)
+}
+
+// TestCancelRunningUnchanged: a run that is not paused cancels as before,
+// whoever asks (any authenticated invoker, 202).
+func TestCancelRunningUnchanged(t *testing.T) {
+	host := &fakeHost{}
+	ts := newTestServerCfg(t, host, twoUserAuth{}, 1, investigate.Options{}, shortApproval(time.Minute, 0))
+	release := make(chan struct{})
+	host.run = engineRun(t, ts.logDir, gateExec{release: release})
+	_, body := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	acc := decode[apiclient.RunAccepted](t, body)
+	resp, _ := ts.do(t, http.MethodPost, "/v1/runs/"+acc.RunID+"/cancel", otherToken, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("cancel of a running run by another identity = %d, want 202", resp.StatusCode)
+	}
+	if st := ts.waitStatus(t, acc.RunID); st.Status != "cancelled" {
+		t.Fatalf("%+v, want cancelled", st)
+	}
+	close(release)
 }
 
 // assertResolvedBeforeTerminal: approval_resolved is recorded, and before the
@@ -746,5 +839,71 @@ func TestServedAskCompletenessComplete(t *testing.T) {
 	}
 	if rep := completeness.Check(events); rep.Verdict != completeness.Complete || rep.DoorCalls != 0 {
 		t.Fatalf("completeness = %+v over %v", rep, eventTypes(events))
+	}
+}
+
+// TestCancelRacesResumeExactlyOnce: the invoker's cancel and resume fire at
+// once at one paused run; the arbiter lets exactly one consume the request,
+// so the ledger records exactly one approval_resolved.
+func TestCancelRacesResumeExactlyOnce(t *testing.T) {
+	for range 10 {
+		ts := newResumeServer(t, time.Minute)
+		id := ts.startPausingAsk(t)
+		p := ts.waitPaused(t, id).Pending
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = ts.resumeErr(id, goodToken, resumeBody{p.RequestID, "grant"})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			ts.doErr(http.MethodPost, "/v1/runs/"+id+"/cancel", goodToken)
+		}()
+		close(start)
+		wg.Wait()
+		ts.waitStatus(t, id)
+		events, _, err := engine.ReadLog(ts.logDir, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, e := range events {
+			if e.Type == "approval_resolved" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("approval_resolved recorded %d times: %v", n, eventTypes(events))
+		}
+		// Exactly one of the two legal outcomes, never a blend of them.
+		_, res := consentEvents(t, ts.logDir, id)
+		granted := res.Decision == "granted" && res.DecisionMode == ModeResume
+		cancelled := res.Decision == "denied" && res.DecisionMode == ModeCancelled &&
+			res.Approver != nil && res.Approver.Subject == testInvoker.Subject && res.Approver.Issuer == testInvoker.Issuer
+		if granted == cancelled {
+			t.Fatalf("approval_resolved is not exactly one legal shape: %+v", res)
+		}
+	}
+}
+
+// TestCancelPausedWithoutPendingFailsClosed pins the defensive branch: a run
+// in approval_required with no pending request is a defect, so even its
+// invoker's cancel is refused (cancelInconsistent) with no ctx cancel and no
+// state change. (Racing the timer too is impractical at the 1-minute timeout.)
+func TestCancelPausedWithoutPendingFailsClosed(t *testing.T) {
+	tbl := newRunTable()
+	cancelled := false
+	id, err := tbl.mint(t.TempDir(), testInvoker, func() { cancelled = true }, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.m[id].status = apiclient.StatusApprovalRequired // pending left nil
+	st, out := tbl.cancelRun(id, testInvoker)
+	if out != cancelInconsistent || cancelled || st.status != apiclient.StatusApprovalRequired || tbl.m[id].status != apiclient.StatusApprovalRequired {
+		t.Fatalf("out=%v cancelled=%v status=%q", out, cancelled, st.status)
 	}
 }

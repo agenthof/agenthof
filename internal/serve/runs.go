@@ -44,7 +44,8 @@ type pendingApproval struct {
 }
 
 // decision is how a consent request was resolved. approver is set only when
-// an identity actually decided (a resume), never for a timeout or a cancel.
+// an identity actually decided: a resume, or the run's own invoker cancelling
+// it while paused. A timeout, a shutdown and a no-consent denial name none.
 type decision struct {
 	granted  bool
 	mode     string
@@ -164,9 +165,22 @@ func (t *runTable) pause(id string, p *pendingApproval, maxPending int) (ok bool
 	return true
 }
 
-// resolvePending is the arbiter's only consumer: resume, the timer and a
-// cancel all go through it, under the table lock. It succeeds exactly once
-// for a matching run id and request id — sending d on the buffered channel,
+// resolveLocked is the one place a paused run is resolved back to running: it
+// sends d on the buffered channel (never blocks: sent at most once, since
+// pending is cleared with it), clears the request and sets status running.
+// The caller holds the table lock and has checked st is paused on a pending.
+// finish drains a still-parked waiter separately on teardown (it must keep
+// the terminal status, which this would overwrite).
+func resolveLocked(st *runState, d decision) {
+	st.pending.resolve <- d
+	st.pending = nil
+	st.status = apiclient.StatusRunning
+}
+
+// resolvePending is the arbiter's consumer for resume, the timer and a
+// context cancel (an invoker's paused-cancel consumes through cancelRun, via
+// the same resolveLocked, under the same lock), so exactly one wins. It
+// succeeds exactly once for a matching run id and request id — sending d on the buffered channel,
 // clearing the request and returning the run to running — and reports false
 // for every later or non-matching call, so two resolvers can never both win.
 func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bool) {
@@ -176,27 +190,58 @@ func (t *runTable) resolvePending(id, requestID string, d decision) (accepted bo
 	if !found || st.status != apiclient.StatusApprovalRequired || st.pending == nil || st.pending.requestID != requestID {
 		return false
 	}
-	st.pending.resolve <- d // buffered(1) and sent at most once: never blocks
-	st.pending = nil
-	st.status = apiclient.StatusRunning
+	resolveLocked(st, d)
 	return true
 }
 
-// cancelRun cancels an active run's context (running, or paused on an
-// approval: the pause sees the cancellation and resolves itself). It reports
-// whether the run is hosted here and whether it was still active.
-func (t *runTable) cancelRun(id string) (st runState, found, running bool) {
+// cancelOutcome is how a cancel request resolved.
+type cancelOutcome int
+
+const (
+	cancelNotFound     cancelOutcome = iota // not hosted here
+	cancelNotActive                         // already over
+	cancelDone                              // cancelled (running), or denied-and-cancelled (paused, by its invoker)
+	cancelForbidden                         // paused, and the caller is not the run's invoker: nothing happened
+	cancelInconsistent                      // paused with no pending request (a defect): refused, nothing happened
+)
+
+// cancelRun cancels an active run. A running run is cancelled for any
+// authenticated caller. A run paused on an approval is the run's invoker's
+// to cancel alone (same Subject and Issuer): their cancel is resolved through
+// the same arbiter as resume and timeout, as a denial attributed to them, so
+// it wins or loses exactly once against those; anyone else gets
+// cancelForbidden and NOTHING is consumed or cancelled. The paused check, the
+// identity compare and the resolve share one critical section, so a run that
+// pauses mid-request can never be cancelled unattributed.
+func (t *runTable) cancelRun(id string, inv identity.Invoker) (st runState, out cancelOutcome) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	p, ok := t.m[id]
 	if !ok {
-		return runState{}, false, false
+		return runState{}, cancelNotFound
 	}
 	if !apiclient.Active(p.status) {
-		return *p, true, false
+		return *p, cancelNotActive
 	}
+	if p.status == apiclient.StatusApprovalRequired {
+		if p.invoker.Subject != inv.Subject || p.invoker.Issuer != inv.Issuer {
+			return *p, cancelForbidden
+		}
+		if p.pending == nil {
+			// Paused without a request is a defect; fail closed rather than
+			// fall through to an any-invoker cancel.
+			return *p, cancelInconsistent
+		}
+		resolveLocked(p, decision{mode: ModeCancelled, approver: &inv})
+	}
+	// Cancelling a run that is not paused. If a resume or the timer already
+	// won the arbiter, the cancel is still accepted (202) through this path:
+	// there is one resolve and nothing unauthorized. A non-invoker cancel
+	// that lands just before the run pauses is likewise a legitimate 202; it
+	// pre-empts the pause with a cancelled denial that has no approver. The
+	// run was not paused when asked, so this is not a gate bypass.
 	p.cancel()
-	return *p, true, true
+	return *p, cancelDone
 }
 
 func (t *runTable) snapshot() []runState {

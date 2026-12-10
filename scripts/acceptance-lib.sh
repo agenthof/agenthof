@@ -70,22 +70,24 @@ for line in open(path):
 PY
 }
 # bound FILE RUN SUBJECT [PARENT]: every event in FILE carries a binding for
-# RUN invoked by SUBJECT; with PARENT, every event is also linked under
+# RUN invoked by SUBJECT (the OIDC sub for a token, the --as name otherwise)
+# whose verified email is $BOUND_EMAIL (empty for an asserted --as invoker); with PARENT, every event is also linked under
 # PARENT at depth 1, and without it none is linked to anything. Prints how
 # many events it checked; fails unless all of them pass and there is one.
 bound() {
-	if ! python3 - "$1" "$2" "$3" "${4:-}" >"$WORK/bound.out" <<'PY'; then
+	if ! python3 - "$1" "$2" "$3" "${4:-}" "${BOUND_EMAIL:-}" >"$WORK/bound.out" <<'PY'; then
 import json, sys
-path, run, subject, parent = sys.argv[1:5]
+path, run, subject, parent, email = sys.argv[1:6]
 n = 0
 for i, line in enumerate(open(path), 1):
     if not line.strip():
         continue
     b = json.loads(line).get("binding") or {}
-    got = ((b.get("invoker") or {}).get("subject"), b.get("run_id"), b.get("parent_run_id", ""), b.get("depth", 0))
-    want = (subject, run, parent, 1 if parent else 0)
+    inv = b.get("invoker") or {}
+    got = (inv.get("subject"), inv.get("email", ""), b.get("run_id"), b.get("parent_run_id", ""), b.get("depth", 0))
+    want = (subject, email, run, parent, 1 if parent else 0)
     if got != want:
-        print("event on line %d is bound as (subject, run, parent, depth) %r, not %r" % (i, got, want))
+        print("event on line %d is bound as (subject, email, run, parent, depth) %r, not %r" % (i, got, want))
         sys.exit(1)
     n += 1
 if n < 1:

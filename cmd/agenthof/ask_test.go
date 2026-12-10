@@ -1424,6 +1424,10 @@ func TestReceiptInvokerHonesty(t *testing.T) {
 	if !strings.Contains(enf, "invoker: dana (oidc, verified)") || strings.Contains(asr, "invoker:") {
 		t.Errorf("an oidc invoker belongs under enforced:\nenforced=%s\nasserted=%s", enf, asr)
 	}
+	enf, _ = render(identity.Invoker{Subject: "s-1", Email: "dana@example.com", Issuer: "https://idp", Method: "oidc"})
+	if !strings.Contains(enf, "invoker: dana@example.com (oidc, verified)") || strings.Contains(enf, "s-1") {
+		t.Fatalf("an OIDC invoker with a verified email must show the email, not the sub:\n%s", enf)
+	}
 }
 
 func TestReceiptMissingChildLedger(t *testing.T) {

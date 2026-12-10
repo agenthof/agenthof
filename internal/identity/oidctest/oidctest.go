@@ -61,9 +61,29 @@ func NewServer(t testing.TB, key *rsa.PrivateKey) *httptest.Server {
 	return srv
 }
 
-// MintToken hand-builds an RS256-signed JWT with the given claims.
+// DefaultEmail is the verified email MintToken adds to a token whose claims
+// do not mention one.
+const DefaultEmail = "verified@example.com"
+
+// MintToken hand-builds an RS256-signed JWT with the given claims. A claim
+// the caller does not set gets a default so a token verifies as a person:
+// "email" is DefaultEmail and "email_verified" is true. A caller that sets
+// either claim, even to "" or false, keeps its value — that is how a test
+// mints an unverified or email-less token. "sub" is never defaulted.
 func MintToken(t testing.TB, key *rsa.PrivateKey, claims map[string]any) string {
 	t.Helper()
+
+	withDefaults := make(map[string]any, len(claims)+2)
+	for k, v := range claims {
+		withDefaults[k] = v
+	}
+	if _, ok := withDefaults["email"]; !ok {
+		withDefaults["email"] = DefaultEmail
+	}
+	if _, ok := withDefaults["email_verified"]; !ok {
+		withDefaults["email_verified"] = true
+	}
+	claims = withDefaults
 
 	header := map[string]any{"alg": "RS256", "kid": "test", "typ": "JWT"}
 	headerJSON, err := json.Marshal(header)

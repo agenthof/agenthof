@@ -53,7 +53,8 @@ a boundary Agenthof itself holds:
   control operation, or applying or reading configuration over the API, without
   passing that authorization — outside the documented first-apply bootstrap —
   is a vulnerability. (An authenticated caller may read any run and the audit
-  timeline, and cancel any run the server hosts; per-run isolation between
+  timeline, and cancel any run the server hosts, except that a run awaiting a consent
+  decision can be cancelled only by its own invoker; per-run isolation between
   invokers is not a boundary Agenthof currently promises.)
 - **Ledger forgery or suppression beyond the documented limits.** The hash
   chain catches accidental corruption and casual tampering; a forgery the

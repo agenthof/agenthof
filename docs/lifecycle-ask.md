@@ -284,7 +284,10 @@ When a pick needs confirmation, the run also records the consent. An
 matching `--approve`, or the input ended with no answer), or `cancelled` (the
 prompt was interrupted or could not be read). The identity that decided is
 recorded for an interactive answer, a pre-consent and a decline; a
-`no_consent` or `cancelled` resolution names none, because nobody decided. If
+`no_consent` or `cancelled` resolution at the terminal names none, because
+nobody decided. The same holds for a timeout or shutdown under `serve`; but
+when the run's own invoker cancels a run paused on consent, the denial names
+that invoker. If
 the consent cannot be recorded, the leaf does not run. For script authors:
 `--approve` grants the specific pick it names, even if a later configuration
 change would raise that pick's risk.

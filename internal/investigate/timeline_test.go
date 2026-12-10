@@ -502,3 +502,26 @@ func TestSourcesCarryCompleteness(t *testing.T) {
 		t.Fatalf("%s", doc)
 	}
 }
+
+// --invoker matches a record by its verified email as well as by subject.
+func TestTimelineInvokerFilterMatchesEmailOrSubject(t *testing.T) {
+	dir := t.TempDir()
+	oidc := identity.Invoker{Subject: "s-1", Email: "dana@example.com", Issuer: "iss", Method: "oidc"}
+	writeRun(t, dir, "r-1", []engine.Event{
+		{Time: time.Now().Add(-time.Hour), Type: "step_started", Agent: "coder", Binding: engine.Binding{RunID: "r-1", Invoker: oidc}},
+	})
+	missingControl := filepath.Join(t.TempDir(), "control.jsonl")
+	for _, v := range []string{"dana@example.com", "s-1"} {
+		res, err := Timeline(dir, missingControl, Filter{Invoker: v}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Events) != 1 || res.Events[0].Invoker.Email != "dana@example.com" || res.Events[0].Invoker.Display() != "dana@example.com" {
+			t.Fatalf("--invoker %q: got %+v", v, res.Events)
+		}
+	}
+	res, err := Timeline(dir, missingControl, Filter{Invoker: "other@example.com"}, Options{})
+	if err != nil || len(res.Events) != 0 {
+		t.Fatalf("non-matching filter: %v %+v", err, res.Events)
+	}
+}

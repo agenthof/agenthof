@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -77,22 +78,60 @@ func (o OIDC) verify(clientCtx context.Context, provider *oidc.Provider, rawToke
 	}
 
 	var claims struct {
-		Email  string   `json:"email"`
-		Groups []string `json:"groups"`
+		Email         string       `json:"email"`
+		EmailVerified flexVerified `json:"email_verified"`
+		Groups        []string     `json:"groups"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		return Invoker{}, fmt.Errorf("oidc claims: %w", err)
 	}
-
-	subject := claims.Email
-	if subject == "" {
-		subject = idToken.Subject
+	// The invoker is a person the issuer vouches for by email. The reason is
+	// fixed: the claim values are token input and are never echoed.
+	if claims.Email == "" || !bool(claims.EmailVerified) {
+		return Invoker{}, ErrNoVerifiedEmail
+	}
+	// sub is the authorization anchor: an issuer that omits it would make
+	// every such token the same identity.
+	if idToken.Subject == "" {
+		return Invoker{}, errors.New("oidc: token has no subject")
 	}
 
+	// Subject is the issuer-scoped sub, not the email: an email is mutable
+	// and a provider may let a user pick one, so per-object authorization
+	// must not rest on it. The email is carried for display only.
 	return Invoker{
-		Subject: subject,
+		Subject: idToken.Subject,
+		Email:   claims.Email,
 		Issuer:  o.IssuerURL,
 		Method:  "oidc",
 		Groups:  claims.Groups,
 	}, nil
+}
+
+// ErrNoVerifiedEmail marks a token rejected for lacking a verified email
+// (no email claim, or email_verified not true). Its text is fixed and carries
+// no claim value, so a server may log it; it is never relayed to a client.
+var ErrNoVerifiedEmail = errors.New("oidc: token has no verified email")
+
+// flexVerified decodes the email_verified claim tolerantly: JSON true or the
+// exact string "true" is verified (some providers send a string); every other
+// value, of any type, is unverified. It never errors, so a malformed claim
+// reaches the single fixed "no verified email" rejection.
+type flexVerified bool
+
+func (f *flexVerified) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		*f = false
+		return nil
+	}
+	switch x := v.(type) {
+	case bool:
+		*f = flexVerified(x)
+	case string:
+		*f = x == "true"
+	default:
+		*f = false
+	}
+	return nil
 }

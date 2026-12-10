@@ -427,7 +427,7 @@ func cmdAuditAnchor(args []string, out, stderr io.Writer) int {
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; integrity.yaml and anchor.pub are read from beside it")
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
-	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); a production cron presents this, not --as/--groups")
+	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); a production cron presents this, not --as/--groups; it must carry a verified email")
 	timeout := fs.Duration("timeout", 30*time.Second, "bound on the whole exchange with the log")
 	runID := fs.String("run", "", "anchor this finished run's ledger (needs anchor_runs: on-demand); the proof is written beside it as <run-id>.anchor")
 	pending := fs.Bool("pending", false, "anchor every finished run not yet anchored, up to --limit (needs anchor_runs: on-demand)")

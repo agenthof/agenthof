@@ -65,7 +65,7 @@ type Prepared interface {
 // AskPause is the seam a consent-gated ask pick waits on. Pause blocks until
 // the request is resolved (a resume, a timeout or a cancel) and returns the
 // decision; mode is the ledger's decision mode and approver is set only when
-// an identity actually decided. It carries primitives only so the host's
+// an identity actually decided (a resume, or the invoker cancelling the paused run). It carries primitives only so the host's
 // orchestration does not depend on serve's run bookkeeping.
 type AskPause interface {
 	Pause(ctx context.Context, runID, requestID, subject, reason string) (granted bool, mode string, approver *identity.Invoker)
@@ -73,8 +73,11 @@ type AskPause interface {
 
 // servePause is the real AskPause: it parks the run on the table's arbiter
 // and waits for a resume, the timeout or a cancel — whichever the arbiter
-// accepts first. All three resolve through runTable.resolvePending, so a
-// resume racing the timer (or a cancel) can never resolve one request twice:
+// accepts first. Every resolver resolves the request under the table lock
+// through resolveLocked (resume, timer and context cancel via
+// resolvePending; the invoker's paused-cancel via cancelRun; finish drains a
+// waiter still parked at teardown separately), so a resume
+// racing the timer (or a cancel) can never resolve one request twice:
 // a loser reads the winner's decision off the buffered channel instead of
 // inventing its own.
 type servePause struct {

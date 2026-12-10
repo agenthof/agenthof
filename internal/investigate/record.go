@@ -15,9 +15,18 @@ import (
 // Invoker is the normalized identity of whoever caused a Record's event.
 type Invoker struct {
 	Subject    string `json:"subject"`
+	Email      string `json:"email,omitempty"`
 	Issuer     string `json:"issuer"`
 	Method     string `json:"method"`
 	AssertedAs string `json:"asserted_as,omitempty"`
+}
+
+// Display is the readable identity: the verified email, else the subject.
+func (i Invoker) Display() string {
+	if i.Email != "" {
+		return i.Email
+	}
+	return i.Subject
 }
 
 // Record is the unified, source-agnostic shape that both run events and
@@ -140,6 +149,7 @@ func normalizeRun(e engine.Event, lineIdx int) Record {
 		Kind:   e.Type,
 		Invoker: Invoker{
 			Subject: e.Binding.Invoker.Subject,
+			Email:   e.Binding.Invoker.Email,
 			Issuer:  e.Binding.Invoker.Issuer,
 			Method:  e.Binding.Invoker.Method,
 		},
@@ -196,6 +206,7 @@ func normalizeControl(d control.DecodedEvent, verdict *anchorverify.Result) Reco
 		Kind:   d.Action,
 		Invoker: Invoker{
 			Subject:    d.Invoker.Subject,
+			Email:      d.Invoker.Email,
 			Issuer:     d.Invoker.Issuer,
 			Method:     d.Invoker.Method,
 			AssertedAs: d.AssertedAs,

@@ -145,6 +145,9 @@ func (p *idp) mint(w http.ResponseWriter, r *http.Request) {
 	claims := map[string]any{"iss": p.issuer, "sub": req.Sub, "aud": req.Aud, "iat": now.Unix(), "exp": now.Add(p.lifetime).Unix()}
 	if req.Email != "" {
 		claims["email"] = req.Email
+		// The stub vouches for the address it is told to mint: the engine
+		// accepts an email only when the issuer marks it verified.
+		claims["email_verified"] = true
 	}
 	if len(req.Groups) > 0 {
 		claims["groups"] = req.Groups

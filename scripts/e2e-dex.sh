@@ -68,6 +68,17 @@ RUNID=$(echo "$OUT" | sed -n 's/^run \(r-[a-f0-9]*\) finished.*/\1/p')
 AUDIT=$(go run ./cmd/agenthof audit "$RUNID" --log-dir "$WORK/logs")
 echo "$AUDIT"
 echo "$AUDIT" | grep -q "invoked by dana@example.com (oidc, issuer http://localhost:5556/dex)"
+# A dex user carries a verified email: the run is attributed to it readably,
+# while the recorded subject is dex's opaque sub (never the email) and the
+# verified email rides alongside it.
+CLAIMS=$(echo "$TOKEN" | jq -R -r 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | . + ("=" * ((4 - (length % 4)) % 4)) | @base64d')
+[ "$(echo "$CLAIMS" | jq -r '.email')" = "dana@example.com" ] || { echo "dex id_token carries no email" >&2; exit 1; }
+[ "$(echo "$CLAIMS" | jq -r '.email_verified')" = "true" ] || { echo "dex id_token email is not verified" >&2; exit 1; }
+SUB=$(echo "$CLAIMS" | jq -r '.sub')
+[ -n "$SUB" ] && [ "$SUB" != "null" ] && [ "$SUB" != "dana@example.com" ] || { echo "dex sub is empty or the email" >&2; exit 1; }
+INV=$(head -n1 "$WORK/logs/$RUNID.jsonl" | jq -c '.binding.invoker')
+[ "$(echo "$INV" | jq -r '.subject')" = "$SUB" ] || { echo "ledger subject is not the dex sub: $INV" >&2; exit 1; }
+[ "$(echo "$INV" | jq -r '.email')" = "dana@example.com" ] || { echo "ledger does not record the verified email: $INV" >&2; exit 1; }
 echo "$AUDIT" | grep -q "ledger integrity: verified"
 echo "$AUDIT" | grep -q "ledger completeness: complete (" || { echo "ledger does not account for itself" >&2; exit 1; }
 echo "e2e-dex: PASS"

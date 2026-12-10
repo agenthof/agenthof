@@ -114,15 +114,15 @@ func ConfigJoin(events []control.DecodedEvent, verdict string, runHash string, r
 		return fmt.Sprintf("config %s — no install on record", runHash)
 	case install.Action == "apply":
 		return fmt.Sprintf("config %s — applied by %s (%s) at %s",
-			runHash, install.Invoker.Subject, install.Invoker.Method, install.Time.Format(time.RFC3339))
+			runHash, install.Invoker.Display(), install.Invoker.Method, install.Time.Format(time.RFC3339))
 	case install.Action == "vouch":
 		return fmt.Sprintf("config %s — vouched for by %s (%s) at %s",
-			runHash, install.Invoker.Subject, install.Invoker.Method, install.Time.Format(time.RFC3339))
+			runHash, install.Invoker.Display(), install.Invoker.Method, install.Time.Format(time.RFC3339))
 	}
 	state := "disabled"
 	if install.Action == "enable" {
 		state = "enabled"
 	}
 	return fmt.Sprintf("config %s — installed by %s (%s) at %s (kill switch: %s agent %s)",
-		runHash, install.Invoker.Subject, install.Invoker.Method, install.Time.Format(time.RFC3339), state, install.Agent)
+		runHash, install.Invoker.Display(), install.Invoker.Method, install.Time.Format(time.RFC3339), state, install.Agent)
 }

@@ -1345,6 +1345,11 @@ OIDC ID token instead (env `AGENTHOF_TOKEN` fallback); when given, identity
 comes from the verified token rather than `--as`/`--groups`, and
 `AGENTHOF_OIDC_ISSUER` must be set in the environment or the command exits
 2 (a usage error, no control event recorded) before doing anything else.
+Every OIDC invoker token must carry a verified email (`email` with
+`email_verified: true`); a token without one — including a machine or service
+token, or one from an identity provider that omits the claim — is rejected.
+This is a deliberate floor, since the invoker is a human; configure the
+provider's email scope accordingly.
 `AGENTHOF_OIDC_CLIENT_ID` (default `agenthof`) is the audience a token must
 name; `AGENTHOF_OIDC_AUDIENCE`, when set, is a second accepted audience —
 the resource-server audience of an access token minted for Agenthof's API
@@ -1450,7 +1455,8 @@ that end of the window open.
 `agenthof investigate` only. Each is an **exact-match** filter — no
 normalization, no substring matching:
 
-- `--invoker <subject>` matches the invoker's subject exactly as recorded.
+- `--invoker <subject-or-email>` matches the invoker's subject or its
+  verified email exactly as recorded.
 - `--agent <name>` matches the agent name exactly.
 - `--run <run-id>` narrows the timeline to that run **and every run spawned
   under it** (a delegation tree: each child ledger names its parent, so the
@@ -1967,7 +1973,7 @@ The `integrity` verdict's `broken` covers a set fault too: a boundary that does 
       "time": "2026-09-20T18:10:00Z",
       "source": "control",
       "kind": "anchor",
-      "invoker": { "subject": "anchor-cron@example.com", "issuer": "https://issuer.example", "method": "oidc" },
+      "invoker": { "subject": "CgZhbmNob3I", "email": "anchor-cron@example.com", "issuer": "https://issuer.example", "method": "oidc" },
       "outcome": "success",
       "seq": 3,
       "anchor": {
@@ -2007,7 +2013,8 @@ Field notes:
   `artifact_sha`, `seq`, `parent_run_id`, or `depth` applies to it (all
   `omitempty`; `parent_run_id` and `depth` place a spawned child run in its
   delegation tree, and a root run has neither); `invoker` is
-  always present, with `subject`, `issuer`, `method`, and — for a control
+  always present, with `subject`, `issuer`, `method`, `email` (the verified
+  email of an OIDC invoker, omitted otherwise), and — for a control
   event recorded with `--as` — `asserted_as`. All timestamps are RFC3339
   UTC. There is **no `witness` field** — it is deliberately left out of this
   contract.
@@ -2040,13 +2047,13 @@ that put that exact config on record, drawn from `--control-log` (default
 `.agenthof/control.jsonl`). Six forms, verbatim:
 
 - A matching install at or before the run started — a successful `apply`:
-  `config sha256:<hash> — applied by <subject> (<method>) at <RFC3339 time>`
+  `config sha256:<hash> — applied by <identity> (<method>) at <RFC3339 time>`
 - …or a successful kill-switch flip against an installed snapshot:
-  `config sha256:<hash> — installed by <subject> (<method>) at <RFC3339 time> (kill switch: <enabled|disabled> agent <name>)`
+  `config sha256:<hash> — installed by <identity> (<method>) at <RFC3339 time> (kill switch: <enabled|disabled> agent <name>)`
 - …or a successful `config vouch` (an install whose own record never landed,
   put on record afterwards — a healed kill-switch gap reads this way, not as a
   flip):
-  `config sha256:<hash> — vouched for by <subject> (<method>) at <RFC3339 time>`
+  `config sha256:<hash> — vouched for by <identity> (<method>) at <RFC3339 time>`
 - The hash matches only a later install — the install→record gap put on
   record later, or clock skew — none at or before the run's start:
   `config sha256:<hash> — no install on record at the run's start (matches a later apply, kill-switch flip or vouch)`

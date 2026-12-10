@@ -75,7 +75,7 @@ func cmdAuditSeal(args []string, out io.Writer) int {
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; integrity.yaml, installed/ and installed.lock are read from beside it; the sealed segments and the manifest are created beside it")
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
-	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); a production cron presents this, not --as/--groups")
+	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); a production cron presents this, not --as/--groups; it must carry a verified email")
 	ifLarger := fs.String("if-larger-than", "", "seal only if the active segment is strictly larger than this size (bytes; k, m or g suffix, 1024-based); otherwise print and exit 0, nothing recorded")
 	sinkTimeout := fs.Duration("sink-timeout", 2*time.Minute, "bound on each call to the write-once sink")
 	fs.SetOutput(out)

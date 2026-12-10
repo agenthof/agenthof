@@ -96,18 +96,27 @@ func (s *Server) listRuns(w http.ResponseWriter, _ *http.Request, _ identity.Inv
 // records cancelled at or after the current step, while a hosted ask's
 // orchestration ends its ledger "failed" (reason "confirmation ended" when
 // cancelled while paused). 404 for a run not hosted here
-// (an on-disk run has nothing to cancel), 409 for one already over.
+// (an on-disk run has nothing to cancel), 409 for one already over. A run
+// paused on an approval can be cancelled only by its own invoker (403
+// otherwise, nothing consumed); that cancel is recorded as a denial
+// attributed to them.
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, inv identity.Invoker, _ string) {
 	id, ok := runID(w, r)
 	if !ok {
 		return
 	}
-	st, found, running := s.runs.cancelRun(id)
-	switch {
-	case !found:
+	st, out := s.runs.cancelRun(id, inv)
+	switch out {
+	case cancelNotFound:
 		http.Error(w, "run not hosted here", http.StatusNotFound)
-	case !running:
+	case cancelNotActive:
 		http.Error(w, "run is not running", http.StatusConflict)
+	case cancelForbidden:
+		s.logger.Warn("cancel refused: caller is not the paused run's invoker", "run", id, "caller", inv.Subject, "issuer", inv.Issuer)
+		http.Error(w, "forbidden", http.StatusForbidden)
+	case cancelInconsistent:
+		s.logger.Error("cancel refused: run is paused with no pending request", "run", id)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 	default:
 		s.logger.Info("run cancel requested", "run", id, "invoker", inv.Subject)
 		writeJSON(w, http.StatusAccepted, st.wire())

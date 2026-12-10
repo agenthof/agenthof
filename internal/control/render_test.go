@@ -506,3 +506,18 @@ func TestRenderLabelsARunScopedAnchor(t *testing.T) {
 		t.Fatalf("control characters must not reach the terminal:\n%q", out)
 	}
 }
+
+// The control "who" prefers the verified email, falling back to the subject.
+func TestControlRenderWhoPrefersEmail(t *testing.T) {
+	with := ledger.Record{Raw: []byte(`{"v":"control/1","seq":1,"time":"2026-09-21T10:01:00Z","action":"apply","outcome":"success",` +
+		`"invoker":{"subject":"s-1","email":"dana@example.com","issuer":"iss","method":"oidc"},` +
+		`"witness":{"os_user":"dana","hostname":"host"},"prev":""}`)}
+	out := control.Render([]ledger.Record{with}, ledger.Head{Count: 1}, nil)
+	if !strings.Contains(out, "dana@example.com (oidc)") || strings.Contains(out, "s-1") {
+		t.Fatalf("want email as who:\n%s", out)
+	}
+	out = control.Render([]ledger.Record{rec(1, "apply", "", "success", "s-1", "asserted")}, ledger.Head{Count: 1}, nil)
+	if !strings.Contains(out, "s-1 (asserted)") {
+		t.Fatalf("want subject fallback:\n%s", out)
+	}
+}

@@ -333,8 +333,9 @@ echo "Token (first 50 chars): ${TOKEN:0:50}..."
 ```
 
 The `email` scope is required: without it, dex's ID token carries only the
-opaque `sub` claim (no `email`), and the audit trail below would show that
-opaque subject instead of `dana@example.com`.
+opaque `sub` claim (no `email`), and authentication fails, because every
+OIDC token must carry a verified email. With it, the audit trail below shows
+`dana@example.com`.
 
 Set OIDC environment variables:
 

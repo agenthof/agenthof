@@ -35,7 +35,7 @@ func TestCachedOIDCDiscoversOnce(t *testing.T) {
 	tok := oidctest.MintToken(t, key, map[string]any{"iss": srv.URL, "aud": "agenthof", "exp": time.Now().Add(time.Hour).Unix(), "sub": "u-1", "email": "dana@example.com"})
 	for range 3 {
 		inv, err := c.Authenticate(context.Background(), tok)
-		if err != nil || inv.Subject != "dana@example.com" || inv.Method != "oidc" {
+		if err != nil || inv.Subject != "u-1" || inv.Email != "dana@example.com" || inv.Method != "oidc" {
 			t.Fatalf("inv=%+v err=%v", inv, err)
 		}
 	}

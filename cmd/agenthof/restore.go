@@ -71,7 +71,7 @@ func cmdAuditRestoreControl(args []string, out io.Writer) int {
 	cfgDir := fs.String("config", "./config", "config directory; its roles decide who may restore only until a configuration is installed")
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
-	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups")
+	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
 	var segments []int
 	fs.Func("segment", "restore only this sealed segment (repeatable); refused when it is not the one at fault", func(s string) error {
 		n, err := strconv.Atoi(s)

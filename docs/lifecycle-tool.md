@@ -164,8 +164,9 @@ Step by step:
    `AGENTHOF_OIDC_ISSUER` and its audience (the client id,
    `AGENTHOF_OIDC_CLIENT_ID`; when `AGENTHOF_OIDC_AUDIENCE` is also set, a
    token may name either). The invoker in the binding comes from the
-   token's own claims — its `email`, or its opaque subject when there is
-   none — the same identity that was already recorded on every event;
+   token's own claims — its issuer-scoped `sub` as the subject, with the
+   token's verified `email` (which is required) recorded as its readable
+   identity — the same identity that was already recorded on every event;
    on-behalf-of adds nothing to it and never derives it from any upstream
    token. The verified token is kept for the run, in memory, and
    handed to the per-run gateway. It goes nowhere else: not to the engine,
@@ -388,8 +389,7 @@ refresh — that re-sends it and fails: a later step fails to start (`tool
 proxy start failed`), or a mid-step call is recorded `failed`. There is no
 refresh token, and Agenthof does not re-authenticate. A first-contact
 exchange failure is recorded as a generic start failure, indistinguishable
-in the ledger from any other upstream that could not be reached. A token that carries no `email` claim is recorded under its opaque
-subject, and a token with no `groups` claim asserts no groups. And Agenthof
+in the ledger from any other upstream that could not be reached. A token that carries no verified email (no `email` claim, or `email_verified` not true) is refused: every OIDC invoker token must carry one, including a machine or service token, so an operator configures the identity provider's email scope accordingly. A token with no `groups` claim asserts no groups. And Agenthof
 trusts its configured issuer and each resource's token endpoint as it trusts
 any configured provider: a hostile one could mint what it likes.
 
