@@ -349,7 +349,7 @@ echo "config isolation: the working AND the installed gateway.yaml are unreadabl
 : >"$WORK/provider.jsonl"
 SUP_AT="$(wc -l <"$WORK/refspawn.err" | tr -d ' ')"
 PROMPT="what is a mutex $NONCE"
-ASK_OUT="$("$WORK/agenthof" ask --yes "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "$PROMPT" 2>"$WORK/ask.err")" || { cat "$WORK/ask.err" >&2; fail "ask failed"; }
+ASK_OUT="$("$WORK/agenthof" ask --approve generic-chat/generic-chat "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "$PROMPT" 2>"$WORK/ask.err")" || { cat "$WORK/ask.err" >&2; fail "ask failed"; }
 tail -n "+$((SUP_AT + 1))" "$WORK/refspawn.err" >"$WORK/sup-tail.err"
 cat "$WORK/ask.err"
 [ "$ASK_OUT" = "answered:$NONCE" ] || { echo "stdout: $ASK_OUT"; fail "stdout is not exactly the provider's answer"; }
@@ -358,6 +358,12 @@ ASK_RUN="$(sed -n 's/^ask \(r-[a-f0-9]*\): picked generic-chat\/generic-chat$/\1
 AL="$(ledger "$ASK_RUN")"
 [ "$(count "$AL" spawn succeeded)" = 2 ] || fail "expected two succeeded spawns (the classifier, the leaf) on the ask ledger"
 [ "$(field "$AL" workflow_finished status)" = succeeded ] || fail "the ask run did not finish succeeded"
+# The consent gate is on the orchestrator's own ledger: a request and a grant
+# resolved by the pre-consent, naming the pick.
+[ "$(field "$AL" approval_requested consent_subject)" = "generic-chat/generic-chat" ] || fail "the ask ledger does not record the consent request for the pick"
+[ "$(field "$AL" approval_resolved decision)" = granted ] || fail "the ask ledger does not record the consent as granted"
+[ "$(field "$AL" approval_resolved decision_mode)" = pre_consented ] || fail "the ask ledger does not record the grant as pre_consented"
+[ "$(field "$AL" approval_resolved consent_subject)" = "generic-chat/generic-chat" ] || fail "the grant does not name the pick"
 for a in router-chat generic-chat; do
 	case "$a" in router-chat) want="$RC_HASH" ;; *) want="$GC_HASH" ;; esac
 	[ "$(ran_of "$AL" "$a")" = "host-program $want" ] || { ran_of "$AL" "$a"; fail "the spawn's child_artifact for $a is not the host-program hash computed here ($want)"; }
@@ -413,7 +419,7 @@ echo "ask: classifier and leaf each ran contained and hash-bound, the answer alo
 # (f) the confirm gate follows the reachable may_spawn tree. spawn-leaf is
 # grounded and read-only itself, but may spawn writer-kid, whose agent holds a
 # read-write tool grant. The classifier (always answering "1") is pointed at it
-# by listing it FIRST on the orchestrator's menu. Asked WITHOUT --yes and with
+# by listing it FIRST on the orchestrator's menu. Asked WITHOUT --approve and with
 # no terminal, ask must refuse BEFORE running anything: it names the spawned
 # child and its write, exits non-zero, prints nothing on stdout, and the
 # provider sees the classifier call only — no answering call, no leaf run.
@@ -481,11 +487,16 @@ GATE_OUT="$(: | "$WORK/agenthof" ask "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --ar
 GATE_RC=$?
 set -e
 cat "$WORK/ask-gate.err"
-[ "$GATE_RC" -ne 0 ] || fail "ask of a leaf that can spawn a writer, without --yes, exited 0"
+[ "$GATE_RC" -ne 0 ] || fail "ask of a leaf that can spawn a writer, without --approve, exited 0"
 [ -z "$GATE_OUT" ] || { echo "stdout: $GATE_OUT"; fail "a refused ask printed something on stdout"; }
 grep -q "picked spawn-leaf/spawn-leaf" "$WORK/ask-gate.err" || fail "the classifier did not pick spawn-leaf/spawn-leaf"
 grep -q "can spawn writer-kid/writer-wf, which can write to your store, directly or through an agent it spawns" "$WORK/ask-gate.err" || fail "the refusal does not name the spawned writer and its write"
-grep -q "re-run with --yes" "$WORK/ask-gate.err" || fail "the refusal does not say to re-run with --yes"
+grep -q "re-run with --approve" "$WORK/ask-gate.err" || fail "the refusal does not say to re-run with --approve"
+GATE_RUN="$(sed -n 's/^ask \(r-[a-f0-9]*\): picked spawn-leaf\/spawn-leaf$/\1/p' "$WORK/ask-gate.err")"
+[ -n "$GATE_RUN" ] || fail "no run id for the refused spawn-tree ask"
+[ "$(field "$(ledger "$GATE_RUN")" approval_resolved decision)" = denied ] || fail "the refused spawn-tree ask did not record a denied consent"
+[ "$(field "$(ledger "$GATE_RUN")" approval_resolved decision_mode)" = no_consent ] || fail "the refused spawn-tree ask did not record no_consent"
+[ "$(field "$(ledger "$GATE_RUN")" approval_resolved consent_subject)" = "spawn-leaf/spawn-leaf via writer-kid/writer-wf" ] || fail "the denied consent does not name the pick and the spawned writer"
 python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused leaf ran"
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -510,7 +521,7 @@ echo "confirm gate: a grounded read-only leaf that can spawn a writer is refused
 # exec-kid, which is ALSO grounded and holds no write grant but declares an
 # exec: block. Nothing else about the tree warrants a confirm (no ungrounded
 # child, no write), so the exec reason is the only thing that can stop the run.
-# Asked WITHOUT --yes and with no terminal, ask refuses before running anything
+# Asked WITHOUT --approve and with no terminal, ask refuses before running anything
 # (the exec runtime need not be reachable) and the provider sees the classifier
 # call only.
 cat >"$CFG/agents/exec-leaf.yaml" <<EOC
@@ -567,11 +578,16 @@ EXEC_OUT="$(: | "$WORK/agenthof" ask "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --ar
 EXEC_RC=$?
 set -e
 cat "$WORK/ask-exec.err"
-[ "$EXEC_RC" -ne 0 ] || fail "ask of a leaf that can spawn an exec agent, without --yes, exited 0"
+[ "$EXEC_RC" -ne 0 ] || fail "ask of a leaf that can spawn an exec agent, without --approve, exited 0"
 [ -z "$EXEC_OUT" ] || { echo "stdout: $EXEC_OUT"; fail "a refused ask printed something on stdout"; }
 grep -q "picked exec-leaf/exec-leaf" "$WORK/ask-exec.err" || fail "the classifier did not pick exec-leaf/exec-leaf"
 grep -q "can spawn exec-kid/exec-wf, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns" "$WORK/ask-exec.err" || fail "the refusal does not name the spawned exec agent and its exec runtime"
-grep -q "re-run with --yes" "$WORK/ask-exec.err" || fail "the exec refusal does not say to re-run with --yes"
+grep -q "re-run with --approve" "$WORK/ask-exec.err" || fail "the exec refusal does not say to re-run with --approve"
+EXEC_RUN="$(sed -n 's/^ask \(r-[a-f0-9]*\): picked exec-leaf\/exec-leaf$/\1/p' "$WORK/ask-exec.err")"
+[ -n "$EXEC_RUN" ] || fail "no run id for the refused exec-tree ask"
+[ "$(field "$(ledger "$EXEC_RUN")" approval_resolved decision)" = denied ] || fail "the refused exec-tree ask did not record a denied consent"
+[ "$(field "$(ledger "$EXEC_RUN")" approval_resolved decision_mode)" = no_consent ] || fail "the refused exec-tree ask did not record no_consent"
+[ "$(field "$(ledger "$EXEC_RUN")" approval_resolved consent_subject)" = "exec-leaf/exec-leaf via exec-kid/exec-wf" ] || fail "the denied consent does not name the pick and the spawned exec agent"
 python3 - "$WORK/provider.jsonl" <<'PY' || fail "the provider saw more than the classifier call, so the refused exec leaf ran"
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]

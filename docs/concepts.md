@@ -447,6 +447,16 @@ fix: every writer refuses with the remedy, `agenthof audit seal`, which
 completes it, while reads and runs continue. A damaged sealed segment is never
 repaired in place — it is restored from a copy whose hash the manifest records.
 
+## The consent gate
+
+When a run would do something that needs a person's say-so (for `ask`, running a
+pick that can write, run commands, or give an ungrounded answer), the gate asks
+for consent before the leaf starts. The request and its resolution are events on
+the run's own ledger, recording the decision, how it was reached, and the one
+identity that decided. Consent is a single identity's decision; approval by a
+role or a group is reserved for later. A consent that cannot be recorded is not
+acted on: the run does not proceed.
+
 ## Config is law
 
 Roles, workflows, and agents are declarative data, validated by `apply`

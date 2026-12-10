@@ -183,6 +183,14 @@ func Render(events []engine.Event, head ledger.Head, verr error, comp completene
 			default:
 				fmt.Fprintf(&sb, "  %s  spawn %s → %s %s\n", t, target, run, e.Status)
 			}
+		case "approval_requested":
+			fmt.Fprintf(&sb, "  %s  consent requested — %s (%s)\n", t, e.ConsentSubject, e.Reason)
+		case "approval_resolved":
+			by := ""
+			if e.Approver != nil {
+				by = " by " + e.Approver.Subject
+			}
+			fmt.Fprintf(&sb, "  %s  consent %s (%s) — %s%s\n", t, e.Decision, e.DecisionMode, e.ConsentSubject, by)
 		default:
 			fmt.Fprintf(&sb, "  %s  %s\n", t, e.Type)
 		}
@@ -230,6 +238,10 @@ func refusalDesc(e engine.Event) (string, bool) {
 	case "tool_call":
 		if e.Status == "refused" {
 			return fmt.Sprintf("tool %s refused — %s", e.Tool, e.Reason), true
+		}
+	case "approval_resolved":
+		if e.Decision == "denied" {
+			return fmt.Sprintf("consent %s denied (%s)", e.ConsentSubject, e.DecisionMode), true
 		}
 	case "spawn":
 		if e.Status == "refused" {

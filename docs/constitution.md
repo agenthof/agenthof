@@ -45,6 +45,15 @@ load-bearing: OIDC login and M2M client-credentials. Emerging agent-identity
 standards (token exchange, SPIFFE/WIMSE, IdP agent-SSO products) are optional
 federation upgrades, never prerequisites for a release.
 
+A run may pause for a human to consent to a consequential action before it
+proceeds. The consent decision — grant or denial, its reason, and the identity
+that gave it — is recorded on the run ledger as its own event, so what a human
+approved, or refused, is part of the record rather than a prompt that left no
+trace. This is a consent gate: the run's own invoker consents, and the
+approver is one of the three identities above, not a fourth. A separate,
+role-based approver (four-eyes approval) is a reserved extension and is not
+claimed here.
+
 ## Article III — The ledger
 
 Every action an agent takes, and every refusal (invalid identity, exceeded

@@ -111,7 +111,7 @@ ledger() { echo "$CTL_DIR/runs/$1.jsonl"; }
 # is fatal, and every assertion below is on the attempt that did pick a leaf.
 for attempt in 1 2 3 4; do
 	# shellcheck disable=SC2086
-	ASK_OUT="$("$AGENTHOF" ask --yes $ASK_ARGS $ASK_RUN_DIRS "what is a mutex" 2>"$SCRATCH/ask.err")" || { cat "$SCRATCH/ask.err" >&2; fail "ask failed"; }
+	ASK_OUT="$("$AGENTHOF" ask --approve generic-chat/generic-chat $ASK_ARGS $ASK_RUN_DIRS "what is a mutex" 2>"$SCRATCH/ask.err")" || { cat "$SCRATCH/ask.err" >&2; fail "ask failed"; }
 	grep -q "nothing fits that request" "$SCRATCH/ask.err" || break
 	[ -z "$ASK_OUT" ] || fail "ask said nothing fits yet printed an answer"
 	echo "attempt $attempt: the classifier chose no agent (real-model variance); retrying"
@@ -156,7 +156,7 @@ docker stop "$LITELLM_CID" >/dev/null 2>&1 || fail "could not stop the litellm c
 if curl -s -o /dev/null --max-time 3 http://127.0.0.1:4000/; then fail "LiteLLM still answers after stop, so the falsifier proves nothing"; fi
 set +e
 # shellcheck disable=SC2086
-DOWN_OUT="$("$AGENTHOF" ask --yes $ASK_ARGS $ASK_RUN_DIRS "what is a mutex" 2>"$SCRATCH/ask-down.err")"
+DOWN_OUT="$("$AGENTHOF" ask --approve generic-chat/generic-chat $ASK_ARGS $ASK_RUN_DIRS "what is a mutex" 2>"$SCRATCH/ask-down.err")"
 DOWN_RC=$?
 set -e
 echo "falsifier: ask with LiteLLM down exited $DOWN_RC; stderr tail:"

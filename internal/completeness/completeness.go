@@ -89,6 +89,15 @@ func Check(events []engine.Event) Report {
 			open.doors++
 			total++
 			continue
+		case e.Type == "approval_requested" || e.Type == "approval_resolved":
+			// Consent-gate lifecycle events: recorded in-window between the
+			// classifier spawn and the leaf spawn, carry no door semantics, and are
+			// not counted toward door_calls. They do not advance `prev`, like door
+			// events. Outside a step window they are a gap. Additive (Article VI).
+			if open == nil {
+				return gap(fmt.Sprintf("%s event outside a step window", e.Type))
+			}
+			continue
 		case e.Type == "step_started":
 			if open != nil {
 				return gap(fmt.Sprintf("step %s has no terminal before step_started", open.step))

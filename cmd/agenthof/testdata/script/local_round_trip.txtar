@@ -8,7 +8,7 @@ exec agenthof apply --config cfg --control-log ctl/control.jsonl --as dana@examp
 
 # the base shape alone has no spawn targets yet (enrolling the hub agents adds
 # them): ask refuses, printing nothing
-! exec agenthof ask --yes --as dana@example.com --groups spawn-users --config cfg --control-log ctl/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
+! exec agenthof ask --approve generic-chat/generic-chat --as dana@example.com --groups spawn-users --config cfg --control-log ctl/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
 ! stdout '.|\n'
 stderr 'may_spawn lists no workflow to route to'
 
@@ -18,7 +18,7 @@ exec agenthof apply --config cfg2 --control-log ctl2/control.jsonl --as dana@exa
 
 # the supervisor socket does not exist: the classifier cannot start, ask fails
 # closed with nothing on stdout
-! exec agenthof ask --yes --as dana@example.com --groups spawn-users --config cfg2 --control-log ctl2/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
+! exec agenthof ask --approve generic-chat/generic-chat --as dana@example.com --groups spawn-users --config cfg2 --control-log ctl2/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
 ! stdout '.|\n'
 stderr 'ask r-[0-9a-f]{16}: .*spawn compartment unavailable'
 

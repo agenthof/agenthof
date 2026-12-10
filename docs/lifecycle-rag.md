@@ -63,7 +63,7 @@ agents. The prompt picks the path; the agents do not call each other.
         |                                             |
         v                                             v
   ask routes to rag-ingest                      ask routes to rag-retrieve
-  (read-write grant: CONFIRM, or --yes)         or rag-research (read-only)
+  (read-write grant: CONFIRM, or --approve)     or rag-research (read-only)
         |                                             |
         v                                             v
   contained leaf spawned                        contained leaf spawned
@@ -142,8 +142,8 @@ tool grant. The confirmation gate in
 through only when it is `grounded`, holds no read-write grant, and declares no
 `exec:` grant (checked across everything it can reach through `may_spawn`);
 `rag-ingest` fails the grounding and read-write tests. On a terminal, `ask` asks `[y/N]` and tells you the run will
-write to your store and that this cannot be undone. `--yes` runs it
-non-interactively. With no terminal and no `--yes`, the pick is refused with a
+write to your store and that this cannot be undone. `--approve rag-ingest/rag-ingest` runs it
+non-interactively. With no terminal and no matching `--approve`, the pick is refused with a
 message saying so, because consent is never assumed from a closed input.
 
 ### What the ledger records for an index run
@@ -349,7 +349,7 @@ Shipped today, and the only guarantees on this page:
 - The receipt's evidence-gated provenance line, the `grounded` and `mixed`
   wording, the retrieval note, and the attempted and succeeded door counts.
 - Confirm-on-write: a run with a read-write grant asks before it runs, and
-  `--yes` bypasses the question.
+  `--approve role/workflow` answers the question for that pick.
 
 Reserved for later, not a guarantee: filtering retrieval by note metadata
 beyond the date (for example by source or tag), which the store's filter shape

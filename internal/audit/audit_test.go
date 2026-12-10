@@ -738,3 +738,26 @@ func TestRenderModelCallPrefersCallKind(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderConsent(t *testing.T) {
+	inv := identity.Static("dana@example.com")
+	events := []engine.Event{
+		{Time: ts(5), Type: "approval_requested", ConsentKind: "computed_risk", ConsentSubject: "dev/chat via dev/writer", Reason: "write"},
+		{Time: ts(5), Type: "approval_resolved", ConsentSubject: "dev/chat via dev/writer", Decision: "granted", DecisionMode: "pre_consented", Approver: &inv},
+		{Time: ts(6), Type: "approval_resolved", ConsentSubject: "dev/chat", Decision: "denied", DecisionMode: "no_consent"},
+		{Time: ts(6), Type: "approval_resolved", ConsentSubject: "dev/chat", Decision: "denied", DecisionMode: "future_mode", Approver: &inv},
+	}
+	out := Render(events, ledger.Head{Count: len(events)}, nil, completeness.Check(events), "")
+	for _, want := range []string{
+		"consent requested — dev/chat via dev/writer (write)",
+		"consent granted (pre_consented) — dev/chat via dev/writer by dana@example.com",
+		"consent denied (no_consent) — dev/chat\n",
+		"consent denied (future_mode) — dev/chat by dana@example.com",
+		"refused: 2 refusals in this run",
+		"consent dev/chat denied (no_consent)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}

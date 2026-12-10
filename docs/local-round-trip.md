@@ -89,7 +89,7 @@ In order:
 4. **Applies** the base configuration, **enrolls** both hub agents from their
    signed cards exactly as published, allows the orchestrator to spawn them,
    and applies again.
-5. **Runs `agenthof ask --yes`** with your prompt. The classifier picks an
+5. **Runs `agenthof ask --approve generic-chat/generic-chat`** with your prompt. The classifier picks an
    agent from the menu, the answerer runs as a governed child, and you get the
    answer and the receipt.
 6. **Stops** the processes and the LiteLLM container and removes the work
@@ -110,7 +110,8 @@ Two options change the shape of a run:
   AGENTHOF_GATEWAY_KEY=<value from the handoff>` so the model door can
   authenticate.
 
-The runner passes `--yes` to `ask`, which skips the confirmation prompt. That
+The runner passes `--approve generic-chat/generic-chat` to `ask`, which
+pre-consents to that one pick and skips its confirmation prompt. That
 is reasonable here because the only agents installed are the two hub chat
 agents; see [the confirmation gate](lifecycle-ask.md#the-confirmation-gate) for
 what the prompt guards in a real installation.
