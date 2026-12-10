@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -2396,5 +2397,46 @@ func TestAskYesFlagHint(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "use --approve <role>/<workflow> instead of --yes") {
 		t.Fatalf("stderr = %q", errb.String())
+	}
+}
+
+func TestCliResolverMatchesSlice1(t *testing.T) {
+	inv := identity.Static("dev@x")
+	d := confirmDecision{confirm: true, reason: reasonWrite}
+	mk := func(approve map[string]bool, interactive bool, in string) (*cliResolver, *bytes.Buffer) {
+		var msg bytes.Buffer
+		return &cliResolver{approve: approve, interactive: interactive, in: strings.NewReader(in), msg: &msg,
+			invoker: inv, runID: "r-1", role: "se", workflow: "fix", d: d}, &msg
+	}
+	req := approvalRequest{Subject: "se/fix", Reason: string(reasonWrite)}
+
+	r, msg := mk(map[string]bool{"se/fix": true}, false, "")
+	if got := r.resolve(context.Background(), req, "h"); !got.Granted || got.Mode != "pre_consented" || got.Approver == nil || !reflect.DeepEqual(*got.Approver, inv) || got.RequestID != "" {
+		t.Fatalf("pre_consented: %+v", got)
+	}
+	if msg.Len() != 0 {
+		t.Fatalf("pre_consented printed %q", msg.String())
+	}
+
+	r, msg = mk(nil, false, "")
+	if got := r.resolve(context.Background(), req, "h"); got.Granted || got.Mode != "no_consent" || got.Approver != nil || got.RequestID != "" {
+		t.Fatalf("no_consent: %+v", got)
+	}
+	want := "ask r-1: se/fix will write to your store (this cannot be undone) and there is no terminal to confirm on; re-run with --approve se/fix\n"
+	if msg.String() != want {
+		t.Fatalf("no_consent msg:\n got %q\nwant %q", msg.String(), want)
+	}
+
+	r, _ = mk(nil, true, "y\n")
+	if got := r.resolve(context.Background(), req, "h"); !got.Granted || got.Mode != "interactive" || got.Approver == nil || !reflect.DeepEqual(*got.Approver, inv) || got.RequestID != "" {
+		t.Fatalf("interactive: %+v", got)
+	}
+
+	r, msg = mk(nil, true, "n\n")
+	if got := r.resolve(context.Background(), req, "h"); got.Granted || got.Mode != "declined" || got.Approver == nil {
+		t.Fatalf("declined: %+v", got)
+	}
+	if !strings.HasSuffix(msg.String(), "ask r-1: not run\n") {
+		t.Fatalf("declined msg %q", msg.String())
 	}
 }

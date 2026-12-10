@@ -380,6 +380,7 @@ type orchestration struct {
 	in          io.Reader
 	out, msg    io.Writer
 	served      *servedLeaf
+	resolver    resolver // decides a consent request; nil: the CLI's own
 }
 
 // runOrchestration writes the ask run's ledger and drives the classify →
@@ -453,7 +454,7 @@ func runOrchestration(ctx context.Context, o orchestration) int {
 		approve: o.approve, appendEvent: appendEvent, ledgerFailed: func() bool { return logErr != nil }, invoker: o.bind.Invoker,
 		interactive: o.interactive, outIsTerminal: o.outTerminal,
 		in: o.in, out: o.out, msg: o.msg, runID: o.bind.RunID, logger: o.logger,
-		served: o.served,
+		served: o.served, resolver: o.resolver, head: o.log.Head,
 	}, role, workflow, matched)
 	return finish(status, reason, code)
 }
@@ -675,7 +676,9 @@ type pickRun struct {
 	out, msg      io.Writer
 	runID         string
 	logger        *slog.Logger
-	served        *servedLeaf // when set, filled once a leaf run has been started
+	served        *servedLeaf   // when set, filled once a leaf run has been started
+	resolver      resolver      // decides a consent request; nil: the CLI's own (--approve, then the terminal)
+	head          func() string // the ledger's last-appended chain hash, the consent request id (nil: none)
 }
 
 // servedLeaf records what the receipt needs to know about the picked leaf:
@@ -722,86 +725,37 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 			subject += " via " + d.role + "/" + d.workflow
 		}
 		p.appendEvent(engine.Event{Type: "approval_requested", ConsentKind: "computed_risk", ConsentSubject: subject, Reason: string(d.reason)})
-		// resolve records the decision before the leaf is spawned (or not): the
-		// request and its answer are both on the ledger either way. RequestID is
-		// left empty on this synchronous path.
-		// Only a resolution an identity actually made names an approver; a
-		// no_consent or cancelled one has none, because nobody decided.
-		resolve := func(granted bool, mode string) {
-			decision := "denied"
-			if granted {
-				decision = "granted"
+		// The resolver only decides; dispatchPick stays the sole appender of
+		// both consent events, so the request and its answer are on the ledger
+		// either way, before the leaf is spawned (or not).
+		rs := p.resolver
+		if rs == nil {
+			rs = &cliResolver{
+				approve: p.approve, interactive: p.interactive, in: p.in, msg: p.msg,
+				invoker: p.invoker, runID: p.runID, role: role, workflow: workflow, d: d,
+				ledgerFailed: p.ledgerFailed,
 			}
-			var approver *identity.Invoker
-			if mode == "interactive" || mode == "pre_consented" || mode == "declined" {
-				inv := p.invoker
-				approver = &inv
-			}
-			p.appendEvent(engine.Event{Type: "approval_resolved", ConsentSubject: subject, Decision: decision, DecisionMode: mode, Approver: approver})
 		}
-		switch {
-		case p.approve[role+"/"+workflow]:
-			resolve(true, "pre_consented")
-		case !p.interactive:
-			why := "is not grounded"
-			switch {
-			case d.viaSpawn && d.reason == reasonExec:
-				why = "can spawn " + d.role + "/" + d.workflow + ", which can run allowlisted commands through its exec runtime, directly or through an agent it spawns"
-			case d.reason == reasonExec:
-				why = "can run allowlisted commands through its exec runtime"
-			case d.viaSpawn && d.reason == reasonWrite:
-				why = "can spawn " + d.role + "/" + d.workflow + ", which can write to your store, directly or through an agent it spawns (this cannot be undone)"
-			case d.viaSpawn:
-				why = "can spawn " + d.role + "/" + d.workflow + ", which can give an ungrounded answer, directly or through an agent it spawns"
-			case d.reason == reasonWrite:
-				why = "will write to your store (this cannot be undone)"
-			}
-			_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --approve %s/%s\n", p.runID, role, workflow, why, role, workflow)
-			resolve(false, "no_consent")
-			return "failed", "not confirmed", 1
-		case p.ledgerFailed != nil && p.ledgerFailed():
+		requestID := ""
+		if p.head != nil {
+			requestID = p.head()
+		}
+		res := rs.resolve(ctx, approvalRequest{Subject: subject, Reason: string(d.reason)}, requestID)
+		if res.Mode == modeLedgerFailed {
 			// The request could not be recorded, so a consent could not be
-			// recorded either: do not ask, fail closed.
-			_, _ = fmt.Fprintf(p.msg, "ask %s: run ledger write failed; not run\n", p.runID)
+			// recorded either: fail closed, nothing appended.
 			return "failed", "run ledger write failed", 1
-		default:
-			question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
-			noInput := "this answer is not grounded"
-			switch {
-			case d.viaSpawn && d.reason == reasonExec:
-				question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
-				noInput = "this run can spawn an agent that can run allowlisted commands through its exec runtime"
-			case d.reason == reasonExec:
-				question = fmt.Sprintf("Run %s/%s? It can run allowlisted commands through its exec runtime.", role, workflow)
-				noInput = "this run can run allowlisted commands through its exec runtime"
-			case d.viaSpawn && d.reason == reasonWrite:
-				question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
-				noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
-			case d.viaSpawn:
-				question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
-				noInput = "this run can spawn an agent whose answer is not grounded"
-			case d.reason == reasonWrite:
-				question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
-				noInput = "this run will write to your store, which cannot be undone"
-			}
-			ok, err := confirm(ctx, p.msg, p.in, question, noInput)
-			if errors.Is(err, errNoConfirmation) {
-				// Nobody was there to answer: not a human's decline.
-				_, _ = fmt.Fprintf(p.msg, "ask %s: not run\n", p.runID)
-				resolve(false, "no_consent")
-				return "failed", "not confirmed", 1
-			}
-			if err != nil {
-				_, _ = fmt.Fprintf(p.msg, "ask %s: confirmation ended: %v\n", p.runID, err)
-				resolve(false, "cancelled")
+		}
+		decision := "denied"
+		if res.Granted {
+			decision = "granted"
+		}
+		p.appendEvent(engine.Event{Type: "approval_resolved", ConsentSubject: subject, Decision: decision, DecisionMode: res.Mode, Approver: res.Approver, RequestID: res.RequestID})
+		if !res.Granted {
+			if res.Mode == "cancelled" {
 				return "failed", "confirmation ended", 1
 			}
-			if !ok {
-				_, _ = fmt.Fprintf(p.msg, "ask %s: not run\n", p.runID)
-				resolve(false, "declined")
-				return "failed", "not confirmed", 1
-			}
-			resolve(true, "interactive")
+			return "failed", "not confirmed", 1
 		}
 	}
 	res, err := p.spawn(ctx, role, workflow, p.prompt)
@@ -1331,4 +1285,122 @@ func assertedLine(a config.AgentDef, reads int) string {
 		return fmt.Sprintf("%s: agent-asserted: generated from the model's own knowledge — not your data; %s", a.Name, observed)
 	}
 	return fmt.Sprintf("%s: no provenance declared; %s", a.Name, observed)
+}
+
+// approvalRequest is a consent request as a resolver sees it: the picked
+// subject and the computed-risk reason that made it need confirming.
+type approvalRequest struct {
+	Subject, Reason string
+}
+
+// resolution is a resolver's decision. Mode names how it was reached; the CLI
+// uses pre_consented, interactive, declined, no_consent and cancelled. Approver
+// is set only when an identity actually decided. RequestID is empty on the
+// CLI's synchronous path.
+type resolution struct {
+	Granted   bool
+	Mode      string
+	Approver  *identity.Invoker
+	RequestID string
+}
+
+// modeLedgerFailed is a resolver's report that the request could not be
+// recorded, so no consent may be recorded or asked for: dispatchPick fails
+// closed without appending a resolution.
+const modeLedgerFailed = "ledger_failed"
+
+// resolver decides a consent request. It is called after dispatchPick appends
+// approval_requested (and only if that append succeeded) and never appends
+// itself; requestID is the chain hash of the appended request.
+type resolver interface {
+	resolve(ctx context.Context, req approvalRequest, requestID string) resolution
+}
+
+// cliResolver is the command line's resolver: --approve pre-consent, else a
+// terminal prompt, else a refusal.
+type cliResolver struct {
+	approve      map[string]bool
+	interactive  bool
+	in           io.Reader
+	msg          io.Writer
+	invoker      identity.Invoker
+	runID        string
+	role         string
+	workflow     string
+	d            confirmDecision
+	ledgerFailed func() bool
+}
+
+func (c *cliResolver) resolve(ctx context.Context, _ approvalRequest, _ string) resolution {
+	role, workflow, d := c.role, c.workflow, c.d
+	// Only a resolution an identity actually made names an approver; a
+	// no_consent or cancelled one has none, because nobody decided.
+	res := func(granted bool, mode string) resolution {
+		r := resolution{Granted: granted, Mode: mode}
+		if mode == "interactive" || mode == "pre_consented" || mode == "declined" {
+			inv := c.invoker
+			r.Approver = &inv
+		}
+		return r
+	}
+	switch {
+	case c.approve[role+"/"+workflow]:
+		return res(true, "pre_consented")
+	case !c.interactive:
+		why := "is not grounded"
+		switch {
+		case d.viaSpawn && d.reason == reasonExec:
+			why = "can spawn " + d.role + "/" + d.workflow + ", which can run allowlisted commands through its exec runtime, directly or through an agent it spawns"
+		case d.reason == reasonExec:
+			why = "can run allowlisted commands through its exec runtime"
+		case d.viaSpawn && d.reason == reasonWrite:
+			why = "can spawn " + d.role + "/" + d.workflow + ", which can write to your store, directly or through an agent it spawns (this cannot be undone)"
+		case d.viaSpawn:
+			why = "can spawn " + d.role + "/" + d.workflow + ", which can give an ungrounded answer, directly or through an agent it spawns"
+		case d.reason == reasonWrite:
+			why = "will write to your store (this cannot be undone)"
+		}
+		_, _ = fmt.Fprintf(c.msg, "ask %s: %s/%s %s and there is no terminal to confirm on; re-run with --approve %s/%s\n", c.runID, role, workflow, why, role, workflow)
+		return res(false, "no_consent")
+	case c.ledgerFailed != nil && c.ledgerFailed():
+		// The request could not be recorded, so a consent could not be
+		// recorded either: do not ask, fail closed.
+		_, _ = fmt.Fprintf(c.msg, "ask %s: run ledger write failed; not run\n", c.runID)
+		return resolution{Mode: modeLedgerFailed}
+	default:
+		question := fmt.Sprintf("Run %s/%s? Its answer is not grounded.", role, workflow)
+		noInput := "this answer is not grounded"
+		switch {
+		case d.viaSpawn && d.reason == reasonExec:
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can run allowlisted commands through its exec runtime, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
+			noInput = "this run can spawn an agent that can run allowlisted commands through its exec runtime"
+		case d.reason == reasonExec:
+			question = fmt.Sprintf("Run %s/%s? It can run allowlisted commands through its exec runtime.", role, workflow)
+			noInput = "this run can run allowlisted commands through its exec runtime"
+		case d.viaSpawn && d.reason == reasonWrite:
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can write to your store, directly or through an agent it spawns; this cannot be undone.", role, workflow, d.role, d.workflow)
+			noInput = "this run can spawn an agent that writes to your store, which cannot be undone"
+		case d.viaSpawn:
+			question = fmt.Sprintf("Run %s/%s? It can spawn %s/%s, which can give an ungrounded answer, directly or through an agent it spawns.", role, workflow, d.role, d.workflow)
+			noInput = "this run can spawn an agent whose answer is not grounded"
+		case d.reason == reasonWrite:
+			question = fmt.Sprintf("Run %s/%s? It will write to your store; this cannot be undone.", role, workflow)
+			noInput = "this run will write to your store, which cannot be undone"
+		}
+		ok, err := confirm(ctx, c.msg, c.in, question, noInput)
+		if errors.Is(err, errNoConfirmation) {
+			// Nobody was there to answer: not a human's decline.
+			_, _ = fmt.Fprintf(c.msg, "ask %s: not run\n", c.runID)
+			return res(false, "no_consent")
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(c.msg, "ask %s: confirmation ended: %v\n", c.runID, err)
+			return res(false, "cancelled")
+		}
+		if !ok {
+			_, _ = fmt.Fprintf(c.msg, "ask %s: not run\n", c.runID)
+			return res(false, "declined")
+		}
+		return res(true, "interactive")
+	}
 }

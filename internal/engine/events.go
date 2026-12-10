@@ -221,6 +221,14 @@ func (l *Log) Append(e Event) error {
 	return l.c.Append(data)
 }
 
+// Head returns the chain hash of the last appended record (the genesis hash
+// before any append): a stable id for "the record just written".
+func (l *Log) Head() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.c.Prev()
+}
+
 func (l *Log) Close() error { return l.c.Close() }
 
 // ReadLog loads and verifies the run's ledger. On a torn or broken chain
