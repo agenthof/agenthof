@@ -8,7 +8,7 @@
 # the governed Drive read against a real Drive (Linux/Lima, plus Seatbelt on macOS) —
 # run by judgment on a developer machine, never by CI.
 .DEFAULT_GOAL := help
-.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag
+.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag acceptance-ask-serve
 
 GO ?= go
 UNAME_S ?= $(shell uname -s)
@@ -58,6 +58,11 @@ help:
 	@echo "    (scripts/e2e-ask-seatbelt.sh): the classifier and the answering agent, both signed hub"
 	@echo "    agents, each run contained; the answer, the receipt, the config-dir read denial and a"
 	@echo "    repointed-binary refusal. macOS only; same toolchain note and skip as acceptance-hub."
+	@echo "make acceptance-ask-serve HUB_DIR=<hub checkout>"
+	@echo "    The serve-backed governed ask with verified dex invokers (scripts/e2e-ask-serve-dex.sh):"
+	@echo "    pause on the pick, resume, the full answer to the asking invoker only, another invoker"
+	@echo "    refused with 403, the consent on the ledger. Needs docker; macOS only; skips cleanly"
+	@echo "    like acceptance-ask. By judgment, NEVER CI."
 	@echo "make acceptance-ask-model HUB_DIR=<hub checkout>"
 	@echo "    agenthof ask end to end under the real macOS Seatbelt backend with a REAL model"
 	@echo "    (scripts/e2e-ask-model-seatbelt.sh): scripts/local-round-trip.sh stands up LiteLLM in"
@@ -216,6 +221,13 @@ acceptance-hub:
 # signed hub agents. Local/by-judgment, never CI; skips cleanly like acceptance-hub.
 acceptance-ask:
 	scripts/e2e-ask-seatbelt.sh
+
+# The serve-backed governed ask with verified (dex) invokers: pause on the pick, resume,
+# the full answer to the asking invoker only, 403 for anyone else, the consent on the
+# ledger. Real dex (docker) and the real macOS Seatbelt backend; skips cleanly like
+# acceptance-ask. Local/by-judgment, NEVER CI.
+acceptance-ask-serve:
+	scripts/e2e-ask-serve-dex.sh
 
 # agenthof ask with a real model (Ollama via LiteLLM) under the real macOS Seatbelt
 # backend; setup comes from scripts/local-round-trip.sh. Local/by-judgment, never CI.
