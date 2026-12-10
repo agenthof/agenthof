@@ -331,6 +331,8 @@ wait_host_port "$UP_PORT" "obo-upstream" 127.0.0.1
 wait_host_port "$PROVIDER_PORT" "the provider stand-in"
 
 TOKEN="$(mint u-dana agenthof acceptance-users)"
+# The ledger records the token's sub as the subject and its verified email.
+BOUND_EMAIL=dana@example.com
 [ -n "$TOKEN" ] || fail "the issuer minted no token"
 
 # --- 2. The combined config, from the shared generator: the same scenario as
@@ -546,7 +548,7 @@ fi
 PARENT="$RUNID"
 L="$(ledger "$PARENT")"
 grep -q "invoked by dana@example.com (oidc, issuer $ISSUER)" <<<"$AUDIT" || fail "the run is not attributed to the verified human"
-bound "$L" "$PARENT" dana@example.com
+bound "$L" "$PARENT" u-dana
 accounted "$L"
 [ "$(count "$L" step_succeeded)" = 1 ] || fail "expected exactly one succeeded step"
 ART="$(parent_artifact "$PARENT")"
@@ -636,7 +638,7 @@ CHILDREN="$(field "$L" spawn child_run_id succeeded)"
 for c in $CHILDREN; do
 	CL="$(ledger "$c")"
 	[ -f "$CL" ] || fail "child $c has no ledger of its own"
-	bound "$CL" "$c" dana@example.com "$PARENT"
+	bound "$CL" "$c" u-dana "$PARENT"
 	accounted "$CL"
 	[ "$(field "$CL" workflow_finished status)" = succeeded ] || fail "child $c did not finish succeeded"
 	[ "$(count "$CL" model_call succeeded)" = 1 ] || fail "child $c did not make exactly one governed model call"
@@ -728,7 +730,7 @@ run acceptance-noexec
 grep -q "finished: failed" <<<"$OUT" || fail "an off-allowlist exec must fail the step"
 NOEXEC="$RUNID"
 LN="$(ledger "$NOEXEC")"
-bound "$LN" "$NOEXEC" dana@example.com
+bound "$LN" "$NOEXEC" u-dana
 [ "$(count "$LN" model_call succeeded)" = 1 ] || fail "the model leg before the refusal was not recorded"
 [ "$(count "$LN" exec refused)" = 1 ] || fail "expected exactly one refused exec"
 [ "$(count "$LN" exec)" = 1 ] || fail "the refused run recorded an exec that was not the refusal"
@@ -749,7 +751,7 @@ run acceptance-nospawn
 grep -q "finished: failed" <<<"$OUT" || fail "a may_spawn-denied spawn must fail the step"
 NOSPAWN="$RUNID"
 LS="$(ledger "$NOSPAWN")"
-bound "$LS" "$NOSPAWN" dana@example.com
+bound "$LS" "$NOSPAWN" u-dana
 [ "$(count "$LS" model_call succeeded)" = 1 ] || fail "the model leg was not recorded on the no-spawn run"
 [ "$(count "$LS" exec succeeded)" = 1 ] || fail "the exec leg was not recorded on the no-spawn run"
 [ "$(count "$LS" tool_call succeeded)" = 2 ] || fail "the two tool legs were not recorded on the no-spawn run"

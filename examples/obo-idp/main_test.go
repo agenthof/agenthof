@@ -72,11 +72,15 @@ func TestMintedTokenVerifiesWithARealOIDCClient(t *testing.T) {
 		t.Fatalf("verify: %v", err)
 	}
 	var claims struct {
-		Email  string   `json:"email"`
-		Groups []string `json:"groups"`
+		Email         string   `json:"email"`
+		EmailVerified bool     `json:"email_verified"`
+		Groups        []string `json:"groups"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		t.Fatal(err)
+	}
+	if !claims.EmailVerified {
+		t.Fatal("a minted email is not marked verified; the engine would reject the token")
 	}
 	if idToken.Subject != "u-dana" || claims.Email != "dana@example.com" || len(claims.Groups) != 1 || claims.Groups[0] != "obo-users" {
 		t.Fatalf("claims: sub=%q email=%q groups=%v", idToken.Subject, claims.Email, claims.Groups)
