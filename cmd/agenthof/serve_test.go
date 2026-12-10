@@ -575,6 +575,8 @@ func (s *stubPause) Pause(_ context.Context, runID, requestID, subject, reason s
 	return s.granted, s.mode, s.approver
 }
 
+func (s *stubPause) Answered(string, string) {}
+
 func TestServePauseResolverMapsDecision(t *testing.T) {
 	appr := &identity.Invoker{Subject: "dana@example.com", Issuer: "https://idp.test", Method: "oidc"}
 	sp := &stubPause{granted: true, mode: "interactive", approver: appr}

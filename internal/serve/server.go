@@ -68,6 +68,9 @@ type Prepared interface {
 // an identity actually decided (a resume, or the invoker cancelling the paused run). It carries primitives only so the host's
 // orchestration does not depend on serve's run bookkeeping.
 type AskPause interface {
+	// Answered records the digest of the answer the picked leaf produced; it
+	// is never called for a run that routed nowhere or whose leaf did not answer.
+	Answered(runID, sha string)
 	Pause(ctx context.Context, runID, requestID, subject, reason string) (granted bool, mode string, approver *identity.Invoker)
 }
 
@@ -86,6 +89,8 @@ type servePause struct {
 	maxPending int
 	logger     *slog.Logger
 }
+
+func (sp servePause) Answered(runID, sha string) { sp.runs.setAnswer(runID, sha) }
 
 func (sp servePause) Pause(ctx context.Context, runID, requestID, subject, reason string) (bool, string, *identity.Invoker) {
 	p := &pendingApproval{requestID: requestID, subject: subject, reason: reason, resolve: make(chan decision, 1)}

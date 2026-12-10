@@ -341,6 +341,9 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 		out: io.Discard, msg: logWriter{logger: d.logger, runID: runID}, in: strings.NewReader(""),
 		logger: d.logger, served: &served,
 	})
+	if status == "succeeded" && served.answerSHA != "" {
+		pause.Answered(runID, served.answerSHA)
+	}
 	return engine.Result{RunID: runID, Status: status}, nil
 }
 

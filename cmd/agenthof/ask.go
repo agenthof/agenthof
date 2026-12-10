@@ -740,9 +740,10 @@ type pickRun struct {
 // its child run and the agents its workflow ran, set once the spawn gate
 // reported a child run, and whether that run's answer was printed.
 type servedLeaf struct {
-	answered bool
-	runID    string
-	agents   []config.AgentDef
+	answered  bool
+	answerSHA string // digest of the leaf's answer artifact, set only when it answered
+	runID     string
+	agents    []config.AgentDef
 }
 
 // dispatchPick acts on the classifier's pick: it must be one of the offered
@@ -855,6 +856,7 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 	_, _ = fmt.Fprintln(p.out, body)
 	if p.served != nil {
 		p.served.answered = true
+		p.served.answerSHA = res.OutputSHA
 		p.served.agents = workflowAgents(p.reg, workflow)
 	}
 	return "succeeded", "", 0

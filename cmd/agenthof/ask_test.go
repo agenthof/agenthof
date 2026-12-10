@@ -2537,6 +2537,14 @@ func TestWorkflowStartedCarriesOrigin(t *testing.T) {
 // AskPause and a confirm-required (ungrounded) pick, over an on-disk ledger.
 func servedAskFixture(t *testing.T, pause *stubPause) (status, reason string, code int, events []engine.Event, spawned []string) {
 	t.Helper()
+	status, reason, code, events, spawned, _ = servedAskFixtureLeaf(t, pause)
+	return status, reason, code, events, spawned
+}
+
+// servedAskFixtureLeaf is servedAskFixture that also reports the served leaf
+// the run recorded.
+func servedAskFixtureLeaf(t *testing.T, pause *stubPause) (status, reason string, code int, events []engine.Event, spawned []string, leaf servedLeaf) {
+	t.Helper()
 	cfg := askCfg()
 	reg, errs := registry.Build(cfg)
 	if len(errs) > 0 {
@@ -2570,7 +2578,7 @@ func servedAskFixture(t *testing.T, pause *stubPause) (status, reason string, co
 	if err != nil {
 		t.Fatalf("read ledger: %v", err)
 	}
-	return status, reason, code, events, sp.roles
+	return status, reason, code, events, sp.roles, served
 }
 
 // recordingSpawner is a scriptSpawner that records the roles it spawned.
@@ -2660,5 +2668,20 @@ func TestDispatchPickLedgerFailedSkipsServedPause(t *testing.T) {
 	}
 	if status != "failed" || reason != "run ledger write failed" || code != 1 {
 		t.Fatalf("status=%q reason=%q code=%d", status, reason, code)
+	}
+}
+
+// A served leaf that answered carries its answer digest for serve's /answer; a
+// run whose confirmation was denied (no leaf spawned) carries none.
+func TestServedLeafRecordsAnswerSHAOnlyWhenAnswered(t *testing.T) {
+	appr := identity.Static("approver@x")
+	_, _, code, _, _, leaf := servedAskFixtureLeaf(t, &stubPause{granted: true, mode: "resume", approver: &appr})
+	sum := sha256.Sum256([]byte("the answer"))
+	if code != 0 || !leaf.answered || leaf.answerSHA != hex.EncodeToString(sum[:]) {
+		t.Fatalf("code %d leaf %+v: want the answer's sha256", code, leaf)
+	}
+	_, _, code, _, _, leaf = servedAskFixtureLeaf(t, &stubPause{mode: "timeout"})
+	if code == 0 || leaf.answered || leaf.answerSHA != "" {
+		t.Fatalf("code %d leaf %+v: a denied pick records no answer", code, leaf)
 	}
 }
