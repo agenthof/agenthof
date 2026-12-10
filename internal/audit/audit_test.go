@@ -779,3 +779,17 @@ func TestRenderInvokerPrefersEmail(t *testing.T) {
 		t.Fatalf("want subject fallback:\n%s", out)
 	}
 }
+
+// The consent approver renders as the verified email, falling back to the subject.
+func TestRenderConsentApproverPrefersEmail(t *testing.T) {
+	oidc := identity.Invoker{Subject: "s-1", Email: "dana@example.com", Method: "oidc"}
+	asserted := identity.Invoker{Subject: "s-2", Method: "asserted"}
+	events := []engine.Event{
+		{Time: ts(5), Type: "approval_resolved", ConsentSubject: "a/b", Decision: "granted", DecisionMode: "pre_consented", Approver: &oidc},
+		{Time: ts(6), Type: "approval_resolved", ConsentSubject: "c/d", Decision: "granted", DecisionMode: "pre_consented", Approver: &asserted},
+	}
+	out := Render(events, ledger.Head{Count: len(events)}, nil, completeness.Check(events), "")
+	if !strings.Contains(out, "a/b by dana@example.com") || strings.Contains(out, "s-1") || !strings.Contains(out, "c/d by s-2") {
+		t.Fatalf("approver render:\n%s", out)
+	}
+}

@@ -188,7 +188,7 @@ func Render(events []engine.Event, head ledger.Head, verr error, comp completene
 		case "approval_resolved":
 			by := ""
 			if e.Approver != nil {
-				by = " by " + e.Approver.Subject
+				by = " by " + e.Approver.Display()
 			}
 			fmt.Fprintf(&sb, "  %s  consent %s (%s) — %s%s\n", t, e.Decision, e.DecisionMode, e.ConsentSubject, by)
 		default:

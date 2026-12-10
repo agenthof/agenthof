@@ -1169,9 +1169,9 @@ func renderReceipt(w io.Writer, logDir, runID string, leaf servedLeaf, tools map
 		if e.Type == "workflow_started" {
 			inv := e.Binding.Invoker
 			if inv.Method == "oidc" {
-				_, _ = fmt.Fprintf(w, "  invoker: %s (oidc, verified)\n", inv.Subject)
+				_, _ = fmt.Fprintf(w, "  invoker: %s (oidc, verified)\n", inv.Display())
 			} else {
-				invokerAsserted = fmt.Sprintf("invoker: %s (%s by the caller, not verified)", inv.Subject, inv.Method)
+				invokerAsserted = fmt.Sprintf("invoker: %s (%s by the caller, not verified)", inv.Display(), inv.Method)
 			}
 			break
 		}
