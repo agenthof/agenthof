@@ -219,6 +219,28 @@ func TestOIDCRequiresVerifiedEmailAndKeysOnSub(t *testing.T) {
 	})
 
 	const wantReason = "oidc: token has no verified email"
+	for name, v := range map[string]any{"bool true": true, `string "true"`: "true"} {
+		t.Run("accepted: "+name, func(t *testing.T) {
+			inv, err := o.Authenticate(ctx, mint(map[string]any{"email": "dana@example.com", "email_verified": v}))
+			if err != nil || inv.Email != "dana@example.com" {
+				t.Fatalf("inv=%+v err=%v", inv, err)
+			}
+		})
+	}
+	for name, v := range map[string]any{"string yes": "yes", "number 1": 1, "bool false": false, `string "false"`: "false", "null": nil, "array": []string{"true"}} {
+		t.Run("rejected: "+name, func(t *testing.T) {
+			_, err := o.Authenticate(ctx, mint(map[string]any{"email": "dana@example.com", "email_verified": v}))
+			if err == nil || err.Error() != wantReason {
+				t.Fatalf("err = %v, want fixed %q", err, wantReason)
+			}
+		})
+	}
+	t.Run("empty sub is rejected", func(t *testing.T) {
+		_, err := o.Authenticate(ctx, mint(map[string]any{"sub": "", "email": "dana@example.com", "email_verified": true}))
+		if err == nil || err.Error() != "oidc: token has no subject" {
+			t.Fatalf("err = %v, want fixed no-subject reason", err)
+		}
+	})
 	for name, claims := range map[string]map[string]any{
 		"email_verified false": {"email": "attacker-secret@example.com", "email_verified": false},
 		"no email":             {"email": "", "email_verified": true},
