@@ -359,9 +359,7 @@ for who in "$DANA" "$SAM"; do
 	call "$who" GET "/v1/runs/$RUN"
 	[ "$CODE" = 200 ] || fail "GET /v1/runs/$RUN answered $CODE"
 	grep -qF "$FULL" "$WORK/resp" && fail "GET /v1/runs/$RUN carries the full answer"
-	PREVIEW="$(jq -r '.output_preview // empty' "$WORK/resp")"
-	[ -n "$PREVIEW" ] && [ "${#PREVIEW}" -le 200 ] || fail "the run status has no preview of at most 200 characters (${#PREVIEW})"
-	case "$FULL" in "$PREVIEW"*) ;; *) fail "the preview is not a prefix of the answer" ;; esac
+	[ -z "$(jq -r '.output_sha // empty' "$WORK/resp")" ] || fail "the ask run's status exposes an output digest"
 	for path in audit events; do
 		call "$who" GET "/v1/runs/$RUN/$path"
 		[ "$CODE" = 200 ] || fail "GET /v1/runs/$RUN/$path answered $CODE"
@@ -369,7 +367,19 @@ for who in "$DANA" "$SAM"; do
 	done
 done
 grep -qF "$FULL" "$(ledger "$RUN")" && fail "the run's ledger carries the full answer"
-echo "trust line: the full answer is on /answer for the invoker only; status, audit and events show at most a ${#PREVIEW}-character preview — ok"
+# The answer's bounded preview lives on the picked leaf's own run, which any
+# authenticated caller may read: at most 200 characters, a prefix, never the body.
+PREVIEW=""
+for c in $(field "$(ledger "$RUN")" spawn child_run_id succeeded); do
+	call "$SAM" GET "/v1/runs/$c"
+	[ "$CODE" = 200 ] || fail "GET /v1/runs/$c answered $CODE"
+	grep -qF "$FULL" "$WORK/resp" && fail "the leaf run's status carries the full answer"
+	P="$(jq -r '.output_preview // empty' "$WORK/resp")"
+	[ -z "$P" ] || PREVIEW="$P"
+done
+[ -n "$PREVIEW" ] && [ "${#PREVIEW}" -le 200 ] || fail "no leaf run shows a preview of at most 200 characters (${#PREVIEW})"
+case "$FULL" in "$PREVIEW"*) ;; *) fail "the preview is not a prefix of the answer" ;; esac
+echo "trust line: the full answer is on /answer for the invoker only; the ask run's status, audit and events carry none of it and the leaf run shows a ${#PREVIEW}-character preview — ok"
 
 # ---- (b) the consent on the run's ledger, request before resolution, and the
 # ledger verifies and accounts for itself.
@@ -401,7 +411,7 @@ CHAT_BEFORE="$(grep -c '"model": *"chat"' "$WORK/provider.jsonl" || true)"
 DENY_OUT="$("$WORK/agenthof" ask --server "$BASE" --token "$DANA" "what is a mutex $NONCE" 2>"$WORK/ask-deny.err" </dev/null)" && DENY_RC=0 || DENY_RC=$?
 [ "$DENY_RC" -ne 0 ] || fail "ask --server without --approve and without a terminal exited 0"
 [ -z "$DENY_OUT" ] || fail "a denied ask printed something on stdout"
-grep -q -- "--approve generic-chat/generic-chat" "$WORK/ask-deny.err" || { cat "$WORK/ask-deny.err"; fail "the refusal does not say to re-run with --approve"; }
+grep -q -- "needs --approve" "$WORK/ask-deny.err" || { cat "$WORK/ask-deny.err"; fail "the refusal does not say it needs --approve"; }
 [ "$(grep -c '"model": *"chat"' "$WORK/provider.jsonl" || true)" = "$CHAT_BEFORE" ] || fail "the answering model ran for a denied ask"
 DENIED=""
 for f in "$CTL_DIR"/runs/r-*.jsonl; do
