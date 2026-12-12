@@ -30,7 +30,7 @@ set -euo pipefail
 
 ME=e2e-ask-model-podman
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HUB_GO=go1.27.4   # the hub's pinned build toolchain
+HUB_GO=go1.27.5   # the hub's pinned build toolchain
 PODMAN_PIN=4.9.3  # the hub's pinned image builder
 MODEL=llama3.2:3b
 HUB_TAG="${HUB_TAG:-v0.1.3}"

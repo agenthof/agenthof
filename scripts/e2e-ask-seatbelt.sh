@@ -36,7 +36,7 @@
 # Environment: HUB_DIR = a checkout of the agents hub (required; the script
 # skips cleanly when unset, off macOS, without /usr/bin/sandbox-exec, or on a
 # toolchain that does not reproduce the cards' pinned hashes). The hub pins
-# go1.27.4 for its reproducible build; keep the version below in sync with it.
+# go1.27.5 for its reproducible build; keep the version below in sync with it.
 # Requires go, curl and python3. Run from the repo root.
 set -euo pipefail
 
@@ -56,7 +56,7 @@ for tool in go curl python3 pgrep; do
 done
 [ -f "$HUB_DIR/scripts/build.sh" ] && [ -f "$HUB_DIR/agents/generic-chat/card.json" ] && [ -f "$HUB_DIR/agents/router-chat/card.json" ] || { echo "e2e-ask-seatbelt: FAIL — HUB_DIR is not an agents hub checkout"; exit 1; }
 HUB_DIR="$(cd "$HUB_DIR" && pwd)"
-HUB_GO=go1.27.4   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
+HUB_GO=go1.27.5   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
 if [ "$(go env GOVERSION)" != "$HUB_GO" ]; then
 	echo "e2e-ask-seatbelt: SKIP — the hub's pinned hashes reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
 	exit 0
