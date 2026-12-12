@@ -30,7 +30,7 @@ echo "ok (a): missing/invalid HUB_DIR refuses with a remedy"
 
 # (b) shellcheck.
 if command -v shellcheck >/dev/null 2>&1; then
-	shellcheck -x "$RUNNER" "$ROOT/scripts/local-round-trip-selfcheck.sh" "$ROOT/scripts/e2e-ask-model-podman.sh" || fail "(b) shellcheck reported issues"
+	shellcheck -x "$RUNNER" "$ROOT/scripts/local-round-trip-selfcheck.sh" "$ROOT/scripts/e2e-ask-model-podman.sh" "$ROOT/scripts/e2e-ask-serve-dex.sh" || fail "(b) shellcheck reported issues"
 	echo "ok (b): shellcheck clean"
 else
 	echo "notice (b): shellcheck not installed; skipping the lint assertion"

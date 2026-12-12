@@ -33,6 +33,10 @@ type runState struct {
 	// per-invoker cap on paused runs is counted against it.
 	invoker identity.Invoker
 	pending *pendingApproval
+	// answerSHA is the served leaf's answer artifact digest, set by the ask
+	// orchestration only when a leaf actually answered. It is deliberately
+	// not on wire(): the body travels only on the invoker-scoped /answer.
+	answerSHA string
 }
 
 // pendingApproval is the one outstanding consent request of a paused run.
@@ -123,6 +127,15 @@ func (t *runTable) get(id string) (runState, bool) {
 		return runState{}, false
 	}
 	return *st, true
+}
+
+// setAnswer records the digest of the answer a served leaf produced for run id.
+func (t *runTable) setAnswer(id, sha string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if st, ok := t.m[id]; ok {
+		st.answerSHA = sha
+	}
 }
 
 func (t *runTable) finish(id string, res engine.Result, reason string, now time.Time) {

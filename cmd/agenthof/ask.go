@@ -176,6 +176,7 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	verifyKey := fs.String("verify-key", "", "path of the pinned operator public key; default verify.pub beside --control-log")
 	logDir := fs.String("log-dir", ".agenthof/runs", "run log directory")
 	artifactDir := fs.String("artifact-dir", ".agenthof/artifacts", "artifact store directory")
+	server := fs.String("server", "", "serve base URL; drive the ask on the server (env AGENTHOF_SERVER); needs --token or AGENTHOF_TOKEN")
 	approve := map[string]bool{}
 	fs.Func("approve", "pre-consent to one pick, as role/workflow (repeatable, or a comma-separated list); a pick that needs confirmation and is not approved is asked about on a terminal, else refused", func(v string) error {
 		for _, k := range strings.Split(v, ",") {
@@ -224,6 +225,19 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 		return 2
 	}
 	logger := obs.New(stderr, level, format)
+
+	if base := serverBase(*server); base != "" {
+		tok := serverToken(*token)
+		if tok == "" {
+			_, _ = fmt.Fprintln(stderr, "ask: --server needs --token or AGENTHOF_TOKEN")
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		fi, statErr := os.Stdin.Stat()
+		return askViaServer(ctx, base, tok, prompt, approve, os.Stdin, out, stderr,
+			statErr == nil && fi.Mode()&os.ModeCharDevice != 0, isCharDevice(out))
+	}
 
 	r := resolveInvokerForRun(*as, *groups, *token)
 	inv := r.inv
@@ -740,9 +754,10 @@ type pickRun struct {
 // its child run and the agents its workflow ran, set once the spawn gate
 // reported a child run, and whether that run's answer was printed.
 type servedLeaf struct {
-	answered bool
-	runID    string
-	agents   []config.AgentDef
+	answered  bool
+	answerSHA string // digest of the leaf's answer artifact, set only when it answered
+	runID     string
+	agents    []config.AgentDef
 }
 
 // dispatchPick acts on the classifier's pick: it must be one of the offered
@@ -855,6 +870,7 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 	_, _ = fmt.Fprintln(p.out, body)
 	if p.served != nil {
 		p.served.answered = true
+		p.served.answerSHA = res.OutputSHA
 		p.served.agents = workflowAgents(p.reg, workflow)
 	}
 	return "succeeded", "", 0

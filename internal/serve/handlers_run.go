@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -467,4 +468,61 @@ func finishReason(logDir, id string, res engine.Result, err error) string {
 	default:
 		return "run error"
 	}
+}
+
+// shaPattern is an artifact name: the lowercase-hex sha256 the engine records.
+var shaPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// getAnswer is GET /v1/runs/{id}/answer: the one place an ask's answer body
+// travels, and only to the run's own invoker. The order is resumeRun's: not
+// hosted here is 404, a caller who is not the run's invoker (Subject and
+// Issuer) is 403 with a log line and nothing else, and only then is the run's
+// state looked at. The answer's digest is the one the ask orchestration
+// recorded on the run table when its picked leaf answered; a run that routed
+// nowhere, or is not an ask, has none. Its body is read from the artifact
+// store by that digest. Non-200 bodies are fixed text: no store path ever
+// reaches the client.
+func (s *Server) getAnswer(w http.ResponseWriter, r *http.Request, inv identity.Invoker, _ string) {
+	id, ok := runID(w, r)
+	if !ok {
+		return
+	}
+	st, found := s.runs.get(id)
+	if !found {
+		http.Error(w, "run not hosted here", http.StatusNotFound)
+		return
+	}
+	if st.invoker.Subject != inv.Subject || st.invoker.Issuer != inv.Issuer {
+		s.logger.Warn("answer refused: caller is not the run's invoker", "run", id, "caller", inv.Subject, "issuer", inv.Issuer)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if apiclient.Active(st.status) {
+		http.Error(w, "run has no answer yet", http.StatusConflict)
+		return
+	}
+	if st.status != "succeeded" || !shaPattern.MatchString(st.answerSHA) {
+		http.Error(w, "run has no answer", http.StatusConflict)
+		return
+	}
+	if s.cfg.ArtifactDir == "" {
+		s.logger.Error("answer read refused: no artifact directory configured", "run", id)
+		http.Error(w, "answers are not available on this server", http.StatusInternalServerError)
+		return
+	}
+	// A plain read: the store's constructor would create the directory on a GET.
+	data, err := os.ReadFile(filepath.Join(s.cfg.ArtifactDir, st.answerSHA))
+	if err != nil {
+		s.logger.Warn("answer read failed", "run", id, "sha", st.answerSHA, "err", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			http.Error(w, "answer is no longer in the artifact store", http.StatusGone)
+			return
+		}
+		http.Error(w, "answer could not be read", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }

@@ -111,6 +111,65 @@ func (c *Client) StartRun(ctx context.Context, req RunRequest) (RunAccepted, err
 	}
 }
 
+// Ask posts a prompt to the governed ask loop. Like StartRun, 202 and the
+// refusal answers (403, 422) decode into RunAccepted.
+func (c *Client) Ask(ctx context.Context, req AskRequest) (RunAccepted, error) {
+	resp, err := c.do(ctx, http.MethodPost, "/v1/ask", req)
+	if err != nil {
+		return RunAccepted{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return RunAccepted{}, err
+	}
+	switch resp.StatusCode {
+	case http.StatusAccepted, http.StatusForbidden, http.StatusUnprocessableEntity:
+		var acc RunAccepted
+		if err := json.Unmarshal(body, &acc); err != nil {
+			return RunAccepted{}, fmt.Errorf("server: malformed answer: %w", err)
+		}
+		return acc, nil
+	default:
+		return RunAccepted{}, statusError(resp, body)
+	}
+}
+
+// Resume resolves a paused run's pending consent request. Any non-202
+// answer (403 not the invoker, 404 not hosted, 409 not awaiting) is a
+// StatusError.
+func (c *Client) Resume(ctx context.Context, runID string, req ResumeRequest) error {
+	resp, err := c.do(ctx, http.MethodPost, "/v1/runs/"+runID+"/resume", req)
+	if err != nil {
+		return err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusAccepted {
+		return statusError(resp, body)
+	}
+	return nil
+}
+
+// Answer fetches a finished run's answer body, the invoker-scoped read: the
+// body never travels on the any-invoker run status. Any non-200 (403, 404,
+// 409, 422) is a StatusError.
+func (c *Client) Answer(ctx context.Context, runID string) (string, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/runs/"+runID+"/answer", nil)
+	if err != nil {
+		return "", err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", statusError(resp, body)
+	}
+	return string(body), nil
+}
+
 // Apply posts a configuration bundle with its precondition: If-Match:
 // sha256:<hex>, or If-None-Match: * for a bootstrap. Every governed answer
 // — 200, 403, 412, 422, 409 and the 500s — decodes into ApplyResult: an

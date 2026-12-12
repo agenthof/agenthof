@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -88,6 +90,120 @@ func runViaServer(base, token, role, workflow, input string, out io.Writer) int 
 		return 1
 	}
 	return 0
+}
+
+// askPollInterval is the pause between status polls of a serve-backed ask.
+// A variable only so tests can shorten it.
+var askPollInterval = 200 * time.Millisecond
+
+// askViaServer is `ask` over the API: POST the prompt, poll the run, resolve
+// a consent pause (client --approve match, else an interactive prompt, else a
+// recorded deny), then print the answer to out and the server-rendered
+// receipt to msg. Exit 0 only on succeeded. The poll ends at the first
+// non-active status or when ctx is cancelled; a pause nobody resolves is
+// ended by the server's own timeout, never by an unbounded client loop.
+func askViaServer(ctx context.Context, base, token, prompt string, approve map[string]bool, in io.Reader, out, msg io.Writer, interactive, outTerminal bool) int {
+	warnInsecureServer(base, msg)
+	c := apiclient.New(base, token, nil)
+	acc, err := c.Ask(ctx, apiclient.AskRequest{Prompt: prompt})
+	if err != nil {
+		_, _ = fmt.Fprintf(msg, "ask: %v\n", err)
+		return 1
+	}
+	if acc.Status == apiclient.StatusRefused {
+		_, _ = fmt.Fprintf(msg, "ask %s refused: %s\n", acc.RunID, acc.Reason)
+		return 1
+	}
+	id := acc.RunID
+	resolved := ""
+	for {
+		st, err := c.GetRun(ctx, id)
+		if err != nil {
+			_, _ = fmt.Fprintf(msg, "ask %s error: %v\n", id, err)
+			return 1
+		}
+		if !apiclient.Active(st.Status) {
+			return finishAskViaServer(ctx, c, st, out, msg, outTerminal)
+		}
+		if st.Status == apiclient.StatusApprovalRequired && st.Pending != nil && st.Pending.RequestID != resolved {
+			p := st.Pending
+			_, _ = fmt.Fprintf(msg, "ask %s: %s needs your consent: %s\n", id, p.Subject, p.Reason)
+			// --approve names the pick (role/workflow); a gate that fired
+			// through a spawn reports "<pick> via <role>/<workflow>", and
+			// the local path matches on the pick alone.
+			pick, _, _ := strings.Cut(p.Subject, " via ")
+			decision := "deny"
+			switch {
+			case approve[pick]:
+				decision = "grant"
+			case interactive:
+				ok, cerr := confirm(ctx, msg, in, "approve "+p.Subject+"?", p.Reason)
+				if cerr == nil && ok {
+					decision = "grant"
+				}
+			default:
+				_, _ = fmt.Fprintf(msg, "ask %s: no terminal to confirm on; re-run with --approve %s\n", id, pick)
+			}
+			if err := c.Resume(ctx, id, apiclient.ResumeRequest{RequestID: p.RequestID, Decision: decision}); err != nil {
+				_, _ = fmt.Fprintf(msg, "ask %s: resume: %v\n", id, err)
+				return 1
+			}
+			resolved = p.RequestID
+			if decision == "deny" {
+				_, _ = fmt.Fprintf(msg, "ask %s: consent denied for %s\n", id, p.Subject)
+				printAskReceipt(ctx, c, id, msg)
+				return 1
+			}
+		}
+		select {
+		case <-ctx.Done():
+			_, _ = fmt.Fprintf(msg, "ask %s: %v\n", id, ctx.Err())
+			return 1
+		case <-time.After(askPollInterval):
+		}
+	}
+}
+
+// finishAskViaServer prints a finished serve-backed ask: the answer then the
+// receipt on success, the reason otherwise.
+func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.RunStatus, out, msg io.Writer, outTerminal bool) int {
+	if st.Status != "succeeded" {
+		_, _ = fmt.Fprintf(msg, "ask %s %s", st.RunID, st.Status)
+		if st.Reason != "" {
+			_, _ = fmt.Fprintf(msg, ": %s", st.Reason)
+		}
+		_, _ = fmt.Fprintln(msg)
+		return 1
+	}
+	ans, err := c.Answer(ctx, st.RunID)
+	if err != nil {
+		// A run that succeeded with no answer is the no-match end: the
+		// classifier picked nothing on the menu, so no agent ran.
+		var se *apiclient.StatusError
+		if errors.As(err, &se) && se.Code == http.StatusConflict {
+			_, _ = fmt.Fprintf(msg, "ask %s: no agent matched that request\n", st.RunID)
+			printAskReceipt(ctx, c, st.RunID, msg)
+			return 0
+		}
+		_, _ = fmt.Fprintf(msg, "ask %s: answer: %v\n", st.RunID, err)
+		return 1
+	}
+	if outTerminal {
+		ans = sanitizeForTerminal(ans)
+	}
+	_, _ = fmt.Fprintln(out, ans)
+	printAskReceipt(ctx, c, st.RunID, msg)
+	return 0
+}
+
+// printAskReceipt prints the server-rendered audit text as the ask's receipt.
+func printAskReceipt(ctx context.Context, c *apiclient.Client, runID string, msg io.Writer) {
+	res, err := c.Audit(ctx, runID)
+	if err != nil {
+		_, _ = fmt.Fprintf(msg, "ask %s: receipt: %v\n", runID, err)
+		return
+	}
+	_, _ = fmt.Fprint(msg, res.Text)
 }
 
 // auditViaServer prints the server-rendered audit — the same text the

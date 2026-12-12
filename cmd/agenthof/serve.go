@@ -157,7 +157,7 @@ func cmdServe(ctx context.Context, args []string, out, stderr io.Writer) int {
 	host := &runHost{controlLog: *controlLog, logDir: *logDir, artifactDir: *artifactDir, logger: logger, broker: newBroker(subjectTokenTypeFromEnv(os.Getenv))}
 	cfgHost := &configHost{controlLog: *controlLog, allowBootstrap: *allowAPIBootstrap, logger: logger}
 	srv, err := serve.New(serve.Config{
-		Auth: auth, Host: host, Config: cfgHost, LogDir: *logDir, ControlLog: *controlLog,
+		Auth: auth, Host: host, Config: cfgHost, LogDir: *logDir, ArtifactDir: *artifactDir, ControlLog: *controlLog,
 		Investigate:       investigateOptions(*controlLog, ""),
 		MaxConcurrentRuns: *maxRuns, ServerHost: ln.Addr().String(), Logger: logger,
 	})
@@ -341,7 +341,17 @@ func (p preparedRun) RunAsk(ctx context.Context, runID, prompt string, inv ident
 		out: io.Discard, msg: logWriter{logger: d.logger, runID: runID}, in: strings.NewReader(""),
 		logger: d.logger, served: &served,
 	})
+	announceAnswer(pause, runID, status, served)
 	return engine.Result{RunID: runID, Status: status}, nil
+}
+
+// announceAnswer tells the pause seam which artifact is the run's answer, so
+// the answer endpoint can serve it. Only a run that succeeded with a leaf that
+// answered has one; a denied, no-match or failed run announces nothing.
+func announceAnswer(pause serve.AskPause, runID, status string, served servedLeaf) {
+	if status == "succeeded" && served.answerSHA != "" {
+		pause.Answered(runID, served.answerSHA)
+	}
 }
 
 // logWriter routes an ask run's progress and failure lines (classification and

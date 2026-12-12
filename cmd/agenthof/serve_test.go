@@ -568,11 +568,16 @@ type stubPause struct {
 	granted                           bool
 	mode                              string
 	approver                          *identity.Invoker
+	answered                          [][2]string // Answered(runID, sha) calls, in order
 }
 
 func (s *stubPause) Pause(_ context.Context, runID, requestID, subject, reason string) (bool, string, *identity.Invoker) {
 	s.runID, s.requestID, s.subject, s.reason = runID, requestID, subject, reason
 	return s.granted, s.mode, s.approver
+}
+
+func (s *stubPause) Answered(runID, sha string) {
+	s.answered = append(s.answered, [2]string{runID, sha})
 }
 
 func TestServePauseResolverMapsDecision(t *testing.T) {

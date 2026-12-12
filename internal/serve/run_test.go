@@ -2,17 +2,21 @@ package serve
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/artifact"
 	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/investigate"
@@ -905,5 +909,208 @@ func TestCancelPausedWithoutPendingFailsClosed(t *testing.T) {
 	st, out := tbl.cancelRun(id, testInvoker)
 	if out != cancelInconsistent || cancelled || st.status != apiclient.StatusApprovalRequired || tbl.m[id].status != apiclient.StatusApprovalRequired {
 		t.Fatalf("out=%v cancelled=%v status=%q", out, cancelled, st.status)
+	}
+}
+
+// Shapes of a served ask's ledger for the answer tests: the classifier always
+// spawns (and always has an output digest); a leaf spawns only on a match.
+const (
+	askMatched = "matched" // classifier spawn, then the leaf's, and the leaf answered
+	askNoMatch = "nomatch" // classifier spawn only; the run still ends succeeded
+	askFailed  = "failed"  // classifier spawn, leaf spawn failed; run ends failed
+)
+
+const classifierPick = `{"role":"nobody","workflow":"none"}`
+
+// answerAsk is an askRun shaped like the real orchestration's ledger: the
+// answer body goes to the artifact store and each spawn event carries only a
+// sha256. Only a matched ask reports its leaf's digest through pause.Answered.
+func answerAsk(t *testing.T, logDir, artDir, shape, body string) func(context.Context, string, string, *engine.Origin, AskPause) (engine.Result, error) {
+	return func(_ context.Context, runID, _ string, origin *engine.Origin, pause AskPause) (engine.Result, error) {
+		log, err := engine.OpenLog(logDir, runID)
+		if err != nil {
+			return engine.Result{}, err
+		}
+		defer func() { _ = log.Close() }()
+		bind := engine.Binding{Invoker: testInvoker, Role: "orchestrator", Workflow: "ask", RunID: runID}
+		app := func(e engine.Event) {
+			e.Time = time.Now().UTC()
+			e.Binding = bind
+			if err := log.Append(e); err != nil {
+				t.Error(err)
+			}
+		}
+		store, err := artifact.NewStore(artDir)
+		if err != nil {
+			t.Error(err)
+		}
+		put := func(b string) string {
+			sha, _, err := store.Put(b)
+			if err != nil {
+				t.Error(err)
+			}
+			return sha
+		}
+		app(engine.Event{Type: "workflow_started", Origin: origin, DoorAccounting: engine.DoorAccountingAdmission})
+		app(engine.Event{Type: "step_started", Step: "orchestrate", Agent: "orchestrator"})
+		app(engine.Event{Type: "spawn", Agent: "orchestrator", Status: "succeeded", ChildRunID: "classifier", OutputSHA: put(classifierPick)})
+		status := "succeeded"
+		switch shape {
+		case askMatched:
+			sha := put(body)
+			app(engine.Event{Type: "spawn", Agent: "orchestrator", Status: "succeeded", ChildRunID: "leaf", OutputSHA: sha})
+			pause.Answered(runID, sha)
+		case askFailed:
+			app(engine.Event{Type: "spawn", Agent: "orchestrator", Status: "failed", ChildRunID: "leaf"})
+			status = "failed"
+		}
+		zero := 0
+		app(engine.Event{Type: "step_succeeded", Step: "orchestrate", DoorCalls: &zero})
+		app(engine.Event{Type: "workflow_finished", Status: status})
+		return engine.Result{RunID: runID, Status: status}, nil
+	}
+}
+
+func newAnswerServer(t *testing.T) *testServer {
+	t.Helper()
+	artDir := filepath.Join(t.TempDir(), "arts")
+	return newTestServerCfg(t, &fakeHost{}, twoUserAuth{}, 3, investigate.Options{}, func(c *Config) { c.ArtifactDir = artDir })
+}
+
+func (ts *testServer) askAnswer(t *testing.T, shape, body string) string {
+	t.Helper()
+	ts.host.ask = answerAsk(t, ts.logDir, ts.srv.cfg.ArtifactDir, shape, body)
+	resp, b := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "q"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+	id := decode[apiclient.RunAccepted](t, b).RunID
+	ts.waitStatus(t, id)
+	return id
+}
+
+// A matched ask returns the LEAF's bytes, never the classifier's pick, and the
+// any-invoker status view carries neither the body nor its digest.
+func TestGetAnswerInvokerGetsLeafBytesNotClassifier(t *testing.T) {
+	ts := newAnswerServer(t)
+	want := "Refunds take 14 days.\n\n  Trailing  \n"
+	id := ts.askAnswer(t, askMatched, want)
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusOK || string(body) != want {
+		t.Fatalf("%d %q, want 200 %q", resp.StatusCode, body, want)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	sum := sha256.Sum256([]byte(want))
+	_, sb := ts.do(t, http.MethodGet, "/v1/runs/"+id, goodToken, nil)
+	if st := decode[apiclient.RunStatus](t, sb); st.Status != "succeeded" || strings.Contains(string(sb), "Refunds take") || strings.Contains(string(sb), hex.EncodeToString(sum[:])) {
+		t.Fatalf("status view must carry neither the answer nor its digest: %s", sb)
+	}
+}
+
+// A null or off-menu pick ends the ask succeeded with no leaf: the only
+// succeeded spawn is the classifier's, and it must never be served as an answer.
+func TestGetAnswerNoMatchIs409NotTheClassifierPick(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, askNoMatch, "")
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusConflict || string(body) != "run has no answer\n" {
+		t.Fatalf("%d %q, want 409 fixed", resp.StatusCode, body)
+	}
+}
+
+func TestGetAnswerOtherInvokerForbiddenNoBody(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, askMatched, "secret answer")
+	for _, tok := range []string{otherToken, otherIssuerToken} {
+		resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", tok, nil)
+		if resp.StatusCode != http.StatusForbidden || strings.Contains(string(body), "secret") {
+			t.Fatalf("%d %q, want 403 with no answer", resp.StatusCode, body)
+		}
+	}
+	if !strings.Contains(ts.logs.String(), "answer refused") {
+		t.Fatalf("want an operational-log line:\n%s", ts.logs.String())
+	}
+	if resp, _ := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("invoker after refused reads = %d", resp.StatusCode)
+	}
+}
+
+func TestGetAnswerUnknownRunIs404(t *testing.T) {
+	ts := newAnswerServer(t)
+	resp, _ := ts.do(t, http.MethodGet, "/v1/runs/r-deadbeef/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("= %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestGetAnswerUnauthenticatedIs401(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, askMatched, "a")
+	if resp, _ := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", "", nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("= %d, want 401", resp.StatusCode)
+	}
+}
+
+// In flight (paused) reads "yet"; terminal without an answer reads plainly.
+func TestGetAnswerYetVersusNone(t *testing.T) {
+	ts := newAnswerServer(t)
+	pid := ts.startPausingAsk(t)
+	ts.waitPaused(t, pid)
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+pid+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusConflict || string(body) != "run has no answer yet\n" {
+		t.Fatalf("paused: %d %q", resp.StatusCode, body)
+	}
+	id := ts.askAnswer(t, askFailed, "")
+	resp, body = ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusConflict || string(body) != "run has no answer\n" {
+		t.Fatalf("failed: %d %q", resp.StatusCode, body)
+	}
+}
+
+// A plain run that spawned children has spawn events but is not an ask: no
+// answer is ever recorded for it.
+func TestGetAnswerNonAskRunIs409(t *testing.T) {
+	ts := newAnswerServer(t)
+	resp, b := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+	id := decode[apiclient.RunAccepted](t, b).RunID
+	ts.waitStatus(t, id)
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusConflict || string(body) != "run has no answer\n" {
+		t.Fatalf("%d %q", resp.StatusCode, body)
+	}
+}
+
+func TestGetAnswerStoreErrors(t *testing.T) {
+	ts := newAnswerServer(t)
+	id := ts.askAnswer(t, askMatched, "gone soon")
+	dir := ts.srv.cfg.ArtifactDir
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("gone soon"))
+	path := filepath.Join(dir, hex.EncodeToString(sum[:]))
+	// An unreadable file is an IO error, not "gone".
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if os.Geteuid() != 0 && (resp.StatusCode != http.StatusInternalServerError || strings.Contains(string(body), dir)) {
+		t.Fatalf("unreadable: %d %q, want 500 with no path", resp.StatusCode, body)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = ts.do(t, http.MethodGet, "/v1/runs/"+id+"/answer", goodToken, nil)
+	if resp.StatusCode != http.StatusGone || strings.Contains(string(body), dir) {
+		t.Fatalf("%d %q, want 410 with no path", resp.StatusCode, body)
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Fatalf("a GET must not recreate the store directory (%d entries before)", len(entries))
 	}
 }

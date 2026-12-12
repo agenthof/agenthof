@@ -70,6 +70,8 @@ egresses: the spawned agents and their doors. `agenthof serve` is an HTTP
 transport over both, so that remote callers can drive them. It is not a third
 plane, and `ask` does not need it: the local loop above is the `ask` command
 working with the supervisor and the gateway directly, with no `serve` running.
+`ask` can also be driven *through* `serve`, from a client; see
+[Over `serve`](#over-serve).
 
 ## The command
 
@@ -245,6 +247,49 @@ asked: the write when the workflow (or a helper it can spawn) can write, the exe
 capability when it (or a helper) can run allowlisted commands, the ungrounded
 answer otherwise.
 
+## The consent record
+
+Whenever the gate above fires, the orchestrator's own ledger records the
+question and its answer as two events, in this order, before the leaf is
+spawned (or not):
+
+- **`approval_requested`** — consent is being asked for. It carries the subject
+  (the pick as `role/workflow`, or `role/workflow via role/workflow` when the
+  gate fired on an agent the pick can spawn), the reason the gate fired, and
+  that the reason came from the computed risk of the configuration.
+- **`approval_resolved`** — how it ended. It carries the decision (`granted` or
+  `denied`), the **mode**, the same subject, the hash of the request it
+  resolves, and — only where a person's identity actually decided — that
+  identity as the approver.
+
+The mode says how the decision was reached, and the receipt and the audit text
+show it verbatim:
+
+| Mode | Meaning | Approver recorded |
+|---|---|---|
+| `interactive` | answered `y` at the terminal prompt | yes |
+| `pre_consented` | a matching `--approve role/workflow` | yes |
+| `declined` | an explicit no at the prompt | yes |
+| `no_consent` | nobody could be asked (no terminal and no `--approve`, or a served run's cap on paused runs) | no |
+| `cancelled` | the prompt was interrupted, or a served run was cancelled while paused | only when its own invoker cancelled it over the API |
+| `resume` | resolved over the API by the run's invoker | yes |
+| `timeout` | a served run's pause expired with no decision | no |
+
+An approver appears only when someone decided; a timeout or a closed input
+names nobody, because nobody decided.
+
+Over `serve`, a decision a client makes programmatically is still a decision
+by the invoker who ran that client: a non-interactive `ask --server` that has
+no matching `--approve` sends a denial, and the ledger records it as resolved
+over the API (`resume`) by that invoker. That differs from the local
+`no_consent` case, where nobody was asked and no approver is recorded.
+
+The gate is **fail-closed**. If the request cannot be recorded on the ledger,
+the run fails and the leaf is not started: consent that left no record is not
+asked for. A denied, timed-out, or cancelled request likewise ends the run
+without starting the leaf. The completeness check reads the pair as a unit — a
+request left without its resolution, or a resolution with no request, is a gap.
+
 ## Running the agent, and reading the answer
 
 The chosen leaf is spawned through the very same gate the HTTP `/spawn` door
@@ -408,6 +453,90 @@ while an ordinary host file stays readable, so the deny is specific. This is
 containment *by configuration* on Seatbelt, not by construction — stated
 plainly where it is claimed.
 
+## Over `serve`
+
+The same orchestrator can be driven by a client against a running
+`agenthof serve`, instead of in your own terminal. Run it with `--server`
+(and a token, `--token` or `AGENTHOF_TOKEN`):
+
+```
+agenthof ask --server https://agenthof.example.com --token "$TOKEN" "…"
+```
+
+The loop is the one above; `serve` hosts it and the client steers it:
+
+```
+  client                                   serve
+    |  POST /v1/ask {prompt}                  |   authenticate, registry gate on
+    |---------------------------------------->|   {orchestrator, ask}; refused = recorded
+    |<--- 202 {run_id}                        |   the orchestrator runs on the server
+    |  GET /v1/runs/{id}  (poll)              |
+    |<--- running ...                         |
+    |<--- approval_required + pending         |   a confirm-required pick PAUSES the run
+    |     {subject, reason, request_id}       |
+    |  POST /v1/runs/{id}/resume              |
+    |     {request_id, decision: grant|deny}  |   only the run's own invoker
+    |---------------------------------------->|   approval_resolved (mode: resume)
+    |  GET /v1/runs/{id}  ... succeeded       |   the leaf runs
+    |  GET /v1/runs/{id}/answer               |   the answer body, to the invoker only
+    |  GET /v1/runs/{id}/audit                |   the receipt text
+```
+
+- **Who is asking.** The invoker is the verified OIDC identity of the token:
+  its subject and issuer, with a verified email required. It is not the
+  unauthenticated `--as` of the local command. The run is attributed to that
+  identity, and only that identity may steer it.
+- **The pause.** When the pick needs consent, the run does not stop; it parks
+  in the `approval_required` state and `GET /v1/runs/{id}` shows a `pending`
+  block: the picked `subject` (`role/workflow`, or `role/workflow via
+  role/workflow` when the gate fired on an agent the pick can spawn), the
+  `reason` the gate fired, and a `request_id`. The client decides as the local
+  command does: a `--approve role/workflow` matching the pick (the part of the
+  subject before any ` via `) grants, an interactive prompt asks you, and with
+  neither the client records a denial. It answers with
+  `POST /v1/runs/{id}/resume` carrying that `request_id` and a decision of
+  `grant` or `deny`.
+- **Exactly once, by the invoker only.** A resume from anyone but the run's
+  own invoker is refused (403) and writes nothing to the ledger. A request id
+  is a name, not a capability. The decision, the cancel, and the pause's own
+  timer race for one claim: whichever wins resolves the request; every loser is
+  refused (409). A paused run left undecided is denied by the server's timeout
+  (five minutes by default), and one invoker may hold only a few paused runs at
+  once (four by default) — a request beyond that is denied and recorded as
+  `no_consent`. Cancelling a paused run is likewise allowed only to its own
+  invoker; any other authenticated caller is refused.
+- **The answer.** `GET /v1/runs/{id}/answer` returns the answer body, and
+  **only to the asking invoker**. It reads the body from the artifact store by
+  the digest the run recorded, and answers a conflict while the run is still
+  going or produced no answer. Everyone else who may read runs sees the same
+  run through the read API — `GET /v1/runs/{id}`, the audit and the events —
+  and there the answer is only its SHA-256 and a capped preview (about 200
+  characters), never the body — though an answer at or under that cap fits
+  wholly in the preview, so a short answer is readable by any authenticated
+  caller. This is Article III again: the body never
+  travels on a ledger or in a read-API result; it has one door, scoped to the
+  person who asked.
+- **The receipt.** The audit text is `GET /v1/runs/{id}/audit` — the same
+  receipt the local command prints, from the server's ledgers, including the
+  consent pair above with its mode and the approver (for example, `consent
+  granted (resume) — … by dana@example.com`).
+
+Honest limits of this topology:
+
+- **The pause is held in the server's memory.** It is process-local. If the
+  server restarts, a paused or finished-but-unread run is no longer hosted:
+  `resume`, `cancel` and `answer` for it answer 404, and the run's ledger stays
+  as it was written. A durable pause that survives a restart is reserved for
+  later; today the answer can be read only while the server still hosts the
+  run.
+- **A verified identity is not a vouched-for answer.** The invoker being
+  authenticated says who asked and who consented. It does not say the answer is
+  correct, and the receipt's evidence is limited in the same way as the local
+  command's.
+- **The read API is not per-run private.** An authenticated caller may read any
+  run's status, audit and events (the SHA and preview, not the body); only
+  `resume`, a paused run's cancel, and `answer` are scoped to the invoker.
+
 ## Limits, stated plainly
 
 - **`ask` itself is trusted and not contained.** It is core command code
@@ -439,7 +568,7 @@ plainly where it is claimed.
 ## What ships today, and what is reserved
 
 Today `ask` is single-shot: one prompt, one classification, one leaf, one
-answer, one receipt. The classifier is `router-chat` and the routable agents
+answer, one receipt, run locally or through `serve`. The classifier is `router-chat` and the routable agents
 are whatever the operator installed and listed in the orchestrator's
 `may_spawn`. Reserved for later, and marked as such wherever it matters: a
 multi-turn/interactive client over the same orchestrator; grounded retrieval

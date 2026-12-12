@@ -273,3 +273,68 @@ func TestRunEventsAnchorKeysAreAdditive(t *testing.T) {
 		t.Fatalf("%s %v", b, err)
 	}
 }
+
+func TestAskResumeAnswerRoundTrip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/ask":
+			var b map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if b["prompt"] != "hi" {
+				t.Errorf("ask body = %v", b)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(RunAccepted{RunID: "r-9", Status: StatusRunning})
+		case "POST /v1/runs/r-9/resume":
+			var b map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if b["request_id"] != "q1" || b["decision"] != "grant" {
+				t.Errorf("resume body = %v", b)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"run_id":"r-9","status":"running"}`))
+		case "POST /v1/runs/r-403/resume":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "POST /v1/runs/r-409/resume":
+			http.Error(w, "run is not awaiting that approval", http.StatusConflict)
+		case "GET /v1/runs/r-9/answer":
+			_, _ = w.Write([]byte("the answer\n"))
+		case "GET /v1/runs/r-403/answer":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "GET /v1/runs/r-9":
+			_ = json.NewEncoder(w).Encode(RunStatus{RunID: "r-9", Status: StatusApprovalRequired,
+				Pending: &PendingApproval{Subject: "s", Reason: "write", RequestID: "q1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "tok", srv.Client())
+	ctx := context.Background()
+
+	acc, err := c.Ask(ctx, AskRequest{Prompt: "hi"})
+	if err != nil || acc.RunID != "r-9" || acc.Status != StatusRunning {
+		t.Fatalf("ask: %+v %v", acc, err)
+	}
+	if err := c.Resume(ctx, "r-9", ResumeRequest{RequestID: "q1", Decision: "grant"}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	for id, code := range map[string]int{"r-403": 403, "r-409": 409} {
+		var se *StatusError
+		if err := c.Resume(ctx, id, ResumeRequest{RequestID: "q1", Decision: "deny"}); !errors.As(err, &se) || se.Code != code {
+			t.Errorf("resume %s: %v", id, err)
+		}
+	}
+	got, err := c.Answer(ctx, "r-9")
+	if err != nil || got != "the answer\n" {
+		t.Fatalf("answer: %q %v", got, err)
+	}
+	var se *StatusError
+	if _, err := c.Answer(ctx, "r-403"); !errors.As(err, &se) || se.Code != 403 {
+		t.Errorf("answer 403: %v", err)
+	}
+	st, err := c.GetRun(ctx, "r-9")
+	if err != nil || st.Status != StatusApprovalRequired || st.Pending == nil || st.Pending.RequestID != "q1" || !Active(st.Status) {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+}
