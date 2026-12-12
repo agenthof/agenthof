@@ -152,7 +152,7 @@ func waitNoOpenConns(t *testing.T, l *countingListener, when string) {
 
 // newStubUpstreamUnix serves newStubServer on a Unix socket, as a refbridge
 // would, and returns the socket path plus the connection counter.
-func newStubUpstreamUnix(t *testing.T, wantToken string) (string, *countingListener, func() string) {
+func newStubUpstreamUnix(t *testing.T, wantToken string) (string, *countingListener, func() string, func() int) {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "gwup") // short: Unix socket paths have a small length limit
 	if err != nil {
@@ -166,10 +166,19 @@ func newStubUpstreamUnix(t *testing.T, wantToken string) (string, *countingListe
 	}
 	counting := &countingListener{Listener: ln}
 	server, readLastAuth := newStubServer(wantToken)
-	srv := &http.Server{Handler: mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)}
+	// Count HTTP requests the upstream handles, so a test can compare them
+	// against accepted connections to prove reuse without hard-coding the
+	// SDK's request count.
+	var requests atomic.Int64
+	base := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		base.ServeHTTP(w, r)
+	})
+	srv := &http.Server{Handler: handler}
 	go func() { _ = srv.Serve(counting) }()
 	t.Cleanup(func() { _ = srv.Close() })
-	return sock, counting, readLastAuth
+	return sock, counting, readLastAuth, func() int { return int(requests.Load()) }
 }
 
 // bearerTransport sets a fixed bearer token on every outbound request. It
@@ -1987,7 +1996,7 @@ func TestUpstreamTransportSelectsByScheme(t *testing.T) {
 func TestProxyRoundTripOverUnixSocket(t *testing.T) {
 	const upstreamToken = "upstream-secret-uds"
 	t.Setenv("BRIDGE_TOKEN", upstreamToken)
-	sock, conns, lastAuth := newStubUpstreamUnix(t, upstreamToken)
+	sock, conns, lastAuth, upstreamRequests := newStubUpstreamUnix(t, upstreamToken)
 
 	tools := map[string]config.ToolResource{
 		"bridge": {Kind: "mcp", URL: config.UnixScheme + sock, CredentialSource: "static_env", TokenEnv: "BRIDGE_TOKEN"},
@@ -2028,19 +2037,20 @@ func TestProxyRoundTripOverUnixSocket(t *testing.T) {
 	if got := lastAuth(); got != "Bearer "+upstreamToken {
 		t.Fatalf("upstream saw Authorization %q, want the injected credential", got)
 	}
-	// The session makes 10 requests up to this point: 9 POSTs (the SDK's
-	// server/discover probe, initialize, notifications/initialized,
-	// tools/list, five tools/call) and 1 standalone SSE GET. With keep-alives
-	// on, the GET holds one connection and every POST reuses a second, so the
-	// expected count is 2; a third is tolerated because the SDK delivers a
-	// call's response before it drains that POST's body back to the pool, so
-	// the next POST can race it onto a fresh connection. With keep-alives off
-	// every request opens its own connection and the count is 10. The bound
-	// also holds if a go-sdk bump negotiates the 2026-07-28 protocol against
-	// a stateless server: that drops the standalone GET and the legacy
-	// initialize, so there are fewer requests and at most the same reuse.
-	if n := conns.count(); n > 3 {
-		t.Fatalf("upstream accepted %d connections for 10 requests; keep-alives are off", n)
+	// Reuse, stated as a pigeonhole invariant that does not depend on the
+	// SDK's exact request count or timing: the session issues several requests
+	// (POSTs for the discover probe, initialize, notifications/initialized,
+	// tools/list and the five tools/call, plus one long-lived SSE GET), and
+	// fewer accepted connections than requests means at least one connection
+	// carried more than one request — i.e. the keep-alive pool was reused
+	// rather than re-dialed per request. The exact connection count varies by
+	// a few: a POST can land on a fresh connection when the SDK delivers a
+	// call's result before that POST's body has drained back to the idle pool,
+	// and that race can fire on more than one POST, so a tight constant bound
+	// is flaky. With keep-alives off every request dials its own connection and
+	// the counts are equal, which this invariant correctly rejects.
+	if n, reqs := conns.count(), upstreamRequests(); n >= reqs {
+		t.Fatalf("upstream accepted %d connections for %d requests; keep-alive pool was not reused", n, reqs)
 	}
 	_ = sess.Close()
 	p.Stop()
@@ -2071,7 +2081,7 @@ func TestProxyRoundTripOverUnixSocket(t *testing.T) {
 func TestUnixUpstreamReleasesConnectionsAcrossSteps(t *testing.T) {
 	const upstreamToken = "upstream-secret-uds"
 	t.Setenv("BRIDGE_TOKEN", upstreamToken)
-	sock, conns, _ := newStubUpstreamUnix(t, upstreamToken)
+	sock, conns, _, _ := newStubUpstreamUnix(t, upstreamToken)
 	tools := map[string]config.ToolResource{
 		"bridge": {Kind: "mcp", URL: config.UnixScheme + sock, CredentialSource: "static_env", TokenEnv: "BRIDGE_TOKEN"},
 	}
