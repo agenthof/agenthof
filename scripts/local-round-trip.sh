@@ -25,8 +25,8 @@
 #
 # Environment:
 #   HUB_DIR (required) = a checkout of the agents hub.
-#   macOS: go1.27.4 first on PATH, docker, and Ollama running with llama3.2:3b.
-#   Linux: go1.27.4 first on PATH, rootless podman 4.9.3, podman-compose, and an
+#   macOS: go1.27.5 first on PATH, docker, and Ollama running with llama3.2:3b.
+#   Linux: go1.27.5 first on PATH, rootless podman 4.9.3, podman-compose, and an
 #     Ollama reachable with llama3.2:3b. Two optional knobs select how Ollama is
 #     reached (defaults suit a native Linux host running Ollama locally):
 #       OLLAMA_API_BASE   the base URL the LiteLLM CONTAINER uses to reach Ollama
@@ -39,7 +39,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HUB_GO=go1.27.4   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
+HUB_GO=go1.27.5   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
 PODMAN_PIN=4.9.3  # the hub's pinned image builder; only it reproduces the card's pinned digest
 MODEL=llama3.2:3b
 TPL="$ROOT/examples/local-round-trip"
