@@ -282,6 +282,16 @@ The governed core is real and runnable today:
   (or `apply`, which includes it), served only when its bytes hash as the
   installed pointer and the control ledger records the install that put it
   there, re-applies to the same hash, and — as a read — is not recorded.
+- **Asking over the served API, with the human in the loop** — the `ask`
+  orchestrator is also reachable through `serve`: `agenthof ask --server`
+  drives a governed run over the HTTP door under the caller's own OIDC
+  identity. When the run reaches a step that needs a person's go-ahead — the
+  same ungrounded / store-writing / `exec:`-granting cases as the local path —
+  it pauses instead of proceeding; the client shows what is waiting and who it
+  would run, and the person grants or denies it with a decision the server
+  records on the run. The final answer is read back only by the invoker who
+  asked; another identity reading the same run over the API sees its receipt
+  and a short preview, never the full answer.
 - **Operator-signed configuration snapshots** — with an Ed25519 key on the
   install host (`config keygen`; the operator keeps the private key there),
   every install signs the configuration over a payload binding its hash to the
