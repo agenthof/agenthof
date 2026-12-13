@@ -25,7 +25,7 @@ set -euo pipefail
 
 ME=e2e-ask-model-seatbelt
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HUB_GO=go1.27.4   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
+HUB_GO=go1.27.5   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
 MODEL=llama3.2:3b
 
 if [ -z "${HUB_DIR:-}" ]; then

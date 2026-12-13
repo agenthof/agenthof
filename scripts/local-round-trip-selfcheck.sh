@@ -4,7 +4,7 @@
 #   (a) a missing/invalid HUB_DIR exits nonzero with a remedy on stderr;
 #   (b) shellcheck is clean on the runner, this script and the podman e2e
 #       (skipped with a notice if shellcheck is absent);
-#   (c) a wrong Go toolchain exits nonzero naming go1.27.4;
+#   (c) a wrong Go toolchain exits nonzero naming go1.27.5;
 #   (d) the Linux (podman) branch refuses a wrong podman version naming 4.9.3.
 # Run from anywhere.
 set -euo pipefail
@@ -51,8 +51,8 @@ chmod +x "$TMP/bin/go"
 rc=0
 PATH="$TMP/bin:$PATH" HUB_DIR="$TMP/hub" "$RUNNER" --setup-only >"$TMP/c.out" 2>"$TMP/c.err" || rc=$?
 [ "$rc" -ne 0 ] || fail "(c) a wrong toolchain exited 0"
-grep -q "go1.27.4" "$TMP/c.err" || { cat "$TMP/c.err" >&2; fail "(c) stderr does not name go1.27.4"; }
-echo "ok (c): wrong toolchain refuses naming go1.27.4"
+grep -q "go1.27.5" "$TMP/c.err" || { cat "$TMP/c.err" >&2; fail "(c) stderr does not name go1.27.5"; }
+echo "ok (c): wrong toolchain refuses naming go1.27.5"
 
 # (d) the Linux (podman) branch refuses a wrong podman version naming 4.9.3.
 # Reached hermetically with a fake uname (-> Linux), a fake go (right version, so
@@ -65,7 +65,7 @@ echo Linux
 UN
 cat >"$TMP/bin2/go" <<'GO'
 #!/bin/sh
-[ "$1" = env ] && [ "$2" = GOVERSION ] && { echo go1.27.4; exit 0; }
+[ "$1" = env ] && [ "$2" = GOVERSION ] && { echo go1.27.5; exit 0; }
 exit 0
 GO
 cat >"$TMP/bin2/podman" <<'PM'

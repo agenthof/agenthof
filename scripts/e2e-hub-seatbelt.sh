@@ -19,7 +19,7 @@
 # skips cleanly when unset, off macOS, or without /usr/bin/sandbox-exec). The
 # card's pinned darwin/arm64 hash is the hub's authoritative native build; on
 # another arch or toolchain the build differs, and the script says so and skips.
-# The hub pins go1.27.4 for its reproducible build (the same pin as the hub's
+# The hub pins go1.27.5 for its reproducible build (the same pin as the hub's
 # go.mod toolchain line and its scripts/build.sh); keep the version below in
 # sync with it.
 # Requires go, curl and python3. Run from the repo root.
@@ -41,7 +41,7 @@ for tool in go curl python3 pgrep; do
 done
 [ -f "$HUB_DIR/scripts/build.sh" ] && [ -f "$HUB_DIR/agents/generic-chat/card.json" ] || { echo "e2e-hub-seatbelt: FAIL — HUB_DIR is not an agents hub checkout"; exit 1; }
 HUB_DIR="$(cd "$HUB_DIR" && pwd)"
-HUB_GO=go1.27.4   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
+HUB_GO=go1.27.5   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
 if [ "$(go env GOVERSION)" != "$HUB_GO" ]; then
 	echo "e2e-hub-seatbelt: SKIP — the hub's pinned hashes reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
 	exit 0

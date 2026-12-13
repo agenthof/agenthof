@@ -23,7 +23,7 @@ leaves behind. It is not a production deployment.
     the card's pinned digest — and **podman-compose**. The images are
     `linux/amd64`; on an `arm64` Linux host they run under `qemu-user` (install
     `qemu-user-static`), so an `amd64` or Ubuntu 24.04-class host is simplest.
-- **Go 1.27.4 first on your `PATH`.** The hub's agent hashes are pinned and
+- **Go 1.27.5 first on your `PATH`.** The hub's agent hashes are pinned and
   reproduce only on that toolchain; the runner refuses any other.
 - **A container engine for the model gateway.** The model gateway (LiteLLM) runs
   in a container: **Docker** on macOS, **podman-compose** on Linux.
