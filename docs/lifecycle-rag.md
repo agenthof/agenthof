@@ -318,6 +318,12 @@ by digest and never rides a ledger.
   embedding or upsert failure rather than skipping it and continuing, so a
   transient model or store error ends the whole run. The chunks already written
   stay (there is no rollback).
+- **A dense chunk can be truncated at the embedding model's context.** Chunks
+  are capped by bytes, sized to stay under a typical embedding model's token
+  limit, but a model with a smaller window — or unusually token-dense text —
+  could truncate a chunk and silently drop its tail from what is embedded. That
+  is a retrieval gap, not an error. Token-aware chunking is a planned
+  improvement.
 - **The receipt counts attempts, not what physically left.** Note text reaches
   the embeddings provider on the way in and the chat provider on the way out
   (the retrieved passages are part of the chat request), and it enters the
@@ -347,10 +353,10 @@ hub agent and its signed card now carry the new name. An enrollment you made
 under the old name keeps working unchanged, pinned to the binary it was built
 from — nothing breaks on its own.
 
-The `v0.1.6` card also changed what the agent *does*: it now indexes **every**
-note the provider returns (an empty, match-all query) and reads the meeting date
-from Gemini's own header formats, not only a `Meeting notes - YYYY-MM-DD` first
-line. Re-enrolling from `v0.1.6` picks up both — and because the binary's hash
+At `v0.1.6` the agent's job also changed: it now indexes **every** note the
+provider returns (an empty, match-all query) and reads the meeting date from
+Gemini's own header formats, not only a `Meeting notes - YYYY-MM-DD` first line.
+Re-enrolling from `v0.1.6` picks up both — and because the binary's hash
 changed, you re-enroll exactly as below.
 
 To move to the current card, enroll it again. The name you reach an agent by is
@@ -373,8 +379,8 @@ prints the exact replacement lines for the spawn grant and the image map:
   not list;
 - the `--approve <role>/<workflow>` token you pass to pre-consent an index run.
 
-Run `agenthof apply` for the edited configuration to take effect. The agent's
-behaviour is unchanged by the rename.
+Run `agenthof apply` for the edited configuration to take effect. The rename
+itself changes no behaviour; the `v0.1.6` tune described above does.
 
 ## What ships today, and what is reserved
 
