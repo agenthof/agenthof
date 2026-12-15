@@ -95,6 +95,15 @@ func cmdMkCard(ts *testscript.TestScript, neg bool, args []string) {
 	case "good", "swap", "jku", "algnone":
 	case "embedding":
 		params["embedding"] = "embed"
+	case "rag":
+		// The rag ingester shape: no chat model, an embedding grant, a read-only
+		// drive grant and a read-write memory grant (memory_upsert).
+		delete(params, "model")
+		params["embedding"] = "embed"
+		params["tools"] = []any{
+			map[string]any{"resource": "drive", "tools": []string{"search", "readGoogleDoc"}, "mode": "read-only"},
+			map[string]any{"resource": "memory", "tools": []string{"memory_upsert"}, "mode": "read-write"},
+		}
 	case "nomodel":
 		delete(params, "model")
 	case "hostprog":
