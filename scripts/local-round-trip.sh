@@ -60,6 +60,8 @@ amd64_emulation_enabled() {
 MODE=""
 PROMPT=""
 KEEP=0
+RAG=0
+NOTES_DIR_ARG=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--setup-only) MODE=setup ;;
@@ -69,21 +71,39 @@ while [ $# -gt 0 ]; do
 		PROMPT="$2"
 		shift
 		;;
+	--rag) RAG=1 ;;
+	--notes-dir)
+		[ $# -ge 2 ] || die "--notes-dir needs a directory"
+		NOTES_DIR_ARG="$2"
+		shift
+		;;
 	--keep) KEEP=1 ;;
-	*) die "unknown argument: $1 (usage: --ask \"<prompt>\" | --setup-only [--keep])" ;;
+	*) die "unknown argument: $1 (usage: --ask \"<prompt>\" | --setup-only [--rag [--notes-dir DIR]] [--keep])" ;;
 	esac
 	shift
 done
-[ -n "$MODE" ] || die "usage: --ask \"<prompt>\" | --setup-only [--keep]"
+[ -n "$MODE" ] || die "usage: --ask \"<prompt>\" | --setup-only [--rag [--notes-dir DIR]] [--keep]"
+[ "$RAG" = 1 ] || [ -z "$NOTES_DIR_ARG" ] || die "--notes-dir is only used with --rag"
 
 unset AGENTHOF_TOKEN || true
 
+# The cast: the generic round trip, or the rag family (router-chat the
+# classifier, plus the three rag agents) under --rag.
+if [ "$RAG" = 1 ]; then
+	AGENTS="router-chat rag-gnotes-ingest rag-retrieve rag-research"
+else
+	AGENTS="generic-chat router-chat"
+fi
+
 # --- shared preflight (OS-agnostic), cheapest and most actionable first: nothing
 # below starts a process, a container or a work directory.
-if [ -z "${HUB_DIR:-}" ] || [ ! -f "$HUB_DIR/scripts/build.sh" ] || [ ! -f "$HUB_DIR/agents/generic-chat/card.json" ] || [ ! -f "$HUB_DIR/agents/router-chat/card.json" ]; then
-	die "set HUB_DIR to an agents hub checkout (a directory with scripts/build.sh and agents/{generic-chat,router-chat}/card.json)"
+if [ -z "${HUB_DIR:-}" ] || [ ! -f "$HUB_DIR/scripts/build.sh" ]; then
+	die "set HUB_DIR to an agents hub checkout (a directory with scripts/build.sh and agents/*/card.json)"
 fi
 HUB_DIR="$(cd "$HUB_DIR" && pwd)"
+for a in $AGENTS; do
+	[ -f "$HUB_DIR/agents/$a/card.json" ] || die "HUB_DIR has no agents/$a/card.json (needed for this run)"
+done
 command -v go >/dev/null 2>&1 || die "go is required; put $HUB_GO first on PATH"
 if [ "$(go env GOVERSION)" != "$HUB_GO" ]; then
 	die "the hub's pinned hashes reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
@@ -128,6 +148,13 @@ Linux)
 	;;
 esac
 
+# --rag is Seatbelt-only for now: the rag agents have no OCI images until the
+# Slice-3 hub release, and the podman tier rejects deny_read (the notes-dir
+# containment convention is a Seatbelt key).
+if [ "$RAG" = 1 ] && [ "$TIER" != seatbelt ]; then
+	die "--rag is Seatbelt-only for now (no rag OCI images yet; the podman tier cannot apply the notes-dir deny_read); run it on macOS"
+fi
+
 # --- model reachability (host side) + the LiteLLM port, now that the tier is known.
 if ! curl -sf "$OLLAMA_HOST_BASE/api/version" >/dev/null; then
 	die "Ollama is not reachable at $OLLAMA_HOST_BASE; start it (ollama serve) or set OLLAMA_HOST_BASE"
@@ -161,10 +188,29 @@ PIDS=()
 COMPOSE_UP=0
 GC_IMAGE_REF=""   # set by the Linux build path; empty tokens are harmless to the Seatbelt template
 RC_IMAGE_REF=""
+DRIVE_SOCK=""     # set by --rag; empty tokens are harmless to the generic template
+MEM_SOCK=""
+NOTES_REAL=""
 LITELLM_MASTER_KEY="lrt-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 export LITELLM_MASTER_KEY
 AGENTHOF_GATEWAY_KEY="$LITELLM_MASTER_KEY"   # the gateway presents LiteLLM's master key
 export AGENTHOF_GATEWAY_KEY
+if [ "$RAG" = 1 ]; then
+	# The rag family reaches a local folder notes provider and a Qdrant store,
+	# both fronted by refbridge on the host (separate 0700 socket dirs).
+	DRIVE_DIR="$WORK/drive"
+	MEM_DIR="$WORK/mem"
+	DRIVE_SOCK="$DRIVE_DIR/drive.sock"
+	MEM_SOCK="$MEM_DIR/memory.sock"
+	NOTES_DIR="${NOTES_DIR_ARG:-$TPL/notes}"
+	[ -d "$NOTES_DIR" ] || die "--notes-dir '$NOTES_DIR' is not a directory"
+	NOTES_REAL="$(cd -P "$NOTES_DIR" && pwd -P)"
+	QDRANT_URL="http://127.0.0.1:6333"
+	MEMORY_TOKEN="lrt-mem-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+	DRIVE_BRIDGE_BEARER="lrt-drive-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+	export MEMORY_TOKEN DRIVE_BRIDGE_BEARER
+	(umask 077 && mkdir -p "$DRIVE_DIR" "$MEM_DIR")
+fi
 
 compose() { "${COMPOSE_BIN[@]}" -f "$ROOT/deploy/docker-compose.yml" -p "$PROJECT" "$@"; }
 cleanup() {
@@ -202,6 +248,9 @@ fill() { # fill SRC DST: substitute the runner's per-run values for the @@TOKENS
 		-e "s|@@PID_DIR@@|$PID_DIR|g" \
 		-e "s|@@CFG_REAL@@|$CFG_REAL|g" \
 		-e "s|@@CTL_REAL@@|$CTL_REAL|g" \
+		-e "s|@@DRIVE_SOCK@@|$DRIVE_SOCK|g" \
+		-e "s|@@MEM_SOCK@@|$MEM_SOCK|g" \
+		-e "s|@@NOTES_REAL@@|$NOTES_REAL|g" \
 		-e "s|@@GC_IMAGE_REF@@|$GC_IMAGE_REF|g" \
 		-e "s|@@RC_IMAGE_REF@@|$RC_IMAGE_REF|g" \
 		-e "s|@@EXEC_IMAGE@@|$EXEC_IMAGE|g" \
@@ -221,14 +270,23 @@ CTL_REAL="$(cd "$CTL_DIR" && pwd -P)"
 
 # --- the model path: LiteLLM in front of the host's Ollama (docker on macOS,
 # podman-compose on Linux).
-echo "local-round-trip: starting LiteLLM" >&2
+echo "local-round-trip: starting backing services" >&2
 COMPOSE_UP=1
-compose up -d litellm >"$WORK/compose.out" 2>&1 || { cat "$WORK/compose.out" >&2; fail "compose could not start litellm"; }
+COMPOSE_SERVICES=(litellm)
+[ "$RAG" = 1 ] && COMPOSE_SERVICES+=(qdrant)
+compose up -d "${COMPOSE_SERVICES[@]}" >"$WORK/compose.out" 2>&1 || { cat "$WORK/compose.out" >&2; fail "compose could not start ${COMPOSE_SERVICES[*]}"; }
 for i in $(seq 1 120); do
 	curl -sf http://127.0.0.1:4000/health/readiness >/dev/null 2>&1 && break
 	[ "$i" = 120 ] && { compose logs litellm 2>&1 | tail -40 >&2 || true; fail "LiteLLM never became ready on :4000"; }
 	sleep 1
 done
+if [ "$RAG" = 1 ]; then
+	for i in $(seq 1 120); do
+		curl -sf http://127.0.0.1:6333/readyz >/dev/null 2>&1 && break
+		[ "$i" = 120 ] && { compose logs qdrant 2>&1 | tail -40 >&2 || true; fail "Qdrant never became ready on :6333"; }
+		sleep 1
+	done
+fi
 
 # --- build everything BEFORE anything starts.
 echo "local-round-trip: building" >&2
@@ -236,10 +294,16 @@ go -C "$ROOT" build -o "$WORK/agenthof" ./cmd/agenthof
 go -C "$ROOT" build -o "$WORK/refexec" ./deploy/refexec
 go -C "$ROOT" build -o "$WORK/refspawn" ./deploy/refspawn
 go -C "$ROOT" build -o "$WORK/echo-agent" ./examples/echo-agent
+if [ "$RAG" = 1 ]; then
+	# The host-side MCP payloads the rag refbridges front.
+	go -C "$ROOT" build -o "$WORK/refbridge" ./deploy/refbridge
+	go -C "$ROOT" build -o "$WORK/memory-store" ./examples/memory-store
+	go -C "$ROOT" build -o "$WORK/fake-drive-mcp" ./examples/fake-drive-mcp
+fi
 case "$TIER" in
 seatbelt)
 	# Each agent is a host-program binary; its bytes must reproduce the card's hash.
-	for a in generic-chat router-chat; do
+	for a in $AGENTS; do
 		BUILT="$("$HUB_DIR/scripts/build.sh" "$a" darwin arm64 "$WORK/$a")" || fail "the hub build of $a failed"
 		HASH="$(sha_of "$WORK/$a")"
 		[ "$BUILT" = "$HASH" ] || fail "the hub build of $a reported $BUILT but the bytes hash to $HASH"
@@ -264,11 +328,59 @@ podman)
 esac
 
 # --- instantiate the committed templates and start the supervisor.
+GATEWAY_TMPL="$TPL/gateway.yaml.tmpl"
+if [ "$RAG" = 1 ]; then
+	REFSPAWN_TMPL="$TPL/refspawn.rag.yaml.tmpl"
+	GATEWAY_TMPL="$TPL/gateway.rag.yaml.tmpl"
+	# Start the two host MCP servers behind refbridge: the folder notes provider
+	# (serving the notes dir) and the Qdrant-backed store.
+	cat >"$WORK/drive-bridge.yaml" <<EOF
+socket: $DRIVE_SOCK
+command: ["$WORK/fake-drive-mcp", "-notes-dir", "$NOTES_REAL"]
+credential:
+  env: DRIVE_BRIDGE_BEARER
+  materialization: env-at-spawn
+env_passthrough: []
+egress:
+  allow: []
+sessions: {max: 4, idle_timeout: 10m, max_lifetime: 30m}
+EOF
+	cat >"$WORK/memory-bridge.yaml" <<EOF
+socket: $MEM_SOCK
+command: ["$WORK/memory-store", "-backend", "qdrant", "-qdrant-url", "$QDRANT_URL", "-collections", "notes", "-credential-env", "MEMORY_TOKEN"]
+credential:
+  env: MEMORY_TOKEN
+  materialization: env-at-spawn
+env_passthrough: []
+egress:
+  allow: ["127.0.0.1:6333"]
+sessions: {max: 4, idle_timeout: 10m, max_lifetime: 30m}
+EOF
+	"$WORK/refbridge" -config "$WORK/drive-bridge.yaml" 2>>"$WORK/drive-bridge.err" &
+	PIDS+=($!)
+	"$WORK/refbridge" -config "$WORK/memory-bridge.yaml" 2>>"$WORK/mem-bridge.err" &
+	PIDS+=($!)
+	for i in $(seq 1 60); do
+		[ -S "$DRIVE_SOCK" ] && [ -S "$MEM_SOCK" ] && break
+		[ "$i" = 60 ] && { tail -n 20 "$WORK/drive-bridge.err" "$WORK/mem-bridge.err" >&2 2>/dev/null || true; fail "the rag refbridge sockets never appeared"; }
+		sleep 0.5
+	done
+fi
 fill "$REFSPAWN_TMPL" "$WORK/refspawn.yaml"
-fill "$TPL/gateway.yaml.tmpl" "$CFG/gateway.yaml"
+fill "$GATEWAY_TMPL" "$CFG/gateway.yaml"
 fill "$TPL/agents/orchestrator.yaml.tmpl" "$CFG/agents/orchestrator.yaml"
 cp "$TPL/workflows/ask.yaml" "$CFG/workflows/ask.yaml"
 cp "$TPL/roles/orchestrator.yaml" "$TPL/roles/lead.yaml" "$CFG/roles/"
+
+# Fail-closed containment (--rag, Seatbelt): the notes dir must be in refspawn's
+# deny_read AND path-disjoint from the re-opened roots, or a compartment could
+# read it off the disk with no grant and no tool_call. The rendered refspawn.yaml
+# is the source of truth for the check.
+if [ "$RAG" = 1 ]; then
+	# shellcheck source=scripts/rag-containment-lib.sh
+	. "$ROOT/scripts/rag-containment-lib.sh"
+	rag_containment_check "$NOTES_REAL" "$WORK/refspawn.yaml" || fail "the notes dir is not contained by refspawn's deny_read; refusing to start"
+fi
 
 "$WORK/refspawn" -config "$WORK/refspawn.yaml" 2>>"$WORK/refspawn.err" &
 PIDS+=($!)
@@ -295,7 +407,7 @@ ARGS=(--config "$CFG" --control-log "$CTL_DIR/control.jsonl" --as dana@example.c
 ENROLL_ARGS=("${ARGS[@]}")
 # shellcheck disable=SC2034  # read by enroll_agent in enroll-lib.sh
 AGENTHOF="$WORK/agenthof"
-for a in generic-chat router-chat; do
+for a in $AGENTS; do
 	enroll_agent "$HUB_DIR/agents/$a/card.json" "$a" "$CFG"
 	case "$TIER" in
 	seatbelt) printf '%s\n' "$ENROLL_OUT" | grep -q "seatbelt (program \"$a\"" || { echo "$ENROLL_OUT" >&2; fail "enroll of $a did not offer the program mapping for the seatbelt tier"; } ;;
@@ -303,14 +415,34 @@ for a in generic-chat router-chat; do
 	esac
 	enroll_allow_spawn "$CFG/agents/orchestrator.yaml" "$a"
 done
+if [ "$RAG" = 1 ]; then
+	# Operator grounding stamps: retrieve answers only from the notes (grounded),
+	# research mixes notes and the model (mixed); the ingester is left unstamped
+	# (it makes no chat call). rag-gnotes-ingest keeps a read-write grant, so its
+	# index run is still confirmed (we pass --approve below).
+	printf 'grounding: grounded\n' >>"$CFG/agents/rag-retrieve.yaml"
+	printf 'grounding: mixed\n' >>"$CFG/agents/rag-research.yaml"
+fi
 "$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out" >&2; fail "apply of the enrolled agents failed"; }
 RUN_DIRS=(--log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts")
+
+# --rag: index the notes once (a read-write run, so it is pre-consented with
+# --approve) before answering or handing off.
+if [ "$RAG" = 1 ]; then
+	echo "local-round-trip: indexing notes" >&2
+	"$WORK/agenthof" ask --approve rag-gnotes-ingest/rag-gnotes-ingest "${ARGS[@]}" "${RUN_DIRS[@]}" "index my meeting notes" || fail "the index run failed"
+fi
 echo "local-round-trip: ready" >&2
 
 case "$MODE" in
 ask)
-	# Flags go BEFORE the prompt.
-	"$WORK/agenthof" ask --approve generic-chat/generic-chat "${ARGS[@]}" "${RUN_DIRS[@]}" "$PROMPT" || fail "ask failed"
+	# Flags go BEFORE the prompt. The rag retrieve/research agents are grounded/
+	# mixed, so a plain ask needs no --approve; the generic answerer does.
+	if [ "$RAG" = 1 ]; then
+		"$WORK/agenthof" ask "${ARGS[@]}" "${RUN_DIRS[@]}" "$PROMPT" || fail "ask failed"
+	else
+		"$WORK/agenthof" ask --approve generic-chat/generic-chat "${ARGS[@]}" "${RUN_DIRS[@]}" "$PROMPT" || fail "ask failed"
+	fi
 	;;
 setup)
 	echo "AGENTHOF=$WORK/agenthof"

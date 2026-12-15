@@ -67,6 +67,31 @@ No agent ran. Rephrase the question or use a stronger model.
 The answer is written to stdout. The receipt and all status lines go to
 stderr, as with any `agenthof ask`.
 
+## Asking your own notes (`--rag`)
+
+`--rag` runs the retrieval family instead of the plain answerer: it indexes a
+folder of notes into a local Qdrant vector store, then answers questions grounded
+in them.
+
+```
+HUB_DIR=/path/to/hub scripts/local-round-trip.sh --rag --ask "what did we decide about the ovens?"
+```
+
+It starts a Qdrant container alongside LiteLLM, enrolls the hub's `router-chat`
+(the classifier) and the three rag agents (`rag-gnotes-ingest`, `rag-retrieve`,
+`rag-research`), indexes the notes once, then answers. By default it indexes the
+committed demo corpus under `examples/local-round-trip/notes`; point it at your
+own folder of `.txt` notes with `--notes-dir DIR`. It needs an Ollama embedding
+model (`ollama pull nomic-embed-text`) in addition to the chat model.
+
+`--rag` is macOS-only for now (the Seatbelt tier): the rag agents have no
+container images yet, and the notes-directory containment convention is a
+Seatbelt key. Before any agent runs, the runner **refuses to start** unless the
+notes directory is denied to every compartment (in refspawn's `deny_read`) and is
+outside the store and spawn roots — so a sandboxed agent cannot read your notes
+off the disk, only through the governed `drive` tool door. An operator who points
+`--notes-dir` somewhere unsafe gets an error, not a silent hole.
+
 ## What the runner does
 
 In order:
