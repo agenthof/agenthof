@@ -8,9 +8,8 @@
 # real-sandbox tiers (the standing podman/Seatbelt rule).
 #
 # It needs the hub agents rag-gnotes-ingest, rag-retrieve and rag-research (and
-# router-chat, the classifier) at HUB_DIR, so its GREEN RUN HAPPENS AFTER THE HUB
-# EXISTS. Until then the script cannot pass; it is authored to the contract
-# below and syntax-checked only.
+# router-chat, the classifier) at HUB_DIR, built on the hub's pinned toolchain,
+# so it skips cleanly when HUB_DIR is unset or the pinned hashes do not reproduce.
 #
 # The cast. Four signed hub agents are built from the hub checkout with the
 # hub's reproducible recipe and enrolled from their SIGNED cards exactly as

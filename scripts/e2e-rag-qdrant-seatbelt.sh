@@ -33,11 +33,14 @@
 #               logged generation request — the date filter flowed through Qdrant;
 #   (falsifier) an exec-door `cat` of a file under the read-denied notes dir exits
 #               1, recorded first-hand by refexec under seatbelt, while an ordinary
-#               host file reads; the notes dir's content reaches no ledger. (This
-#               proves the refexec compartment's profile, which shares the deny
-#               list via renderRefexecConfig; the agent leaf reaches the notes only
-#               through the drive tool door. Qdrant storage is a container volume,
-#               so there is no host store path to deny.)
+#               host file reads; the refused read returns nothing to its own ledger.
+#               This is a kernel demonstration: a seatbelt compartment configured
+#               with the notes dir in deny_read (the same entry the agent leaf's
+#               refspawn carries) refuses the read. It does NOT exercise the leaf's
+#               own refspawn-derived profile; the leaf's containment is refspawn's
+#               deny_read, which scripts/local-round-trip.sh's startup check
+#               guarantees names the notes dir. Qdrant storage is a container
+#               volume, so there is no host store path to deny.
 #
 # Environment: HUB_DIR (required; skips when unset, off macOS/sandbox-exec, wrong
 # toolchain, no container engine, the port is busy, or the pinned hash does not
@@ -122,17 +125,19 @@ CURATOR_KID=f07e492a38568409cbcb459b1feac8b70e08eec00149ac1981b4f9c053412404
 CURATOR_KEY=k2troapQ5SHzGpMeckKzHBUNcI517qZmiX/bw9Bl05o=
 sha_of() { printf 'sha256:%s' "$(shasum -a 256 "$1" | awk '{print $1}')"; }
 
-# The demo corpus dates, by folder id (folderID drops the extension).
-# garden-committee is undated. A phrase unique to one riverside chunk for the
-# grounding proof, and a harbor-lane phrase that must stay OUT of the window.
+# Grounding/filter sentinels. P_RIVER is unique to one riverside chunk (in
+# window). P_HARBOR ("Marcus Webb") is in the harbor-lane attendees chunk (Oct 1,
+# out of window) and the garden attendees chunk (undated) — never in riverside —
+# and that harbor-lane chunk ranks in this query's unfiltered top-k, so it is the
+# control: retrievable all-dates, excluded once the window applies.
 P_RIVER="moves the till to the left"
-P_HARBOR="deck oven"
+P_HARBOR="Marcus Webb"
 
 # --- Qdrant on a dedicated port (refuse a foreign listener; our own container).
 "$ENGINE" rm -f "$QNAME" >/dev/null 2>&1 || true
 if curl -sS -o /dev/null "$QURL/" 2>/dev/null; then
-	echo "$ME: SKIP — something already listens on $QURL; set RAG_QDRANT_PORT to a free port"
-	exit 0
+	echo "$ME: FAIL — something already listens on $QURL (a foreign process or a leftover container); set RAG_QDRANT_PORT to a free port"
+	exit 1
 fi
 echo "$ME: starting Qdrant $QDRANT_VERSION on $QURL (first pull may be slow)..."
 "$ENGINE" run -d --name "$QNAME" -p "127.0.0.1:$QPORT:6333" "$QIMAGE" >/dev/null
@@ -407,13 +412,10 @@ ask() {
 	tail -n "+$((SUP_AT + 1))" "$WORK/refspawn.err" >"$WORK/sup-tail.err"
 	cat "$WORK/ask.err"
 }
-ran_ok() {
+ran_ok() { # assert the ask succeeded and the classifier picked $1/$1
 	local a="$1"
 	[ "$ASK_RC" = 0 ] || fail "ask for $a exited $ASK_RC"
-	ASK_RUN="$(sed -n "s/^ask \(r-[a-f0-9]*\): picked $a\/$a\$/\1/p" "$WORK/ask.err")"
-	[ -n "$ASK_RUN" ] || fail "ask did not report picking $a/$a"
-	LEAF="$(field "$(ledger "$ASK_RUN")" spawn child_run_id succeeded | tail -n 1)"
-	LEAF_LEDGER="$(ledger "$LEAF")"
+	grep -q "picked $a/$a" "$WORK/ask.err" || fail "ask did not report picking $a/$a"
 }
 
 # Qdrant REST helpers.
@@ -462,20 +464,25 @@ PY
 echo "ingest: the demo corpus is in REAL Qdrant with the parsed dates; undated count M=$M matches the garden points — ok"
 
 # ------------------------------------------------- retrieve with a date window
-# Only riverside (2026-11-12) is in 2026-11-01..2026-11-30. The filter must flow
-# through Qdrant: the answer discloses the window and excludes undated notes, and
-# the riverside passage reaches the generation request.
-# The query's content words (till, samples, table) are unique to one riverside
-# chunk, so that chunk is unambiguously the top match (no ranking-tie flakiness).
+# The filter proof needs a CONTROL: the harbor-lane attendees chunk (P_HARBOR,
+# Oct 1) ranks in this query's unfiltered top-k, so all-dates it reaches the
+# generation request; under the November window it must disappear. The
+# difference is the date filter's doing, applied through Qdrant.
+#
+# control — all dates (no window):
+start_provider 2 "$WORK/ret-all.jsonl"
+ask "the till and the samples table" --approve rag-retrieve/rag-retrieve
+ran_ok rag-retrieve
+[ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched all dates." ] || { echo "stdout: $ASK_OUT"; fail "the all-dates control did not disclose 'Searched all dates.'"; }
+grep -Fq "$P_HARBOR" "$WORK/ret-all.jsonl" || fail "control: the out-of-window harbor-lane chunk is not retrievable for this query all-dates, so excluding it under a window would prove nothing"
+#
+# filtered — the November window leaves only riverside eligible:
 start_provider 2 "$WORK/ret.jsonl" '{"from":"2026-11-01","to":"2026-11-30"}'
 ask "the till and the samples table" --approve rag-retrieve/rag-retrieve
 ran_ok rag-retrieve
-[ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched 2026-11-01..2026-11-30; undated notes excluded." ] || { echo "stdout: $ASK_OUT"; fail "the dated retrieve did not disclose the window applied end-to-end through Qdrant"; }
-grep -Fq "$P_RIVER" "$WORK/ret.jsonl" || fail "the riverside passage never reached the provider, so grounding through the date filter is unproven"
-# The riverside passage is in a non-system generation message; the out-of-window
-# harbor-lane note (Oct 1) is ABSENT everywhere — proving the date filter, not
-# just that some retrieval happened.
-python3 - "$WORK/ret.jsonl" "$P_RIVER" "$P_HARBOR" <<'PY' || fail "the dated retrieve's grounding proof failed"
+[ "$ASK_OUT" = "$CANNED"$'\n\n'"Searched 2026-11-01..2026-11-30; undated notes excluded." ] || { echo "stdout: $ASK_OUT"; fail "the dated retrieve did not disclose the window"; }
+grep -Fq "$P_RIVER" "$WORK/ret.jsonl" || fail "the riverside passage never reached the provider under the window"
+python3 - "$WORK/ret.jsonl" "$P_RIVER" "$P_HARBOR" <<'PY' || fail "the dated retrieve's grounding/filter proof failed"
 import json, sys
 river, harbor = sys.argv[2], sys.argv[3]
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -486,10 +493,10 @@ assert any(river in user_side(g) for g in gens), "the riverside passage is in no
 for g in gens:
     assert river not in sys_side(g), "the passage is in a system prompt: the prompt, not retrieval, carried it"
 for r in rows:
-    assert harbor not in json.dumps(r), "an out-of-window note (harbor-lane, Oct 1) reached the provider: the date filter did not exclude it"
-print("riverside reached a generation request via retrieval; the out-of-window harbor-lane note did not")
+    assert harbor not in json.dumps(r), "the out-of-window harbor-lane chunk (retrievable all-dates) reached the provider under the window: the date filter did not exclude it"
+print("under the window: riverside retrieved; the out-of-window harbor-lane chunk excluded though it WAS retrievable all-dates")
 PY
-echo "retrieve (dated): window 2026-11-01..2026-11-30 applied through Qdrant; only riverside grounded, out-of-window note excluded — ok"
+echo "retrieve: the harbor-lane chunk is retrieved all-dates; the November window excludes it while keeping riverside — the date filter flowed through Qdrant — ok"
 
 # ---------------------------------------------------- containment falsifier
 # A positive read control, then a cat of a file under the read-denied notes dir
@@ -508,7 +515,12 @@ printf '%s\n' "$EX_OUT" | grep -q "finished: succeeded" || fail "a contained rea
 run_exec "cat $NOTE_FILE"
 printf '%s\n' "$EX_OUT" | grep -q "finished: failed" || { echo "$EX_OUT"; fail "a contained cat of a file under the denied notes dir must fail"; }
 printf '%s\n' "$EX_AUDIT" | grep -Eq "exec cat .*harbor-lane-huddle.txt — exit [1-9][0-9]* \(runtime\) \[runtime-attested: refexec cat .*; confiner: seatbelt" || { echo "$EX_AUDIT"; fail "the denied notes read was not recorded first-hand under seatbelt"; }
-if grep -rqF "oven replacement" "$CTL_DIR/runs" 2>/dev/null; then fail "the notes dir's content reached a ledger"; fi
-echo "falsifier: a compartment cannot read the notes dir off the disk (exit 1, first-hand); Qdrant storage is a container volume, no host store path to deny — ok"
+# The denied read returned nothing: scoped to THIS run's ledger, with a sentinel
+# from the TOP of the denied file (inside any preview cap), so a leak would be
+# caught. (The INGEST leaf's ledger does carry bounded readGoogleDoc previews by
+# design — lifecycle-rag.md says so — so this is not a claim about every ledger,
+# only that the refused exec read returned nothing to record.)
+if grep -qF "Harbor Lane Bakery weekly huddle" "$(ledger "$EX_RUN")" 2>/dev/null; then fail "the denied notes read leaked the file content into the exec probe's ledger"; fi
+echo "falsifier: the exec compartment's cat of a file under the read-denied notes dir is refused (exit 1, first-hand) and returns nothing to its ledger; Qdrant storage is a container volume, so no host store path to deny — ok"
 
 echo "$ME: PASS (Qdrant $QDRANT_VERSION: the demo corpus indexed with parsed dates, the date window flowed through the real store, and the notes dir is contained)"
