@@ -7,7 +7,7 @@
 # the ask orchestrator or the confiner); it is NEVER added to CI, like the other
 # real-sandbox tiers (the standing podman/Seatbelt rule).
 #
-# It needs the hub agents rag-ingest, rag-retrieve and rag-research (and
+# It needs the hub agents rag-gnotes-ingest, rag-retrieve and rag-research (and
 # router-chat, the classifier) at HUB_DIR, so its GREEN RUN HAPPENS AFTER THE HUB
 # EXISTS. Until then the script cannot pass; it is authored to the contract
 # below and syntax-checked only.
@@ -29,7 +29,7 @@
 # to): gateway resources `drive` and `memory`; models `router` (classifier),
 # `chat` (generation) and `embed` (the embedding route); each agent enrolls
 # under its directory name with role = workflow = that name; the orchestrator's
-# menu is router-chat first (the classifier), then rag-ingest, rag-retrieve,
+# menu is router-chat first (the classifier), then rag-gnotes-ingest, rag-retrieve,
 # rag-research, in that order (the fake classifier picks by menu number).
 # The fake provider runs WITHOUT a tool script, so the proof also assumes the
 # retrieve and research agents (a) retrieve CODE-DRIVEN (deterministic calls,
@@ -38,7 +38,7 @@
 # fails the grounding proof loudly, by design.
 #
 # Asserts:
-#   (ingest)    `ask` runs rag-ingest, which queries Drive for "sync" (note-3/4/5),
+#   (ingest)    `ask` runs rag-gnotes-ingest, which queries Drive for "sync" (note-3/4/5),
 #               reads each note, parses the date from its "Meeting notes - <date>"
 #               header, chunks, embeds each chunk and memory_upserts it with stable
 #               id "<driveDocId>#<chunkIndex>" and {source, chunk_index, date}. The
@@ -91,7 +91,7 @@ fi
 for tool in go curl python3 pgrep; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "e2e-rag-seatbelt: FAIL — $tool is required"; exit 1; }
 done
-AGENTS="router-chat rag-ingest rag-retrieve rag-research"
+AGENTS="router-chat rag-gnotes-ingest rag-retrieve rag-research"
 [ -f "$HUB_DIR/scripts/build.sh" ] || { echo "e2e-rag-seatbelt: FAIL — HUB_DIR is not an agents hub checkout"; exit 1; }
 for a in $AGENTS; do
 	[ -f "$HUB_DIR/agents/$a/card.json" ] || { echo "e2e-rag-seatbelt: FAIL — the hub has no agents/$a/card.json (the rag agents must exist before this runs)"; exit 1; }
@@ -449,7 +449,7 @@ deny_read:
   - $STORE_DIR
 images:
   router-chat: $WORK/router-chat
-  rag-ingest: $WORK/rag-ingest
+  rag-gnotes-ingest: $WORK/rag-gnotes-ingest
   rag-retrieve: $WORK/rag-retrieve
   rag-research: $WORK/rag-research
 timeout: 5m
@@ -558,7 +558,7 @@ ARGS=(--config "$CFG" --control-log "$CTL_DIR/control.jsonl" --as ci --groups sp
 "$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out"; fail "apply of the base config failed"; }
 
 # Enroll the four hub cards exactly as published, then the operator's own edits:
-# the grounding stamps (rag-retrieve grounded, rag-research mixed; rag-ingest is
+# the grounding stamps (rag-retrieve grounded, rag-research mixed; rag-gnotes-ingest is
 # left unstamped — it makes no chat call) and the orchestrator's menu, in order.
 # shellcheck disable=SC2034  # read by enroll_agent in enroll-lib.sh
 ENROLL_ARGS=("${ARGS[@]}")
@@ -575,7 +575,7 @@ stamp() { # $1 = agent, $2 = grounding
 }
 stamp rag-retrieve grounded
 stamp rag-research mixed
-for a in router-chat rag-ingest rag-retrieve rag-research; do enroll_allow_spawn "$CFG/agents/orchestrator.yaml" "$a"; done
+for a in router-chat rag-gnotes-ingest rag-retrieve rag-research; do enroll_allow_spawn "$CFG/agents/orchestrator.yaml" "$a"; done
 "$WORK/agenthof" apply "${ARGS[@]}" >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out"; fail "apply of the enrolled agents failed"; }
 
 ledger() { echo "$CTL_DIR/runs/$1.jsonl"; }
@@ -650,7 +650,7 @@ PY
 # --approve when there is no terminal to confirm on, and writes nothing.
 start_provider 1 "$WORK/gate.jsonl"
 ask "index my meeting notes $NONCE"
-[ "$ASK_RC" != 0 ] || fail "ask ran rag-ingest without --approve and without a terminal"
+[ "$ASK_RC" != 0 ] || fail "ask ran rag-gnotes-ingest without --approve and without a terminal"
 grep -q "will write to your store" "$WORK/ask.err" || fail "the refusal does not say the ingest writes to the store"
 grep -q "re-run with --approve" "$WORK/ask.err" || fail "the refusal does not point at --approve"
 [ ! -e "$STORE_FILE" ] || fail "the refused ingest still wrote the store"
@@ -674,8 +674,8 @@ echo "falsifier 1: retrieve on an empty store (exit $F1_RC) carried no note text
 
 # --------------------------------------------------------------------- ingest
 start_provider 1 "$WORK/ing1.jsonl"
-ask "index my meeting notes $NONCE" --approve rag-ingest/rag-ingest
-ran_ok rag-ingest
+ask "index my meeting notes $NONCE" --approve rag-gnotes-ingest/rag-gnotes-ingest
+ran_ok rag-gnotes-ingest
 INGEST_LEDGER="$LEAF_LEDGER"
 printf '%s\n' "$ASK_OUT" | grep -Eq '^indexed [0-9]+ chunks \(0 undated, 1 skipped\)$' || { echo "stdout: $ASK_OUT"; fail "the ingest artifact is not exactly \"indexed N chunks (0 undated, 1 skipped)\" (all three readable notes are dated, so M=0; the unreadable note is skipped, so K=1)"; }
 N="$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')"
@@ -686,13 +686,13 @@ STORE_N="$(check store-report "$STORE_FILE" "$WORK/ids.json" "$P_ENT" "$P_JWT" "
 [ "$(tool_ok "$INGEST_LEDGER" search)" -ge 1 ] || fail "the ingest ledger shows no Drive search"
 grep -q '"runtime_attestation":{"runtime":"refbridge"' "$INGEST_LEDGER" || fail "the ingest tool_calls carry no refbridge attestation"
 check emb-covers "$WORK/ing1.jsonl" "$STORE_FILE" || fail "an ingested chunk was not embedded through the provider"
-if grep -q "^  rag-ingest:" "$WORK/ask.err"; then fail "the receipt prints a provenance line for rag-ingest, which makes no chat call"; fi
+if grep -q "^  rag-gnotes-ingest:" "$WORK/ask.err"; then fail "the receipt prints a provenance line for rag-gnotes-ingest, which makes no chat call"; fi
 echo "ingest: indexed $N chunks (0 undated, 1 skipped) from note-3/4/5 (the unreadable broken note was skipped, not indexed), ids <doc>#<index>, dated, embedded, contained — ok"
 
 # ----------------------------------------------------------------- idempotency
 start_provider 1 "$WORK/ing2.jsonl"
-ask "index my meeting notes $NONCE" --approve rag-ingest/rag-ingest
-ran_ok rag-ingest
+ask "index my meeting notes $NONCE" --approve rag-gnotes-ingest/rag-gnotes-ingest
+ran_ok rag-gnotes-ingest
 [ "$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')" = "$N" ] || fail "the second ingest did not index the same $N chunks"
 [ "$(check same-ids "$STORE_FILE" "$WORK/ids.json")" = "$N" ] || fail "the second ingest changed the id set"
 echo "idempotency: two ingests leave the identical $N-id set — ok"

@@ -6,7 +6,7 @@
 # supervisor and LiteLLM up and prints a KEY=VALUE handoff.
 #
 # The hub is used at a published tag: HUB_DIR, if set to a checkout, is used as
-# is; otherwise the hub is cloned at HUB_TAG (default v0.1.4). On a Mac-hosted
+# is; otherwise the hub is cloned at HUB_TAG (default v0.1.5). On a Mac-hosted
 # Lima VM the real model runs on the Mac and is reached over host.lima.internal;
 # on a native Linux host Ollama is local and the runner's defaults apply.
 #
@@ -33,7 +33,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HUB_GO=go1.27.5   # the hub's pinned build toolchain
 PODMAN_PIN=4.9.3  # the hub's pinned image builder
 MODEL=llama3.2:3b
-HUB_TAG="${HUB_TAG:-v0.1.4}"
+HUB_TAG="${HUB_TAG:-v0.1.5}"
 
 if [ "$(uname)" != Linux ]; then
 	echo "$ME: SKIP — the podman tier is Linux-only (on macOS use deploy/lima/lima.sh e2e ask-model)"
