@@ -1,8 +1,9 @@
 // Command fake-drive-mcp is a stdio MCP test double shaped like a Google
 // Drive MCP server: the payload a refbridge fronts in tests and in CI. It
 // exposes search, readGoogleDoc and downloadFile with canned, deterministic
-// results and makes no network calls. The tool and argument names mirror the
-// real server so a grant written against this double also fits the real one.
+// results (or a real directory's files under -notes-dir) and makes no network
+// calls. The tool and argument names mirror the real server so a grant written
+// against this double also fits the real one.
 //
 // downloadFile exists only so a genuine upstream tool name is present in
 // ListTools for a grant to exclude; it is never expected to be called.
@@ -17,9 +18,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -93,9 +96,10 @@ type downloadArgs struct {
 	LocalPath string `json:"localPath"`
 }
 
-// newServer builds the MCP server. The tools return canned data and read no
+// newServer builds the MCP server over the given notes (the canned corpus by
+// default, or a folder's contents under -notes-dir). The tools read no
 // environment.
-func newServer() *mcp.Server {
+func newServer(notes []note) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "fake-drive-mcp", Version: "v0.1.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "search", Description: "search the drive; one line per hit: id and title"},
 		func(_ context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, any, error) {
@@ -148,10 +152,72 @@ func credentialFingerprintLine(lookupEnv func(string) (string, bool)) string {
 	return "fake-drive-mcp: credential " + credentialEnv + " fingerprint " + hex.EncodeToString(sum[:])
 }
 
+// folderID is a deterministic, position-independent id for a filename: the base
+// name with its extension dropped, lower-cased, every rune outside [a-z0-9_-]
+// replaced by '_'. It is never a path and never the listing index, so adding a
+// file never renumbers another file's id.
+func folderID(filename string) string {
+	base := strings.TrimSuffix(filename, filepath.Ext(filename))
+	var b strings.Builder
+	for _, r := range strings.ToLower(base) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	id := b.String()
+	if id == "" {
+		id = "_"
+	}
+	return id
+}
+
+// loadFolder serves a real directory: one note per regular, non-dot file, its
+// id a folderID of the filename, its title the filename, its body the file's
+// contents read in full at load time. A post-sanitise id collision is fatal, so
+// a caller-supplied id always selects from an enumerated map — never a path join.
+func loadFolder(dir string) ([]note, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []note
+	seen := map[string]string{} // id -> filename, for collision detection
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !e.Type().IsRegular() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		id := folderID(name)
+		if prev, dup := seen[id]; dup {
+			return nil, fmt.Errorf("notes-dir: %q and %q both map to the id %q", prev, name, id)
+		}
+		seen[id] = name
+		body, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, note{id: id, title: name, body: string(body)})
+	}
+	return out, nil
+}
+
 func main() {
+	notesDir := flag.String("notes-dir", "", "serve notes from this directory (regular non-dot files) instead of the canned corpus")
+	flag.Parse()
 	// Diagnostics go to stderr only: stdout is the MCP stream.
 	fmt.Fprintln(os.Stderr, credentialFingerprintLine(os.LookupEnv))
-	if err := newServer().Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+	ns := notes
+	if *notesDir != "" {
+		loaded, err := loadFolder(*notesDir)
+		if err != nil {
+			log.Fatalf("fake-drive-mcp: %v", err)
+		}
+		ns = loaded
+	}
+	if err := newServer(ns).Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}
 }
