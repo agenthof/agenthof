@@ -19,9 +19,11 @@
 # sandbox-exec. The trusted orchestrator drives every leaf via `agenthof ask`
 # (the shared spawn path) — never a bare spawn directive. The fakes: the model
 # and embeddings provider is scripts/fake-openai-provider.py (deterministic
-# /v1/embeddings that LOGS every input text); the corpus is examples/fake-drive-mcp
-# notes note-3 "Entitlements sync", note-4 "Token handling sync" (JWT) and note-5
-# "Offsite logistics sync" (the distractor), all dated; the store is
+# /v1/embeddings that LOGS every input text); the corpus is examples/fake-drive-mcp's
+# canned notes, all six indexed by the tune's empty match-all query: note-3
+# "Entitlements sync", note-4 "Token handling sync" (JWT), note-5 "Offsite
+# logistics sync" (the distractor) — all dated — plus the undated note-1/note-2
+# and the one unreadable fixture (skipped); the store is
 # examples/memory-store (embedded). Both MCP servers sit behind refbridge on the
 # host; the store directory is read-denied to every compartment.
 #
@@ -38,12 +40,14 @@
 # fails the grounding proof loudly, by design.
 #
 # Asserts:
-#   (ingest)    `ask` runs rag-gnotes-ingest, which queries Drive for "sync" (note-3/4/5),
-#               reads each note, parses the date from its "Meeting notes - <date>"
-#               header, chunks, embeds each chunk and memory_upserts it with stable
+#   (ingest)    `ask` runs rag-gnotes-ingest, which queries Drive with an empty
+#               match-all query (all six canned notes), reads each, parses the
+#               date from the header (legacy or Gemini layout), chunks, embeds
+#               each chunk and memory_upserts it with stable
 #               id "<driveDocId>#<chunkIndex>" and {source, chunk_index, date}. The
-#               artifact is "indexed N chunks (M undated, K skipped)" with M=0, K=1
-#               (the unreadable note sits mid-list and is skipped); N is checked
+#               artifact is "indexed N chunks (M undated, K skipped)" with M=2
+#               (note-1/note-2 are undated), K=1
+#               (the unreadable note is skipped); N is checked
 #               against the store, the ledger and the provider's embeddings log;
 #               without --approve the write is refused (the confirm gate);
 #   (idempotent) a second ingest leaves the identical id SET and count; a search
@@ -183,6 +187,9 @@ cat >"$WORK/rag_check.py" <<'PY'
 import json, re, subprocess, sys, urllib.request
 
 DATES = {"note-3": "2026-09-14", "note-4": "2026-09-21", "note-5": "2026-09-28"}
+# driveQuery="" indexes every canned note; note-1 and note-2 carry no header
+# date, so they index undated (no date key). ALLDOCS is the full readable set.
+ALLDOCS = ["note-1", "note-2", "note-3", "note-4", "note-5"]
 MAX_CHUNKS, MAX_TEXT = 64, 16384
 
 
@@ -222,7 +229,7 @@ def cmd_store_report(store, idfile, *phrases):
     assert 1 <= n <= MAX_CHUNKS, "N=%d outside 1..%d" % (n, MAX_CHUNKS)
     seen, per_doc = set(), {}
     for r in recs:
-        m = re.fullmatch(r"(note-[345])#(\d+)", r.get("caller_id", ""))
+        m = re.fullmatch(r"(note-[1-5])#(\d+)", r.get("caller_id", ""))
         assert m, "record id %r is not <driveDocId>#<chunkIndex>" % r.get("caller_id")
         doc, idx = m.group(1), int(m.group(2))
         assert r["caller_id"] not in seen, "duplicate id " + r["caller_id"]
@@ -232,8 +239,11 @@ def cmd_store_report(store, idfile, *phrases):
         meta = json.loads(r.get("meta") or "{}")
         assert meta.get("source"), "chunk %s has no source" % r["caller_id"]
         assert str(meta.get("chunk_index")) == str(idx), "chunk %s: chunk_index %r" % (r["caller_id"], meta.get("chunk_index"))
-        assert meta.get("date") == DATES[doc], "chunk %s: date %r, want %s (all three notes are dated, so M=0)" % (r["caller_id"], meta.get("date"), DATES[doc])
-    assert sorted(per_doc) == sorted(DATES), "indexed docs %r, want %r" % (sorted(per_doc), sorted(DATES))
+        if doc in DATES:
+            assert meta.get("date") == DATES[doc], "chunk %s: date %r, want %s" % (r["caller_id"], meta.get("date"), DATES[doc])
+        else:
+            assert "date" not in meta, "undated chunk %s carries a date key: %r" % (r["caller_id"], meta)
+    assert sorted(per_doc) == ALLDOCS, "indexed docs %r, want %r" % (sorted(per_doc), ALLDOCS)
     for doc, idxs in per_doc.items():
         assert sorted(idxs) == list(range(len(idxs))), "%s chunk indexes %r are not 0..n-1" % (doc, sorted(idxs))
     # Each proof phrase must be stored INTACT in some chunk; otherwise an
@@ -677,23 +687,23 @@ start_provider 1 "$WORK/ing1.jsonl"
 ask "index my meeting notes $NONCE" --approve rag-gnotes-ingest/rag-gnotes-ingest
 ran_ok rag-gnotes-ingest
 INGEST_LEDGER="$LEAF_LEDGER"
-printf '%s\n' "$ASK_OUT" | grep -Eq '^indexed [0-9]+ chunks \(0 undated, 1 skipped\)$' || { echo "stdout: $ASK_OUT"; fail "the ingest artifact is not exactly \"indexed N chunks (0 undated, 1 skipped)\" (all three readable notes are dated, so M=0; the unreadable note is skipped, so K=1)"; }
-N="$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')"
+printf '%s\n' "$ASK_OUT" | grep -Eq '^indexed [0-9]+ chunks \(2 undated, 1 skipped\)$' || { echo "stdout: $ASK_OUT"; fail "the ingest artifact is not exactly \"indexed N chunks (2 undated, 1 skipped)\" (driveQuery=\"\" indexes all six canned notes; note-1 and note-2 are undated, so M=2; the unreadable note is skipped, so K=1)"; }
+N="$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (2 undated, 1 skipped)$/\1/p')"
 STORE_N="$(check store-report "$STORE_FILE" "$WORK/ids.json" "$P_ENT" "$P_JWT" "$P_OFF")" || fail "the store does not hold what the contract says (ids, metadata, dates, sizes)"
 [ "$STORE_N" = "$N" ] || fail "the artifact says $N chunks but the store holds $STORE_N"
 [ "$(tool_ok "$INGEST_LEDGER" memory_upsert)" = "$N" ] || fail "the ingest ledger does not show $N succeeded memory_upsert calls"
-[ "$(tool_ok "$INGEST_LEDGER" readGoogleDoc)" = 3 ] || fail "the ingest ledger does not show 3 of 4 reads succeeded (the unreadable note skipped)"
+[ "$(tool_ok "$INGEST_LEDGER" readGoogleDoc)" = 5 ] || fail "the ingest ledger does not show 5 of 6 reads succeeded (the unreadable note skipped)"
 [ "$(tool_ok "$INGEST_LEDGER" search)" -ge 1 ] || fail "the ingest ledger shows no Drive search"
 grep -q '"runtime_attestation":{"runtime":"refbridge"' "$INGEST_LEDGER" || fail "the ingest tool_calls carry no refbridge attestation"
 check emb-covers "$WORK/ing1.jsonl" "$STORE_FILE" || fail "an ingested chunk was not embedded through the provider"
 if grep -q "^  rag-gnotes-ingest:" "$WORK/ask.err"; then fail "the receipt prints a provenance line for rag-gnotes-ingest, which makes no chat call"; fi
-echo "ingest: indexed $N chunks (0 undated, 1 skipped) from note-3/4/5 (the unreadable broken note was skipped, not indexed), ids <doc>#<index>, dated, embedded, contained — ok"
+echo "ingest: indexed $N chunks (2 undated, 1 skipped) from note-1..5 (note-1/note-2 undated; the unreadable broken note skipped, not indexed), ids <doc>#<index>, embedded, contained — ok"
 
 # ----------------------------------------------------------------- idempotency
 start_provider 1 "$WORK/ing2.jsonl"
 ask "index my meeting notes $NONCE" --approve rag-gnotes-ingest/rag-gnotes-ingest
 ran_ok rag-gnotes-ingest
-[ "$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (0 undated, 1 skipped)$/\1/p')" = "$N" ] || fail "the second ingest did not index the same $N chunks"
+[ "$(printf '%s\n' "$ASK_OUT" | sed -n 's/^indexed \([0-9][0-9]*\) chunks (2 undated, 1 skipped)$/\1/p')" = "$N" ] || fail "the second ingest did not index the same $N chunks"
 [ "$(check same-ids "$STORE_FILE" "$WORK/ids.json")" = "$N" ] || fail "the second ingest changed the id set"
 echo "idempotency: two ingests leave the identical $N-id set — ok"
 
