@@ -23,6 +23,9 @@ grep '^embedding_model: embed$' cfg/agents/ingest.yaml
 grep 'drive' cfg/agents/ingest.yaml
 grep 'memory' cfg/agents/ingest.yaml
 grep 'read-write' cfg/agents/ingest.yaml
+# Chat-incapable: the written agent names no real chat model (the containment
+# property — the store-writing ingester gets no chat grant).
+! grep '^model: +[A-Za-z0-9_]' cfg/agents/ingest.yaml
 
 # The written configuration applies.
 exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
