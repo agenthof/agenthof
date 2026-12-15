@@ -77,7 +77,7 @@ help:
 	@echo "    tag when HUB_DIR is unset. By judgment, NEVER CI; skips cleanly when prerequisites are absent."
 	@echo "make acceptance-rag HUB_DIR=<hub checkout> [KEEP=1]"
 	@echo "    The grounded retrieval loop through agenthof ask under the real macOS Seatbelt backend"
-	@echo "    (scripts/e2e-rag-seatbelt.sh): rag-ingest, rag-retrieve and rag-research from the hub,"
+	@echo "    (scripts/e2e-rag-seatbelt.sh): rag-gnotes-ingest, rag-retrieve and rag-research from the hub,"
 	@echo "    a fake Drive and memory store, the grounding proof and its falsifiers. By judgment, NEVER"
 	@echo "    CI; needs the rag-* hub agents to exist. macOS only; same toolchain note and skip as"
 	@echo "    acceptance-hub. KEEP=1 leaves the scratch directories."

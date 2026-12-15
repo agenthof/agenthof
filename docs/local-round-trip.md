@@ -38,11 +38,11 @@ leaves behind. It is not a production deployment.
   ollama pull llama3.2:3b
   ```
 
-- **A checkout of the agents hub at `v0.1.4`.** The round trip enrolls the hub's
+- **A checkout of the agents hub at `v0.1.5`.** The round trip enrolls the hub's
   signed `router-chat` (the classifier) and `generic-chat` (the answerer):
 
   ```
-  git clone --branch v0.1.4 https://github.com/agenthof/hub.git
+  git clone --branch v0.1.5 https://github.com/agenthof/hub.git
   ```
 
 ## Run it

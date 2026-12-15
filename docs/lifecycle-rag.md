@@ -15,7 +15,7 @@ what the receipt can honestly say about a retrieved answer, and where that
 stops. For how `ask` classifies, confirms, and builds its receipt in general,
 read [`lifecycle-ask.md`](lifecycle-ask.md); it is not repeated here.
 
-The three agents live in the public agent hub (`rag-ingest`, `rag-retrieve`,
+The three agents live in the public agent hub (`rag-gnotes-ingest`, `rag-retrieve`,
 `rag-research`), each with a README of its own. The engine knows nothing special
 about them: it sees agents with a model grant, an embeddings grant, and tool
 grants, like any other.
@@ -50,7 +50,7 @@ agents. The prompt picks the path; the agents do not call each other.
 
 | Agent | Job | Declared grounding | Chat call |
 | --- | --- | --- | --- |
-| `rag-ingest` | read notes from Drive, write them into the memory store | unset | none |
+| `rag-gnotes-ingest` | read notes from Drive, write them into the memory store | unset | none |
 | `rag-retrieve` | answer only from the stored notes | `grounded` | two: a date-range read, then the answer (just the read if nothing is found) |
 | `rag-research` | answer from the stored notes plus the model's own knowledge | `mixed` | two: a date-range read, then the answer |
 
@@ -62,7 +62,7 @@ agents. The prompt picks the path; the agents do not call each other.
   agenthof ask "index my notes"                 agenthof ask "<question>"
         |                                             |
         v                                             v
-  ask routes to rag-ingest                      ask routes to rag-retrieve
+  ask routes to rag-gnotes-ingest               ask routes to rag-retrieve
   (read-write grant: CONFIRM, or --approve)     or rag-research (read-only)
         |                                             |
         v                                             v
@@ -91,7 +91,7 @@ Both halves share the `ask` machinery of steps 1 to 8 in
 gate, menu, classifier, confirmation gate, spawn, answer, receipt. Everything
 below is what the leaf does between "spawned" and "answered".
 
-## Indexing the notes (rag-ingest)
+## Indexing the notes (rag-gnotes-ingest)
 
 The run input is ignored; the agent does one fixed job.
 
@@ -141,8 +141,8 @@ tool grant. The confirmation gate in
 [`lifecycle-ask.md`](lifecycle-ask.md#the-confirmation-gate) waves an agent
 through only when it is `grounded`, holds no read-write grant, and declares no
 `exec:` grant (checked across everything it can reach through `may_spawn`);
-`rag-ingest` fails the grounding and read-write tests. On a terminal, `ask` asks `[y/N]` and tells you the run will
-write to your store and that this cannot be undone. `--approve rag-ingest/rag-ingest` runs it
+`rag-gnotes-ingest` fails the grounding and read-write tests. On a terminal, `ask` asks `[y/N]` and tells you the run will
+write to your store and that this cannot be undone. `--approve rag-gnotes-ingest/rag-gnotes-ingest` runs it
 non-interactively. With no terminal and no matching `--approve`, the pick is refused with a
 message saying so, because consent is never assumed from a closed input.
 
@@ -159,7 +159,7 @@ per child as "attempted xN (succeeded xM)":
   and succeeded is the ledger's record; that it counts as a write is the
   operator's configuration.
 
-`rag-ingest` is unstamped, makes no chat call, and so prints no provenance
+`rag-gnotes-ingest` is unstamped, makes no chat call, and so prints no provenance
 line. It is a writer, not an answerer, and the receipt does not dress it up as
 one.
 
@@ -285,7 +285,7 @@ gateway, which admits a call only if the agent's grant names that model or tool,
 and records it either way. That is Article I, **contained by construction**,
 applied to retrieval: `rag-retrieve` cannot write because the gateway holds no
 write grant for it, not because its instructions say it should not, and
-`rag-ingest` cannot call a chat model because it was never granted one.
+`rag-gnotes-ingest` cannot call a chat model because it was never granted one.
 
 The ledger that records all of this is [Article III](constitution.md) evidence:
 each record is hash-chained to the one before, so editing a record is caught by
@@ -304,7 +304,7 @@ by digest and never rides a ledger.
   and the model may still be influenced by it. Containment bounds the blast
   radius, since the agent can only reach the doors it was granted and a
   read-only agent cannot write, but it does not sanitize the note. Anyone who can
-  put a note where `rag-ingest` will read it can try this.
+  put a note where `rag-gnotes-ingest` will read it can try this.
 - **Stale chunks stay.** There is no delete. If a note shrinks or is removed,
   re-indexing overwrites the chunk ids that still exist and leaves the others,
   which can still surface in retrieval. Re-running is idempotent, not a sync.
@@ -328,11 +328,41 @@ by digest and never rides a ledger.
 - **Grounding is a declaration, not a measurement.** See above: the receipt
   shows that a read happened, not that the answer used it.
 
+## Migrating from an earlier enrollment
+
+The indexing agent, `rag-gnotes-ingest`, was previously named `rag-ingest`. The
+hub agent and its signed card now carry the new name. An enrollment you made
+under the old name keeps working unchanged, pinned to the binary it was built
+from — nothing breaks on its own.
+
+To move to the current card, enroll it again. The name you reach an agent by is
+the `--name` you pass to `enroll`, not the name inside the card, and `enroll`
+never overwrites — it refuses a name already in your configuration. So either
+enroll under a new `--name` (for example `rag-gnotes-ingest`), or first delete
+the old entries below. Everything that follows uses the `--name` you choose.
+
+There is no unenroll command, so you edit the old entries out by hand; `enroll`
+prints the exact replacement lines for the spawn grant and the image map:
+
+- the enrolled files `agents/<name>.yaml` and the role and workflow files
+  written under that name;
+- in the orchestrator that may spawn it, the `may_spawn` entry — a
+  `- role: <name>` / `workflow: <name>` pair — replaced by the pair the new
+  `enroll` prints;
+- the spawn supervisor's `images:` entry, keyed by the agent name and mapped to
+  the binary — rebuilt from the `v0.1.5` tree, because the old binary's hash is
+  not in the new card and the gateway refuses a binary whose hash the card does
+  not list;
+- the `--approve <role>/<workflow>` token you pass to pre-consent an index run.
+
+Run `agenthof apply` for the edited configuration to take effect. The agent's
+behaviour is unchanged by the rename.
+
 ## What ships today, and what is reserved
 
 Shipped today, and the only guarantees on this page:
 
-- `rag-ingest`: a fixed Drive search, per-note date header (omitted when a note
+- `rag-gnotes-ingest`: a fixed Drive search, per-note date header (omitted when a note
   is undated), per-paragraph chunks, embeddings through the model door, upserts
   to the memory store under stable ids, and a skip-and-count of a note that
   cannot be read or has no indexable content (reported as `K skipped`), with the
