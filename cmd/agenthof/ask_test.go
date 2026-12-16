@@ -795,12 +795,6 @@ func TestConfirmLeafOwnWordingUnchanged(t *testing.T) {
 	}
 }
 
-// receiptTools is the tool configuration the receipt fixtures classify
-// against: on "memory", memory_search is read-only and anything else writes.
-var receiptTools = map[string]config.ToolResource{
-	"memory": {Kind: "mcp", ReadOnlyTools: []string{"memory_search"}},
-}
-
 // Door events as the leaf's doors record them, for the fixtures below. The
 // leaf agent is "chat".
 func chatCall(status string) engine.Event {
@@ -811,27 +805,37 @@ func embedCall(status string) engine.Event {
 	return engine.Event{Type: "model_call", Agent: "chat", CallKind: "embeddings", Status: status, Model: "e"}
 }
 
+// toolCall records a leaf tool call carrying its operator-declared tool_class,
+// as the gateway stamps it: on "memory", memory_search is read-only and
+// anything else is a write.
 func toolCall(tool, status string) engine.Event {
-	return engine.Event{Type: "tool_call", Agent: "chat", Tool: tool, Status: status, ResourcesTouched: []string{"memory"}}
+	class := "write"
+	if tool == "memory_search" {
+		class = "read_only"
+	}
+	return engine.Event{Type: "tool_call", Agent: "chat", Tool: tool, ToolClass: class, Status: status, ResourcesTouched: []string{"memory"}}
 }
 
 // receiptLedgers writes the ledgers of an answered ask run with a plain chat
-// leaf (one succeeded chat call). It returns the log dir.
-func receiptLedgers(t *testing.T) string {
+// leaf (one succeeded chat call), the leaf stamped with the given grounding.
+// It returns the log dir.
+func receiptLedgers(t *testing.T, grounding string) string {
 	t.Helper()
-	return receiptLedgersAs(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"})
+	return receiptLedgersAs(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, grounding)
 }
 
-func receiptLedgersAs(t *testing.T, inv identity.Invoker) string {
+func receiptLedgersAs(t *testing.T, inv identity.Invoker, grounding string) string {
 	t.Helper()
-	return receiptLedgersWith(t, inv, []engine.Event{chatCall("succeeded")})
+	return receiptLedgersWith(t, inv, grounding, []engine.Event{chatCall("succeeded")})
 }
 
 // receiptLedgersWith writes an orchestrator ledger whose parent spawn events
 // carry each child's containment tier, the classifier's child ledger (one
 // succeeded chat call of its own — which must never count as the leaf's), and
-// the leaf's child ledger with the given door events. It returns the log dir.
-func receiptLedgersWith(t *testing.T, inv identity.Invoker, leafDoors []engine.Event) string {
+// the leaf's child ledger with the given door events. The leaf's step_started
+// records the operator-declared grounding as the engine does (empty → "none").
+// It returns the log dir.
+func receiptLedgersWith(t *testing.T, inv identity.Invoker, grounding string, leafDoors []engine.Event) string {
 	t.Helper()
 	dir := t.TempDir()
 	write := func(runID string, evs []engine.Event) {
@@ -846,6 +850,10 @@ func receiptLedgersWith(t *testing.T, inv identity.Invoker, leafDoors []engine.E
 				t.Fatal(err)
 			}
 		}
+	}
+	groundingToken := grounding
+	if groundingToken == "" {
+		groundingToken = "none"
 	}
 	orch := engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: "r-orch"}
 	router := engine.Binding{Invoker: inv, Role: routerRole, Workflow: routerWorkflow, RunID: "r-router", ParentRunID: "r-orch", Depth: 1}
@@ -873,7 +881,7 @@ func receiptLedgersWith(t *testing.T, inv identity.Invoker, leafDoors []engine.E
 	})
 	leaf := []engine.Event{
 		{Type: "workflow_started", Binding: child, DoorAccounting: engine.DoorAccountingAdmission},
-		{Type: "step_started", Binding: child, Step: "s", Agent: "chat"},
+		{Type: "step_started", Binding: child, Step: "s", Agent: "chat", DeclaredGrounding: groundingToken},
 	}
 	for _, d := range leafDoors {
 		d.Binding = child
@@ -886,16 +894,10 @@ func receiptLedgersWith(t *testing.T, inv identity.Invoker, leafDoors []engine.E
 	return dir
 }
 
-// leafOf is the answering leaf the fixtures describe: run r-leaf, agent
-// "chat" with the given grounding stamp.
-func leafOf(grounding string) servedLeaf {
-	return servedLeaf{answered: true, runID: "r-leaf", agents: []config.AgentDef{{Name: "chat", Grounding: grounding}}}
-}
-
 func receiptFor(t *testing.T, grounding string) string {
 	t.Helper()
 	var b strings.Builder
-	renderReceipt(&b, receiptLedgers(t), "r-orch", leafOf(grounding), receiptTools)
+	renderReceipt(&b, receiptLedgers(t, grounding), "r-orch")
 	return b.String()
 }
 
@@ -904,8 +906,8 @@ func receiptFor(t *testing.T, grounding string) string {
 func receiptWith(t *testing.T, grounding string, doors ...engine.Event) (enforced, asserted string) {
 	t.Helper()
 	var b strings.Builder
-	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, doors)
-	renderReceipt(&b, dir, "r-orch", leafOf(grounding), receiptTools)
+	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, grounding, doors)
+	renderReceipt(&b, dir, "r-orch")
 	enforced, asserted, ok := strings.Cut(b.String(), "agent-asserted (")
 	if !ok {
 		t.Fatalf("no agent-asserted section:\n%s", b.String())
@@ -974,18 +976,15 @@ func TestReceiptIngestWriteLineNoProvenance(t *testing.T) {
 	}
 }
 
-// The write count is the ledger's, never the grant's: a leaf that holds a
-// read-write grant but recorded no succeeded write shows zero.
+// The write count is the ledger's: only a tool call the ledger records as a
+// succeeded write (its tool_class) counts. A refused or failed write, or a
+// read, does not — regardless of any grant.
 func TestReceiptWriteCountIsFromLedgerNotGrant(t *testing.T) {
-	var b strings.Builder
-	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"},
-		[]engine.Event{toolCall("memory_upsert", "refused"), toolCall("memory_upsert", "failed"), toolCall("memory_search", "succeeded")})
-	leaf := leafOf("")
-	leaf.agents[0].Tools = []config.ToolGrant{{Resource: "memory", Tools: []string{"memory_upsert"}, Mode: "read-write"}}
-	renderReceipt(&b, dir, "r-orch", leaf, receiptTools)
-	block := leafBlock(t, b.String())
+	enforced, _ := receiptWith(t, "",
+		toolCall("memory_upsert", "refused"), toolCall("memory_upsert", "failed"), toolCall("memory_search", "succeeded"))
+	block := leafBlock(t, enforced)
 	if !strings.Contains(block, "write-tool calls succeeded: 0\n") || strings.Contains(block, "memory_upsert on memory") {
-		t.Errorf("a refused, a failed and a read call are not writes, whatever the grant:\n%s", block)
+		t.Errorf("a refused, a failed and a read call are not writes:\n%s", block)
 	}
 	if !strings.Contains(block, "tool resource memory: attempted ×3 (succeeded ×1)\n") {
 		t.Errorf("the leaf's three tool calls must be counted as attempts:\n%s", block)
@@ -1046,9 +1045,7 @@ func TestReceiptStampWithoutRetrievalEvidence(t *testing.T) {
 		"search refused":       {toolCall("memory_search", "refused"), chatCall("succeeded")},
 		"only a write":         {toolCall("memory_upsert", "succeeded"), chatCall("succeeded")},
 		"only embeddings":      {embedCall("succeeded"), chatCall("succeeded")},
-		"unknown resource":     {{Type: "tool_call", Agent: "chat", Tool: "memory_search", Status: "succeeded", ResourcesTouched: []string{"elsewhere"}}, chatCall("succeeded")},
-		"no resource recorded": {{Type: "tool_call", Agent: "chat", Tool: "memory_search", Status: "succeeded"}, chatCall("succeeded")},
-		"another agent's read": {{Type: "tool_call", Agent: "other", Tool: "memory_search", Status: "succeeded", ResourcesTouched: []string{"memory"}}, chatCall("succeeded")},
+		"another agent's read": {{Type: "tool_call", Agent: "other", Tool: "memory_search", ToolClass: "read_only", Status: "succeeded", ResourcesTouched: []string{"memory"}}, chatCall("succeeded")},
 	}
 	for name, doors := range cases {
 		_, asserted := receiptWith(t, "grounded", doors...)
@@ -1087,14 +1084,8 @@ func TestReceiptNoProvenanceWithoutChatEvidence(t *testing.T) {
 			}
 		}
 	}
-	// With no leaf run named, nothing is evidence for it.
-	var b strings.Builder
-	leaf := leafOf("grounded")
-	leaf.runID = ""
-	renderReceipt(&b, receiptLedgers(t), "r-orch", leaf, receiptTools)
-	if _, asserted, _ := strings.Cut(b.String(), "agent-asserted ("); provenanceLine(asserted) != "" {
-		t.Errorf("a leaf with no recorded run must print no provenance line:\n%s", asserted)
-	}
+	// A run that named no leaf (a no-route ask) prints no provenance line: see
+	// receipt.TestBuildNoRoute, where the leaf is derived from the ledger.
 }
 
 func TestReceiptDoorSummarySplitsModelCallsByKind(t *testing.T) {
@@ -1146,16 +1137,10 @@ func TestReceiptKeepsLedgerFactsAndDeclarationsApart(t *testing.T) {
 	}
 }
 
-// A succeeded tool call whose resource the configuration does not know is
-// neither a read nor a write: it is counted apart, never dropped.
-func TestReceiptUnclassifiedToolCall(t *testing.T) {
-	enforced, _ := receiptWith(t, "", engine.Event{Type: "tool_call", Agent: "chat", Tool: "x", Status: "succeeded", ResourcesTouched: []string{"elsewhere"}})
-	block := leafBlock(t, enforced)
-	if !strings.Contains(block, "write-tool calls succeeded: 0\n") || !strings.Contains(block, "tool resource elsewhere: attempted ×1 (succeeded ×1)\n") ||
-		!strings.Contains(block, "tool calls succeeded on a resource this configuration does not define: 1 (not classified as read or write)") {
-		t.Errorf("an unclassifiable call must be counted apart:\n%s", block)
-	}
-}
+// (Under receipt recording the gateway always stamps a tool_call's class at
+// write time, so there is no "unclassified on an unknown resource" case to
+// test here; a run recorded before the feature is covered by
+// receipt.TestBuildPreFeatureDegradesHonestly.)
 
 // A leaf with no grounding stamp made no declaration: the receipt says so
 // and never prints the "generated" claim nobody made.
@@ -1195,11 +1180,11 @@ func TestReceiptUnstampedDeclaresNoProvenance(t *testing.T) {
 // A provenance line rests on the leaf ledger's records. When that ledger's
 // chain does not verify, the line carries the qualification itself.
 func TestReceiptQualifiesProvenanceOnUnverifiedLeafLedger(t *testing.T) {
-	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"},
+	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, "grounded",
 		[]engine.Event{toolCall("memory_search", "succeeded"), chatCall("succeeded")})
 	breakLeafChain(t, dir)
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", leafOf("grounded"), receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	enforced, asserted, _ := strings.Cut(b.String(), "agent-asserted (")
 	if strings.Contains(enforced, "ledger r-leaf: chain verified") {
 		t.Fatalf("the edited leaf ledger must not verify:\n%s", enforced)
@@ -1249,9 +1234,9 @@ func TestReceiptComposesSubtree(t *testing.T) {
 // own engine.ReadLog call; TestReceiptHeadReplaysThroughAuditVerify below
 // drives the --expect-head round trip.
 func TestReceiptPrintsVerifiedLedgerHead(t *testing.T) {
-	dir := receiptLedgers(t)
+	dir := receiptLedgers(t, "generated")
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", leafOf("generated"), receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	got := b.String()
 	for _, id := range []string{"r-orch", "r-router", "r-leaf"} {
 		n, hash := fileHead(t, filepath.Join(dir, id+".jsonl"))
@@ -1281,10 +1266,10 @@ func fileHead(t *testing.T, path string) (int, string) {
 // a broken chain: breakLeafChain edits r-leaf's penultimate record, breaking
 // the next link, so its line reports a broken chain and carries no head.
 func TestReceiptOmitsHeadForUnverifiedLedger(t *testing.T) {
-	dir := receiptLedgers(t)
+	dir := receiptLedgers(t, "generated")
 	breakLeafChain(t, dir)
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", leafOf("generated"), receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	line := receiptLedgerLine(t, b.String(), "r-leaf")
 	if strings.Contains(line, "chain verified") {
 		t.Fatalf("the edited r-leaf ledger must not verify: %q", line)
@@ -1300,9 +1285,9 @@ func TestReceiptOmitsHeadForUnverifiedLedger(t *testing.T) {
 // head no longer matches (exit 4): a tail edit leaves "chain verified", and
 // only a head kept off the machine catches it.
 func TestReceiptHeadReplaysThroughAuditVerify(t *testing.T) {
-	dir := receiptLedgers(t)
+	dir := receiptLedgers(t, "generated")
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", leafOf("generated"), receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	_, head, err := engine.ReadLog(dir, "r-orch")
 	if err != nil {
 		t.Fatal(err)
@@ -1333,7 +1318,7 @@ func TestReceiptHeadReplaysThroughAuditVerify(t *testing.T) {
 	// left no broken link — but now prints the new head, so the old recorded
 	// head no longer matches.
 	var b2 strings.Builder
-	renderReceipt(&b2, dir, "r-orch", leafOf("generated"), receiptTools)
+	renderReceipt(&b2, dir, "r-orch")
 	line := receiptLedgerLine(t, b2.String(), "r-orch")
 	if !strings.Contains(line, "chain verified") || !strings.Contains(line, fmt.Sprintf(", head %s (", h2.Hash)) {
 		t.Fatalf("after a tail edit the receipt must still verify and print the new head: %q", line)
@@ -1412,7 +1397,7 @@ func TestReceiptHonestWording(t *testing.T) {
 func TestReceiptInvokerHonesty(t *testing.T) {
 	render := func(inv identity.Invoker) (enforced, asserted string) {
 		var b strings.Builder
-		renderReceipt(&b, receiptLedgersAs(t, inv), "r-orch", servedLeaf{}, nil)
+		renderReceipt(&b, receiptLedgersAs(t, inv, "generated"), "r-orch")
 		enforced, asserted, _ = strings.Cut(b.String(), "agent-asserted (")
 		return
 	}
@@ -1431,12 +1416,12 @@ func TestReceiptInvokerHonesty(t *testing.T) {
 }
 
 func TestReceiptMissingChildLedger(t *testing.T) {
-	dir := receiptLedgers(t)
+	dir := receiptLedgers(t, "generated")
 	if err := os.Remove(filepath.Join(dir, "r-leaf.jsonl")); err != nil {
 		t.Fatal(err)
 	}
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", servedLeaf{}, nil)
+	renderReceipt(&b, dir, "r-orch")
 	if !strings.Contains(b.String(), "no ledger found for this run") || strings.Contains(b.String(), "door calls: none") {
 		t.Errorf("a missing child ledger must not read as no doors:\n%s", b.String())
 	}
@@ -1444,18 +1429,19 @@ func TestReceiptMissingChildLedger(t *testing.T) {
 
 func TestReceiptUnreadableLedgerIsUnavailable(t *testing.T) {
 	var b strings.Builder
-	renderReceipt(&b, t.TempDir(), "r-absent", servedLeaf{}, nil)
+	renderReceipt(&b, t.TempDir(), "r-absent")
 	if !strings.Contains(b.String(), "receipt unavailable") {
 		t.Errorf("want an unavailable line, got %q", b.String())
 	}
 }
 
 // The receipt gates a leaf's provenance on that leaf's own ledger, so the
-// answered pick must hand it the child run the spawn gate reported.
+// answered pick must record the child run the spawn gate reported. (The leaf's
+// agents are read from that run's ledger by the receipt, not carried here.)
 func TestAnsweredPickRecordsLeafRun(t *testing.T) {
 	e := runPick(t, "grounded", "dev", "generic-chat", true, true, false, "", "the answer")
-	if !e.served.answered || e.served.runID != "r-child" || len(e.served.agents) != 1 || e.served.agents[0].Name != "chat" {
-		t.Fatalf("an answered pick must record the leaf's run and agents, got %+v", e.served)
+	if !e.served.answered || e.served.runID != "r-child" {
+		t.Fatalf("an answered pick must record the leaf's run, got %+v", e.served)
 	}
 	e = runPick(t, "generated", "dev", "generic-chat", true, false, true, "n\n", "the answer")
 	if e.served.answered || e.served.runID != "" {
@@ -1843,7 +1829,7 @@ func TestFailedLeafStillReportsItsWrites(t *testing.T) {
 				t.Fatalf("a failed leaf must exit 1 with no answer and its run recorded: code=%d out=%q served=%+v", code, out.String(), served)
 			}
 			var b strings.Builder
-			receiptAfter(&b, dir, "r-orch", served, receiptTools)
+			receiptAfter(&b, dir, "r-orch", served)
 			got := b.String()
 			enforced, asserted, ok := strings.Cut(got, "agent-asserted (")
 			if !ok {
@@ -1865,7 +1851,7 @@ func TestFailedLeafStillReportsItsWrites(t *testing.T) {
 // A run that never started a leaf has no receipt: nothing ran to report on.
 func TestNoReceiptWithoutAStartedLeaf(t *testing.T) {
 	var b strings.Builder
-	receiptAfter(&b, receiptLedgers(t), "r-orch", servedLeaf{}, receiptTools)
+	receiptAfter(&b, receiptLedgers(t, "generated"), "r-orch", servedLeaf{})
 	if b.Len() != 0 {
 		t.Fatalf("no leaf started, no receipt, got:\n%s", b.String())
 	}
@@ -1899,10 +1885,10 @@ func breakLeafChain(t *testing.T, dir string) {
 func TestReceiptQualifiesDoorFactsOnUnverifiedLeafLedger(t *testing.T) {
 	const q = " (ledger integrity not verified)"
 	doors := []engine.Event{toolCall("memory_upsert", "succeeded"), toolCall("memory_search", "refused"), chatCall("succeeded")}
-	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, doors)
+	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, "grounded", doors)
 	breakLeafChain(t, dir)
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", leafOf("grounded"), receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	enforced, _, _ := strings.Cut(b.String(), "agent-asserted (")
 	block := leafBlock(t, enforced)
 	for _, want := range []string{
@@ -1931,7 +1917,7 @@ func TestReceiptQualifiesDoorFactsOnUnverifiedLeafLedger(t *testing.T) {
 func TestReceiptNotesCompletenessGapOnLeafBlock(t *testing.T) {
 	dir := t.TempDir()
 	inv := identity.Invoker{Subject: "dana@example.com", Method: "asserted"}
-	src := receiptLedgersWith(t, inv, []engine.Event{toolCall("memory_upsert", "succeeded")})
+	src := receiptLedgersWith(t, inv, "grounded", []engine.Event{toolCall("memory_upsert", "succeeded")})
 	for _, id := range []string{"r-orch", "r-router"} {
 		raw, err := os.ReadFile(filepath.Join(src, id+".jsonl"))
 		if err != nil {
@@ -1964,7 +1950,7 @@ func TestReceiptNotesCompletenessGapOnLeafBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", leafOf(""), receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	enforced, _, _ := strings.Cut(b.String(), "agent-asserted (")
 	if !strings.Contains(enforced, "ledger r-leaf: chain verified, completeness gap") {
 		t.Fatalf("fixture: the leaf ledger must verify with a completeness gap:\n%s", enforced)
@@ -2012,7 +1998,7 @@ func TestConfirmClosedInputNamesTheReason(t *testing.T) {
 // A ledger with no final record may be missing whatever came after its last
 // one: the block says the counts stop there.
 func TestReceiptNotesUnterminatedLeafLedger(t *testing.T) {
-	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"},
+	dir := receiptLedgersWith(t, identity.Invoker{Subject: "dana@example.com", Method: "asserted"}, "grounded",
 		[]engine.Event{toolCall("memory_upsert", "succeeded")})
 	path := filepath.Join(dir, "r-leaf.jsonl")
 	raw, err := os.ReadFile(path)
@@ -2024,7 +2010,7 @@ func TestReceiptNotesUnterminatedLeafLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b strings.Builder
-	renderReceipt(&b, dir, "r-orch", servedLeaf{runID: "r-leaf"}, receiptTools)
+	renderReceipt(&b, dir, "r-orch")
 	block := leafBlock(t, b.String())
 	if !strings.Contains(block, "    ledger completeness unterminated: this ledger has no final record, so calls made after its last record are not counted below\n") ||
 		!strings.Contains(block, "    write-tool calls succeeded: 1 (memory_upsert on memory ×1)\n") {

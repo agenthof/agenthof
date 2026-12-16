@@ -88,11 +88,11 @@ type AssertedAgent struct {
 func Build(logDir, runID string) (Receipt, error) {
 	res, err := investigate.Timeline(logDir, "", investigate.Filter{Run: runID}, investigate.Options{})
 	if err != nil {
-		return Receipt{}, fmt.Errorf("receipt timeline: %w", err)
+		return Receipt{}, err
 	}
 	events, _, err := engine.ReadLog(logDir, runID)
 	if err != nil {
-		return Receipt{}, fmt.Errorf("run ledger could not be read in full: %w", err)
+		return Receipt{}, fmt.Errorf("the run ledger could not be read in full: %w", err)
 	}
 
 	facts := map[string]*runFacts{}
