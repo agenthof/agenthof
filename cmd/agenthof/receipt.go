@@ -36,19 +36,13 @@ func cmdReceipt(args []string, out io.Writer) int {
 		return receiptViaServer(base, serverToken(*token), runID, out)
 	}
 	// Only an ask-orchestrator run has a receipt. Refuse a leaf or any non-ask
-	// run id rather than render a misleading "receipt for ask <id>". A run with
-	// no workflow_started (a refusal) is left to Build, which renders its
-	// outcome honestly.
-	if events, _, err := engine.ReadLog(*logDir, runID); err == nil {
-		for _, e := range events {
-			if e.Type != "workflow_started" {
-				continue
-			}
-			if e.Binding.Role != orchestratorRole || e.Binding.Workflow != askWorkflow {
-				_, _ = fmt.Fprintf(out, "receipt: run %s is not an ask run (role %q, workflow %q)\n", runID, e.Binding.Role, e.Binding.Workflow)
-				return 2
-			}
-			break
+	// run id rather than render a misleading "receipt for ask <id>". The run's
+	// binding is on its first event whatever its type — a refusal carries it on
+	// run_refused — so a lone run_refused for another role is refused too.
+	if events, _, err := engine.ReadLog(*logDir, runID); err == nil && len(events) > 0 {
+		if b := events[0].Binding; b.Role != orchestratorRole || b.Workflow != askWorkflow {
+			_, _ = fmt.Fprintf(out, "receipt: run %s is not an ask run (role %q, workflow %q)\n", runID, b.Role, b.Workflow)
+			return 2
 		}
 	}
 	r, err := receipt.Build(*logDir, runID)

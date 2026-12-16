@@ -102,10 +102,13 @@ type Event struct {
 	Execution   string    `json:"execution,omitempty"`
 	// DeclaredGrounding is set by step_started to the agent's OPERATOR-DECLARED
 	// grounding (config AgentDef.Grounding), as a positive token: "none" |
-	// "generated" | "grounded" | "mixed" ("none" when the operator declared
-	// nothing). It is a declaration, NOT a measurement. Absent on a record
-	// written before receipt recording existed — so absent means "not recorded",
-	// never "declared nothing". Additive (Article VI).
+	// "generated" | "grounded" | "mixed" ("none" is the recorded form of "the
+	// operator declared nothing"). It is a declaration, NOT a measurement.
+	// Absent on a record written before receipt recording existed, and on a
+	// step_started the engine does not stamp (the ask orchestrator writes its
+	// own "orchestrate" step directly, not through the step loop); the receipt
+	// reads only the leaf's step_started, where the engine stamps it. An absent
+	// field is never "declared nothing". Additive (Article VI).
 	DeclaredGrounding string   `json:"declared_grounding,omitempty"`
 	ConfigHash        string   `json:"config_hash,omitempty"`
 	AuthMode          string   `json:"auth_mode,omitempty"`         // set by tool_call to the resource's credential mode, e.g. "static_env"

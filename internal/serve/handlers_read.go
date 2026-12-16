@@ -248,15 +248,14 @@ func (s *Server) getReceipt(w http.ResponseWriter, r *http.Request, _ identity.I
 		http.Error(w, "run not found", http.StatusNotFound)
 		return
 	}
-	for _, e := range events {
-		if e.Type != "workflow_started" {
-			continue
-		}
-		if e.Binding.Role != OrchestratorRole || e.Binding.Workflow != AskWorkflow {
+	// Only an ask-orchestrator run has a receipt. The run's binding is on its
+	// first event whatever its type — a refusal carries it on run_refused — so
+	// a lone run_refused for another role is refused here, not mislabelled.
+	if len(events) > 0 {
+		if b := events[0].Binding; b.Role != OrchestratorRole || b.Workflow != AskWorkflow {
 			http.Error(w, "not an ask run", http.StatusBadRequest)
 			return
 		}
-		break
 	}
 	if verr != nil {
 		// A record caught mid-write on a run this process is still running is
@@ -270,6 +269,7 @@ func (s *Server) getReceipt(w http.ResponseWriter, r *http.Request, _ identity.I
 	}
 	rcpt, berr := receipt.Build(s.cfg.LogDir, id)
 	if berr != nil {
+		s.logger.Error("receipt build failed", "run", id, "err", berr)
 		http.Error(w, "receipt unavailable", http.StatusUnprocessableEntity)
 		return
 	}

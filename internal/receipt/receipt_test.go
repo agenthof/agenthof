@@ -221,9 +221,14 @@ func TestReceiptCarriesNoAnswerBody(t *testing.T) {
 	dir := t.TempDir()
 	answeredRoot(t, dir, "rag-retrieve", "leaf1")
 	writeLedger(t, dir, "router1", "ask1", oidc, []engine.Event{{Type: "workflow_started"}, {Type: "workflow_finished", Status: "succeeded"}})
+	// The leaf's tool_call carries a result-preview and an error reason as
+	// sentinels: neither must reach the receipt (struct, JSON, or text).
+	const previewSentinel = "SECRET-PREVIEW-9137"
+	const reasonSentinel = "SECRET-REASON-4242"
 	writeLedger(t, dir, "leaf1", "ask1", oidc, []engine.Event{
 		{Type: "workflow_started"},
 		{Type: "step_started", Agent: "rag-retrieve", DeclaredGrounding: "grounded"},
+		{Type: "tool_call", Agent: "rag-retrieve", Tool: "memory_search", ToolClass: "read_only", Status: "succeeded", ResourcesTouched: []string{"memory"}, Artifact: previewSentinel, Reason: reasonSentinel},
 		{Type: "model_call", Agent: "rag-retrieve", CallKind: "chat", Status: "succeeded", Model: "chat"},
 		{Type: "workflow_finished", Status: "succeeded"},
 	})
@@ -235,9 +240,12 @@ func TestReceiptCarriesNoAnswerBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"\"body\"", "\"answer_body\"", "\"preview\"", "\"args\"", "\"arguments\""} {
-		if strings.Contains(string(blob), forbidden) {
-			t.Fatalf("receipt JSON carries a forbidden field %s:\n%s", forbidden, blob)
+	var text bytes.Buffer
+	r.RenderText(&text)
+	both := string(blob) + text.String()
+	for _, forbidden := range []string{"\"body\"", "\"answer_body\"", "\"preview\"", "\"args\"", "\"arguments\"", previewSentinel, reasonSentinel} {
+		if strings.Contains(both, forbidden) {
+			t.Fatalf("receipt carries forbidden content %q:\nJSON:%s\nTEXT:%s", forbidden, blob, text.String())
 		}
 	}
 }
@@ -267,5 +275,116 @@ func TestReceiptJSONRoundTrips(t *testing.T) {
 	}
 	if back.Schema != Schema {
 		t.Fatalf("schema = %q, want %q", back.Schema, Schema)
+	}
+}
+
+// TestBuildDedupesBouncedStep: a fail-back bounce re-emits a step's
+// step_started; the receipt prints one provenance line per workflow step.
+func TestBuildDedupesBouncedStep(t *testing.T) {
+	dir := t.TempDir()
+	answeredRoot(t, dir, "rag-research", "leaf1")
+	writeLedger(t, dir, "router1", "ask1", oidc, []engine.Event{{Type: "workflow_started"}, {Type: "workflow_finished", Status: "succeeded"}})
+	writeLedger(t, dir, "leaf1", "ask1", oidc, []engine.Event{
+		{Type: "workflow_started"},
+		{Type: "step_started", Step: "draft", Agent: "writer", DeclaredGrounding: "mixed"},
+		{Type: "model_call", Agent: "writer", CallKind: "chat", Status: "succeeded", Model: "chat"},
+		{Type: "step_failed", Step: "draft"},
+		{Type: "step_started", Step: "draft", Agent: "writer", DeclaredGrounding: "mixed"}, // the bounce
+		{Type: "model_call", Agent: "writer", CallKind: "chat", Status: "succeeded", Model: "chat"},
+		{Type: "workflow_finished", Status: "succeeded"},
+	})
+	r, err := Build(dir, "ask1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(r.Declared.Agents); n != 1 {
+		t.Fatalf("a bounced step must print one provenance line, got %d: %+v", n, r.Declared.Agents)
+	}
+}
+
+// TestBuildLeafMayShareRouterRole: a leaf carrying the router's role under
+// another workflow is the answering leaf, not the excluded router.
+func TestBuildLeafMayShareRouterRole(t *testing.T) {
+	dir := t.TempDir()
+	writeLedger(t, dir, "ask1", "", oidc, []engine.Event{
+		{Type: "workflow_started"},
+		{Type: "spawn", ChildRunID: "router1", ChildRole: RouterRole, ChildWorkflow: RouterWorkflow},
+		{Type: "spawn", ChildRunID: "leaf1", ChildRole: RouterRole, ChildWorkflow: "summarize", OutputSHA: "sha"},
+		{Type: "workflow_finished", Status: "succeeded"},
+	})
+	writeLedger(t, dir, "router1", "ask1", oidc, []engine.Event{{Type: "workflow_started"}, {Type: "workflow_finished", Status: "succeeded"}})
+	writeLedger(t, dir, "leaf1", "ask1", oidc, []engine.Event{
+		{Type: "workflow_started"},
+		{Type: "step_started", Step: "s", Agent: "summarizer", DeclaredGrounding: "grounded"},
+		{Type: "model_call", Agent: "summarizer", CallKind: "chat", Status: "succeeded", Model: "chat"},
+		{Type: "workflow_finished", Status: "succeeded"},
+	})
+	r, err := Build(dir, "ask1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Outcome != "answered" {
+		t.Fatalf("a router-role leaf under another workflow must be answered, got %q", r.Outcome)
+	}
+	if len(r.Declared.Agents) != 1 || r.Declared.Agents[0].Name != "summarizer" {
+		t.Fatalf("the router-role leaf's provenance was dropped: %+v", r.Declared.Agents)
+	}
+}
+
+// TestRenderTextStatesNonAnsweredOutcome: a refused / no-route receipt names
+// its outcome instead of rendering a hollow block.
+func TestRenderTextStatesNonAnsweredOutcome(t *testing.T) {
+	dir := t.TempDir()
+	writeLedger(t, dir, "ask1", "", oidc, []engine.Event{{Type: "run_refused", Reason: "no configuration installed"}})
+	r, err := Build(dir, "ask1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	r.RenderText(&b)
+	if !strings.Contains(b.String(), "this run was refused (no configuration installed)") {
+		t.Fatalf("refused receipt does not state the outcome:\n%s", b.String())
+	}
+
+	dir = t.TempDir()
+	writeLedger(t, dir, "ask1", "", oidc, []engine.Event{
+		{Type: "workflow_started"},
+		{Type: "spawn", ChildRunID: "router1", ChildRole: RouterRole, ChildWorkflow: RouterWorkflow},
+		{Type: "workflow_finished", Status: "succeeded"},
+	})
+	writeLedger(t, dir, "router1", "ask1", oidc, []engine.Event{{Type: "workflow_started"}, {Type: "workflow_finished", Status: "succeeded"}})
+	r, _ = Build(dir, "ask1")
+	b.Reset()
+	r.RenderText(&b)
+	if !strings.Contains(b.String(), "no agent matched the request") {
+		t.Fatalf("no_route receipt does not state the outcome:\n%s", b.String())
+	}
+}
+
+// TestReceiptJSONRenderDoesNotPanic: a receipt reconstructed from JSON (whose
+// per-run door facts are not serialized) renders without a nil panic.
+func TestReceiptJSONRenderDoesNotPanic(t *testing.T) {
+	dir := t.TempDir()
+	answeredRoot(t, dir, "rag-retrieve", "leaf1")
+	writeLedger(t, dir, "router1", "ask1", oidc, []engine.Event{{Type: "workflow_started"}, {Type: "workflow_finished", Status: "succeeded"}})
+	writeLedger(t, dir, "leaf1", "ask1", oidc, []engine.Event{
+		{Type: "workflow_started"},
+		{Type: "step_started", Step: "s", Agent: "rag-retrieve", DeclaredGrounding: "grounded"},
+		{Type: "model_call", Agent: "rag-retrieve", CallKind: "chat", Status: "succeeded", Model: "chat"},
+		{Type: "workflow_finished", Status: "succeeded"},
+	})
+	r, err := Build(dir, "ask1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := json.Marshal(r)
+	var back Receipt
+	if err := json.Unmarshal(blob, &back); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	back.RenderText(&b) // must not panic
+	if !strings.Contains(b.String(), "door detail not carried in this form") {
+		t.Fatalf("a JSON-sourced receipt should note the missing door detail:\n%s", b.String())
 	}
 }

@@ -529,15 +529,17 @@ The loop is the one above; `serve` hosts it and the client steers it:
   person who asked.
 - **The receipt.** Two read surfaces carry the run's account, both rendered
   from the server's ledgers. `GET /v1/runs/{id}/receipt` is the **ask receipt** —
-  the same grounding-aware receipt the local `ask` prints after a run, its
-  enforced-by-construction and agent-asserted blocks; the served client prints
-  it inline exactly as the local command does, and like `/audit` it is open to
-  any authenticated caller (it is run evidence — grounding, door counts,
-  verdicts — never the answer body). `GET /v1/runs/{id}/audit` is the **audit
-  text** — what `agenthof audit <run-id>` prints — and it is where the consent
-  pair rides, with its mode and the approver (for example, `consent granted
-  (resume) — … by dana@example.com`). The ask receipt does not carry the consent
-  pair, local or served; the audit text does. Both are distinct from the
+  the same grounding-aware receipt the local `ask` prints after an answered run,
+  its enforced-by-construction and agent-asserted blocks; on success the served
+  client prints it inline exactly as the local command does, and like `/audit`
+  it is open to any authenticated caller (it is run evidence — grounding, door
+  counts, verdicts — never the answer body). On a deny or a no-match the served
+  client prints the **audit text** instead, `GET /v1/runs/{id}/audit` — what
+  `agenthof audit <run-id>` prints — which is where the consent pair rides, with
+  its mode and the approver (for example, `consent granted (resume) — … by
+  dana@example.com`); the local command shows no inline receipt on those paths
+  and leaves the consent record to `audit`. The ask receipt does not carry the
+  consent pair, local or served; the audit text does. Both are distinct from the
   constitution's other sense of "receipt" — a run's anchored ledger head
   (`audit anchor --run`); this page's "receipt" is always the ask provenance
   summary.

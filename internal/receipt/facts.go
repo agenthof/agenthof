@@ -265,7 +265,11 @@ func assertedLine(name, grounding string, reads int, retrievalNotRecorded bool) 
 		return fmt.Sprintf("%s: agent-asserted: generated from the model's own knowledge — not your data; %s", name, observed)
 	case "none":
 		return fmt.Sprintf("%s: no provenance declared; %s", name, observed)
+	case "":
+		// An absent token means the run predates receipt recording.
+		return fmt.Sprintf("%s: grounding not recorded for this run (predates receipt recording); %s", name, observed)
 	}
-	// An absent token (not "none") means the run predates receipt recording.
-	return fmt.Sprintf("%s: grounding not recorded for this run (predates receipt recording); %s", name, observed)
+	// A non-empty token this binary does not recognize (a future or tampered
+	// value): render it verbatim, never as a known state.
+	return fmt.Sprintf("%s: unrecognized grounding declaration %q; %s", name, grounding, observed)
 }

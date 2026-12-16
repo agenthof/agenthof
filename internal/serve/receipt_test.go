@@ -2,6 +2,8 @@ package serve
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -107,5 +109,22 @@ func TestReceiptEndpointUnknown(t *testing.T) {
 	resp, _ := ts.do(t, http.MethodGet, "/v1/runs/r-dead/receipt", goodToken, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown run id must be 404, got %d", resp.StatusCode)
+	}
+}
+
+// A finished run whose ledger is torn/broken (not a live mid-write) is 422 —
+// the receipt is unavailable, not a partial render.
+func TestReceiptEndpointFinishedTornIs422(t *testing.T) {
+	ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
+	writeAskRun(t, ts.logDir, true)
+	f, err := os.OpenFile(filepath.Join(ts.logDir, "r-a5c.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("{\"type\":\"garbage\",\"not\":\"chained\"}\n")
+	_ = f.Close()
+	resp, _ := ts.do(t, http.MethodGet, "/v1/runs/r-a5c/receipt", goodToken, nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("a finished torn/broken ledger must be 422, got %d", resp.StatusCode)
 	}
 }

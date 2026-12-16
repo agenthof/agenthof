@@ -80,6 +80,9 @@ type Record struct {
 	// receipt recording existed. Additive and omitempty (investigate/1).
 	ToolClass         string `json:"tool_class,omitempty"`
 	DeclaredGrounding string `json:"declared_grounding,omitempty"`
+	// Step is the workflow step a step_started names; used to fold a fail-back
+	// bounce's re-emitted step_started onto one step. Additive and omitempty.
+	Step string `json:"step,omitempty"`
 
 	// Anchor is what a control "anchor" record says it pinned, and — on a
 	// success record — whether this reader could stand behind it, decided
@@ -179,6 +182,7 @@ func normalizeRun(e engine.Event, lineIdx int) Record {
 		Status:            status,
 		ToolClass:         origin.Clean(e.ToolClass),
 		DeclaredGrounding: origin.Clean(e.DeclaredGrounding),
+		Step:              origin.Clean(e.Step),
 		pos:               lineIdx,
 	}
 }

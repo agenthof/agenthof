@@ -18,16 +18,17 @@ const Schema = "receipt/1"
 // Receipt is the structured account of one ask run, built from its ledger
 // alone. Its two blocks ARE the evidence-class split the governance invariant
 // requires: Observed holds measured facts recorded as the run happened;
-// Declared holds the operator's configuration (grounding, the tool read/write
-// class) recorded at run time — declarations, never measurements. It never
+// Declared holds what was declared, not measured — the operator's grounding
+// configuration and the caller's asserted (unverified) invoker. It never
 // carries an answer body, preview, or tool arguments.
 type Receipt struct {
 	Schema  string `json:"schema"`
 	RunID   string `json:"run_id"`
-	Outcome string `json:"outcome"` // answered | no_route | failed | refused | unterminated
+	Outcome string `json:"outcome"`          // answered | no_route | failed | refused | unterminated
+	Detail  string `json:"detail,omitempty"` // the ledger's terminal reason, for a non-answered outcome
 
 	Observed Observed `json:"observed"`
-	Declared Declared `json:"operator_declared"`
+	Declared Declared `json:"declared"`
 }
 
 // Observed is the "enforced by construction" block: measured, recorded as the
@@ -39,10 +40,12 @@ type Observed struct {
 	Ledgers           []LedgerFact `json:"ledgers,omitempty"`
 }
 
-// Declared is the "agent-asserted" block: the operator's declarations, beside
-// the observed retrieval that does or does not stand behind them.
+// Declared is the "agent-asserted" block: what was declared, not measured —
+// declared in configuration (an agent's grounding) or by the caller (the
+// asserted, unverified invoker) — beside the observed retrieval that does or
+// does not stand behind a grounding declaration.
 type Declared struct {
-	InvokerAsserted string          `json:"invoker_asserted,omitempty"`
+	InvokerAsserted string          `json:"invoker_asserted,omitempty"` // caller-asserted (unverified) invoker
 	Agents          []AssertedAgent `json:"agents,omitempty"`
 }
 
@@ -76,11 +79,16 @@ type LedgerFact struct {
 
 // AssertedAgent is one leaf agent's operator-declared grounding beside the
 // observed retrieval, and the rendered line a text/TUI client shows.
+// RetrievalRecorded is false on a run that predates receipt recording (no
+// tool_class on its calls): then Reads is 0 because the classification is
+// unavailable, NOT because no read happened — a JSON reader must not read that
+// 0 as "zero reads".
 type AssertedAgent struct {
-	Name      string `json:"name"`
-	Grounding string `json:"declared_grounding"` // none|generated|grounded|mixed
-	Reads     int    `json:"reads_observed"`
-	Line      string `json:"line"`
+	Name              string `json:"name"`
+	Grounding         string `json:"declared_grounding"` // none|generated|grounded|mixed ("" = not recorded, pre-feature)
+	Reads             int    `json:"reads_observed"`
+	RetrievalRecorded bool   `json:"retrieval_recorded"`
+	Line              string `json:"line"`
 }
 
 // Build assembles the receipt for runID from the run subtree's ledgers alone.
@@ -119,7 +127,7 @@ func Build(logDir, runID string) (Receipt, error) {
 	rcpt := Receipt{Schema: Schema, RunID: runID}
 
 	// Invoker + terminal, from the root ledger.
-	var terminal string // "succeeded" | "failed" | "refused" | "" (unterminated)
+	var terminal, terminalReason string // "succeeded" | "failed" | "refused" | "" (unterminated)
 	for _, e := range events {
 		switch e.Type {
 		case "workflow_started":
@@ -130,16 +138,19 @@ func Build(logDir, runID string) (Receipt, error) {
 				rcpt.Declared.InvokerAsserted = fmt.Sprintf("invoker: %s (%s by the caller, not verified)", inv.Display(), inv.Method)
 			}
 		case "workflow_finished":
-			terminal = e.Status
+			terminal, terminalReason = e.Status, e.Reason
 		case "run_refused":
-			terminal = "refused"
+			terminal, terminalReason = "refused", e.Reason
 		}
 	}
 
-	// The answering leaf is the non-router spawn the orchestrator recorded.
+	// The answering leaf is the spawn the orchestrator recorded that is not the
+	// router. The menu excludes only the exact router-chat/router-chat pair, so
+	// a leaf may legitimately carry the router's role under another workflow —
+	// match both role and workflow, never role alone.
 	leafRunID := ""
 	for _, e := range events {
-		if e.Type == "spawn" && e.ChildRunID != "" && e.ChildRole != RouterRole {
+		if e.Type == "spawn" && e.ChildRunID != "" && (e.ChildRole != RouterRole || e.ChildWorkflow != RouterWorkflow) {
 			leafRunID = e.ChildRunID
 		}
 	}
@@ -158,6 +169,9 @@ func Build(logDir, runID string) (Receipt, error) {
 	}
 	if leafRunID != "" && !answered {
 		rcpt.Observed.NoAnswerLeafRunID = leafRunID
+	}
+	if rcpt.Outcome != "answered" {
+		rcpt.Detail = terminalReason
 	}
 
 	// Per-spawn observed facts, in the root ledger's order.
@@ -214,10 +228,19 @@ func Build(logDir, runID string) (Receipt, error) {
 			leafFacts = newRunFacts()
 		}
 		retrievalNotRecorded := leafFacts.succeededTool > 0 && !leafFacts.classRecorded
+		// One line per DISTINCT step, in first-occurrence order: a fail-back
+		// bounce re-emits a step's step_started, and the old receipt printed one
+		// line per workflow step (never per re-run). An agent used in two
+		// distinct steps still prints twice.
+		seenStep := map[string]bool{}
 		for _, r := range res.Events {
 			if r.Source != "run" || r.RunID != leafRunID || r.Kind != "step_started" {
 				continue
 			}
+			if seenStep[r.Step] {
+				continue
+			}
+			seenStep[r.Step] = true
 			ev := leafFacts.agents[r.Agent]
 			if ev == nil || !ev.generated {
 				continue
@@ -227,7 +250,7 @@ func Build(logDir, runID string) (Receipt, error) {
 				line += " (leaf ledger integrity not verified)"
 			}
 			rcpt.Declared.Agents = append(rcpt.Declared.Agents, AssertedAgent{
-				Name: r.Agent, Grounding: r.DeclaredGrounding, Reads: ev.reads, Line: line,
+				Name: r.Agent, Grounding: r.DeclaredGrounding, Reads: ev.reads, RetrievalRecorded: !retrievalNotRecorded, Line: line,
 			})
 		}
 	}
@@ -247,12 +270,36 @@ func ledgerHead(logDir, runID string) (int, string) {
 	return head.Count, head.Hash
 }
 
+// outcomeLine states a non-answered outcome in one line. An answered run has
+// none, so its receipt stays byte-for-byte with what the ask command has
+// always printed.
+func (r Receipt) outcomeLine() string {
+	d := ""
+	if r.Detail != "" {
+		d = " (" + r.Detail + ")"
+	}
+	switch r.Outcome {
+	case "no_route":
+		return "no agent matched the request; no leaf ran"
+	case "refused":
+		return "this run was refused" + d
+	case "failed":
+		return "the run failed" + d
+	case "unterminated":
+		return "this run has no final record (in flight or interrupted); what the ledger holds so far follows"
+	}
+	return ""
+}
+
 // RenderText writes the human receipt to w, byte-for-byte with what the ask
 // command has always printed for an answered run.
 func (r Receipt) RenderText(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "receipt for ask %s\n", r.RunID)
 	if r.Observed.NoAnswerLeafRunID != "" {
 		_, _ = fmt.Fprintf(w, "no answer was printed; run %s was recorded, and what the ledgers hold of it follows\n", r.Observed.NoAnswerLeafRunID)
+	}
+	if line := r.outcomeLine(); line != "" {
+		_, _ = fmt.Fprintln(w, line)
 	}
 	_, _ = fmt.Fprintln(w, "enforced by construction (from the run ledgers — recorded as the run happened, the containment tier as the supervisor reported it — not the agents' own claims):")
 	if r.Observed.InvokerVerified != "" {
@@ -277,6 +324,12 @@ func (r Receipt) RenderText(w io.Writer) {
 		}
 		if !sp.HaveLedger {
 			_, _ = fmt.Fprintln(w, "    door calls: no ledger found for this run")
+			continue
+		}
+		if sp.facts == nil {
+			// A receipt reconstructed from JSON carries no per-run door detail
+			// (it is rendered server-side into the text form, not the struct).
+			_, _ = fmt.Fprintln(w, "    door detail not carried in this form")
 			continue
 		}
 		sp.facts.render(w, sp.Integrity, sp.Completeness)

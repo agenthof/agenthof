@@ -27,7 +27,7 @@ func TestCmdReceipt(t *testing.T) {
 	if code := cmdReceipt([]string{"r-orch", "--log-dir", dir, "--json"}, &js); code != 0 {
 		t.Fatalf("receipt --json: code=%d\n%s", code, js.String())
 	}
-	for _, want := range []string{`"schema": "receipt/1"`, `"outcome": "answered"`, `"operator_declared"`} {
+	for _, want := range []string{`"schema": "receipt/1"`, `"outcome": "answered"`, `"declared"`} {
 		if !strings.Contains(js.String(), want) {
 			t.Fatalf("json receipt missing %q:\n%s", want, js.String())
 		}
