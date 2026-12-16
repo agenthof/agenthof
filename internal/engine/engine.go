@@ -198,7 +198,7 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 		step := wf.Steps[i]
 		agent, _ := reg.Agent(step.Agent)
 		execTier := agent.EffectiveExecution()
-		emit(Event{Type: "step_started", Step: step.Name, Agent: agent.Name, Execution: execTier})
+		emit(Event{Type: "step_started", Step: step.Name, Agent: agent.Name, Execution: execTier, DeclaredGrounding: declaredGroundingToken(agent.Grounding)})
 		logger.Debug("step started", "step", step.Name, "agent", agent.Name, "execution", execTier)
 
 		stepCtx, cancel := context.WithTimeout(ctx, opts.StepTimeout)
