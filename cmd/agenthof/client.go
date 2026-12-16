@@ -196,9 +196,11 @@ func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.R
 	return 0
 }
 
-// printAskReceipt prints the server-rendered audit text as the ask's receipt.
+// printAskReceipt prints the server-rendered ask receipt (grounding-aware),
+// the same receipt the local ask prints, over GET /v1/runs/{id}/receipt. The
+// consent record and anchor remain on /audit (agenthof audit <run> --server).
 func printAskReceipt(ctx context.Context, c *apiclient.Client, runID string, msg io.Writer) {
-	res, err := c.Audit(ctx, runID)
+	res, err := c.Receipt(ctx, runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(msg, "ask %s: receipt: %v\n", runID, err)
 		return
