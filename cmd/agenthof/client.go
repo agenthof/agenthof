@@ -208,6 +208,19 @@ func printAskReceipt(ctx context.Context, c *apiclient.Client, runID string, msg
 	_, _ = fmt.Fprint(msg, res.Text)
 }
 
+// receiptViaServer prints the server-rendered ask receipt — the same text the
+// local command renders — from GET /v1/runs/{id}/receipt.
+func receiptViaServer(base, token, runID string, out io.Writer) int {
+	warnInsecureServer(base, os.Stderr)
+	res, err := apiclient.New(base, token, nil).Receipt(context.Background(), runID)
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "receipt: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprint(out, res.Text)
+	return 0
+}
+
 // auditViaServer prints the server-rendered audit — the same text the
 // local command renders, config-join and subtree lines included — and
 // exits as it would: 1 on an integrity failure anywhere in the tree, 6 on an

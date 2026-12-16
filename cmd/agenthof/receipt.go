@@ -22,9 +22,18 @@ func cmdReceipt(args []string, out io.Writer) int {
 	fs := flag.NewFlagSet("receipt", flag.ContinueOnError)
 	logDir := fs.String("log-dir", ".agenthof/runs", "run log directory")
 	asJSON := fs.Bool("json", false, "print the structured receipt as JSON instead of text")
+	server := fs.String("server", "", "read the receipt from an agenthof serve API at this base URL (env AGENTHOF_SERVER)")
+	token := fs.String("token", "", "bearer for --server (env AGENTHOF_TOKEN)")
 	fs.SetOutput(out)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
+	}
+	if base := serverBase(*server); base != "" {
+		if *asJSON {
+			_, _ = fmt.Fprintln(out, "receipt: --json is local-only; the server sends both forms, the client prints the text")
+			return 2
+		}
+		return receiptViaServer(base, serverToken(*token), runID, out)
 	}
 	// Only an ask-orchestrator run has a receipt. Refuse a leaf or any non-ask
 	// run id rather than render a misleading "receipt for ask <id>". A run with

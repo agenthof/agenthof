@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -47,5 +49,33 @@ func TestCmdReceipt(t *testing.T) {
 	}
 	if !strings.Contains(absent.String(), "receipt unavailable") {
 		t.Fatalf("an unknown run must be unavailable:\n%s", absent.String())
+	}
+}
+
+// TestCmdReceiptViaServer covers `agenthof receipt <id> --server <url>`: it
+// fetches GET /v1/runs/{id}/receipt and prints the server-rendered text.
+func TestCmdReceiptViaServer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/runs/r-a5c/receipt" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"receipt":{"schema":"receipt/1"},"text":"receipt for ask r-a5c\ngrounded line\n"}`))
+	}))
+	defer srv.Close()
+
+	var out strings.Builder
+	if code := cmdReceipt([]string{"r-a5c", "--server", srv.URL, "--token", "t"}, &out); code != 0 {
+		t.Fatalf("receipt --server: code=%d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "receipt for ask r-a5c") || !strings.Contains(out.String(), "grounded line") {
+		t.Fatalf("served receipt text not printed:\n%s", out.String())
+	}
+
+	// --json is local-only: refused for a --server fetch.
+	var j strings.Builder
+	if code := cmdReceipt([]string{"r-a5c", "--server", srv.URL, "--json"}, &j); code != 2 {
+		t.Fatalf("receipt --server --json: code=%d, want 2\n%s", code, j.String())
 	}
 }
