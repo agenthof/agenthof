@@ -1,0 +1,45 @@
+# Gateway config for the local round trip's RAG variant (scripts/local-round-trip.sh
+# --rag fills the placeholder tokens). Same as gateway.yaml.tmpl plus an `embed`
+# model and the two governed MCP tool resources the rag agents reach: `drive`
+# (the local folder notes provider) and `memory` (the Qdrant-backed store), both
+# fronted by refbridge on the host. The bearer tokens are read from the
+# environment, never written here.
+refbox_socket_dir: @@REFBOX_SOCKET_DIR@@
+spawn_supervisor: @@SPAWN_SUPERVISOR@@
+spawn:
+  max_depth: 3
+  max_parallel: 2
+  max_total_spawns: 8
+step_timeout: 3m
+models:
+  router:
+    endpoint: http://localhost:4000
+    model: router
+    api_key_env: AGENTHOF_GATEWAY_KEY
+  chat:
+    endpoint: http://localhost:4000
+    model: chat
+    api_key_env: AGENTHOF_GATEWAY_KEY
+  embed:
+    endpoint: http://localhost:4000
+    model: embed
+    api_key_env: AGENTHOF_GATEWAY_KEY
+tools:
+  drive:
+    kind: mcp
+    url: unix://@@DRIVE_SOCK@@
+    runtime: refbridge
+    credential_source: static_env
+    token_env: DRIVE_BRIDGE_BEARER
+    read_only_tools: [search, readGoogleDoc]
+  memory:
+    kind: mcp
+    url: unix://@@MEM_SOCK@@
+    runtime: refbridge
+    credential_source: static_env
+    token_env: MEMORY_TOKEN
+    read_only_tools: [memory_search]
+# The agents hub's published curator key: enroll accepts a card only if it is
+# signed by a key listed here.
+trusted_signers:
+  - {kid: f07e492a38568409cbcb459b1feac8b70e08eec00149ac1981b4f9c053412404, key: k2troapQ5SHzGpMeckKzHBUNcI517qZmiX/bw9Bl05o=}

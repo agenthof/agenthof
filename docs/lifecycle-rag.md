@@ -95,17 +95,18 @@ below is what the leaf does between "spawned" and "answered".
 
 The run input is ignored; the agent does one fixed job.
 
-1. **Find the notes.** It runs one fixed search against the `drive` tool
-   resource (the query is `sync`). It expects one hit per line, a document id
-   then a title. It never searches by your prompt, so a prompt cannot steer
-   which documents are read.
+1. **Find the notes.** It runs one fixed, match-all search against the `drive`
+   tool resource (an empty query), so it indexes every note the provider
+   returns. It expects one hit per line, a document id then a title. It never
+   searches by your prompt, so a prompt cannot steer which documents are read.
 2. **Read each note.** One read per hit, through the same door. A hit the door
    cannot read is *skipped* and counted (see the result line), not indexed, so
    one unreadable note does not abort the whole run.
-3. **Take the date.** The first line of a note is expected to read
-   `Meeting notes - YYYY-MM-DD`. If it does not, or the date does not parse,
-   the note is *undated*: it is still indexed, carrying no `date` at all, and
-   counted.
+3. **Take the date.** The agent reads the meeting date from the note's header:
+   either a legacy first line `Meeting notes - YYYY-MM-DD`, or a whole-line
+   `Mon D, YYYY` date (the form Gemini writes) within the first several header
+   lines. A date buried in prose is ignored. If none parses, the note is
+   *undated*: it is still indexed, carrying no `date` at all, and counted.
 4. **Chunk.** One chunk per paragraph (blank-line separated). A paragraph that
    is too long is packed on sentence boundaries, so a sentence is not cut in
    half; only a single sentence longer than the cap is split, at whitespace, as
@@ -308,6 +309,21 @@ by digest and never rides a ledger.
 - **Stale chunks stay.** There is no delete. If a note shrinks or is removed,
   re-indexing overwrites the chunk ids that still exist and leaves the others,
   which can still surface in retrieval. Re-running is idempotent, not a sync.
+- **Every run re-embeds every note.** Indexing is not incremental: each run
+  reads, chunks and re-embeds the whole corpus, then overwrites by id. On a
+  large corpus against a local embedding model this is slow, and a run can
+  exceed the default five-minute per-step deadline — raise the step timeout or
+  index fewer notes at a time.
+- **A failed embed or write ends the run.** The agent stops at the first
+  embedding or upsert failure rather than skipping it and continuing, so a
+  transient model or store error ends the whole run. The chunks already written
+  stay (there is no rollback).
+- **A dense chunk can be truncated at the embedding model's context.** Chunks
+  are capped by bytes, sized to stay under a typical embedding model's token
+  limit, but a model with a smaller window — or unusually token-dense text —
+  could truncate a chunk and silently drop its tail from what is embedded. That
+  is a retrieval gap, not an error. Token-aware chunking is a planned
+  improvement.
 - **The receipt counts attempts, not what physically left.** Note text reaches
   the embeddings provider on the way in and the chat provider on the way out
   (the retrieved passages are part of the chat request), and it enters the
@@ -322,7 +338,9 @@ by digest and never rides a ledger.
   filter; within the range, chunks are still ordered only by embedding
   similarity, never by how recent they are. Only a canonical `YYYY-MM-DD` note
   date is filterable; a note stored with any other date shape is treated as
-  undated for filtering.
+  undated for filtering. The range is extracted from your question by the
+  model, so a phrasing it does not recognize (for example a bare month name)
+  may apply no filter at all — the answer then says it searched all dates.
 - **Retrieval is as good as the embedding.** The top five chunks by similarity
   are what the model sees. A relevant passage ranked sixth is not seen.
 - **Grounding is a declaration, not a measurement.** See above: the receipt
@@ -334,6 +352,12 @@ The indexing agent, `rag-gnotes-ingest`, was previously named `rag-ingest`. The
 hub agent and its signed card now carry the new name. An enrollment you made
 under the old name keeps working unchanged, pinned to the binary it was built
 from — nothing breaks on its own.
+
+At `v0.1.6` the agent's job also changed: it now indexes **every** note the
+provider returns (an empty, match-all query) and reads the meeting date from
+Gemini's own header formats, not only a `Meeting notes - YYYY-MM-DD` first line.
+Re-enrolling from `v0.1.6` picks up both — and because the binary's hash
+changed, you re-enroll exactly as below.
 
 To move to the current card, enroll it again. The name you reach an agent by is
 the `--name` you pass to `enroll`, not the name inside the card, and `enroll`
@@ -350,13 +374,13 @@ prints the exact replacement lines for the spawn grant and the image map:
   `- role: <name>` / `workflow: <name>` pair — replaced by the pair the new
   `enroll` prints;
 - the spawn supervisor's `images:` entry, keyed by the agent name and mapped to
-  the binary — rebuilt from the `v0.1.5` tree, because the old binary's hash is
+  the binary — rebuilt from the `v0.1.6` tree, because the old binary's hash is
   not in the new card and the gateway refuses a binary whose hash the card does
   not list;
 - the `--approve <role>/<workflow>` token you pass to pre-consent an index run.
 
-Run `agenthof apply` for the edited configuration to take effect. The agent's
-behaviour is unchanged by the rename.
+Run `agenthof apply` for the edited configuration to take effect. The rename
+itself changes no behaviour; the `v0.1.6` tune described above does.
 
 ## What ships today, and what is reserved
 

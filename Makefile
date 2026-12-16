@@ -8,7 +8,7 @@
 # the governed Drive read against a real Drive (Linux/Lima, plus Seatbelt on macOS) —
 # run by judgment on a developer machine, never by CI.
 .DEFAULT_GOAL := help
-.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag acceptance-ask-serve
+.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag acceptance-rag-qdrant acceptance-ask-serve
 
 GO ?= go
 UNAME_S ?= $(shell uname -s)
@@ -68,7 +68,7 @@ help:
 	@echo "    (scripts/e2e-ask-model-seatbelt.sh): scripts/local-round-trip.sh stands up LiteLLM in"
 	@echo "    front of Ollama (llama3.2:3b); asserts ledger facts, not content, the gateway key in no"
 	@echo "    ledger or artifact, and a fail-closed refusal with the model backend down. By judgment,"
-	@echo "    NEVER CI. Needs Docker, Ollama, go1.27.4 first on PATH; skips cleanly when unset/absent."
+	@echo "    NEVER CI. Needs Docker, Ollama, go1.27.5 first on PATH; skips cleanly when unset/absent."
 	@echo "make acceptance-ask-model-podman [HUB_DIR=<hub checkout>]"
 	@echo "    The Linux sibling of acceptance-ask-model: agenthof ask with a real model CONTAINED"
 	@echo "    under the real rootless-podman backend, the leaf bound by OCI image digest"
@@ -81,6 +81,11 @@ help:
 	@echo "    a fake Drive and memory store, the grounding proof and its falsifiers. By judgment, NEVER"
 	@echo "    CI; needs the rag-* hub agents to exist. macOS only; same toolchain note and skip as"
 	@echo "    acceptance-hub. KEEP=1 leaves the scratch directories."
+	@echo "make acceptance-rag-qdrant HUB_DIR=<hub checkout> [RAG_QDRANT_PORT=6399] [KEEP=1]"
+	@echo "    The RAG loop against a REAL Qdrant container over the folder provider and the demo"
+	@echo "    corpus (scripts/e2e-rag-qdrant-seatbelt.sh): the Gemini note layouts parsed and dated"
+	@echo "    end to end, the date-range filter through Qdrant, and the notes-dir containment"
+	@echo "    falsifier. By judgment, NEVER CI; needs docker or podman. macOS only."
 	@echo "make acceptance-drive [KEEP=1]"
 	@echo "    The real-backend governed Drive read (scripts/e2e-drive.sh): a Drive-reading agent"
 	@echo "    through the tool door against the real Drive API. Linux: podman natively. macOS: podman"
@@ -255,3 +260,9 @@ endif
 # is the hub checkout; KEEP=1 leaves the scratch directories and the store.
 acceptance-rag:
 	KEEP=$(KEEP) scripts/e2e-rag-seatbelt.sh
+
+# The RAG loop against a REAL Qdrant container over the folder provider + demo
+# corpus (the Gemini layouts, the date filter through Qdrant, the notes-dir
+# falsifier). By judgment, NEVER CI; needs docker or podman + the rag-* hub agents.
+acceptance-rag-qdrant:
+	KEEP=$(KEEP) scripts/e2e-rag-qdrant-seatbelt.sh

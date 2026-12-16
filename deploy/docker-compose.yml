@@ -17,3 +17,15 @@ services:
     volumes:
       - ./dex-config.yaml:/etc/dex/config.yaml
     command: dex serve /etc/dex/config.yaml
+
+  # The RAG vector store for the local round trip (scripts/local-round-trip.sh
+  # --rag). Loopback only; storage in a named volume, so no host path is exposed
+  # to a compartment. Pinned by the v1.20.2 index digest (as scripts/e2e-memory.sh).
+  qdrant:
+    image: docker.io/qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac
+    ports: ["127.0.0.1:6333:6333"]
+    volumes:
+      - qdrant-storage:/qdrant/storage
+
+volumes:
+  qdrant-storage:

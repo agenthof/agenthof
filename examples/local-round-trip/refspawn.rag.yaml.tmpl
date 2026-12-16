@@ -1,0 +1,39 @@
+# refspawn config for the local round trip's RAG variant on the macOS Seatbelt
+# tier (scripts/local-round-trip.sh --rag fills the tokens). Same shape as
+# refspawn.yaml.tmpl, but the images are the rag cast (router-chat the classifier
+# plus the three rag agents) and deny_read ALSO names the notes directory: the
+# notes provider serves it over the drive door, so no compartment should read it
+# straight off the disk. Seatbelt's baseline allows host-wide reads, so that deny
+# is load-bearing — scripts/local-round-trip.sh verifies it with a fail-closed
+# check before any agent runs. Each image is hash-bound: the supervisor runs a
+# program only if its bytes are the ones the enrolled card consented to.
+confiner: seatbelt
+socket: @@SUP_DIR@@/refspawn.sock
+spawn_root: @@SPAWN_ROOT@@
+store_root: @@STORE_ROOT@@
+pid_dir: @@PID_DIR@@
+deny_config_read: @@CFG_REAL@@
+deny_read:
+  - @@CTL_REAL@@
+  - @@NOTES_REAL@@
+images:
+  router-chat: @@WORK@@/router-chat
+  rag-gnotes-ingest: @@WORK@@/rag-gnotes-ingest
+  rag-retrieve: @@WORK@@/rag-retrieve
+  rag-research: @@WORK@@/rag-research
+timeout: 5m
+ready_timeout: 60s
+limits:
+  memory: 256m
+  cpus: "1"
+  pids: 64
+max_compartments: 3
+refexec:
+  command: [@@WORK@@/refexec]
+  timeout: 2m
+  limits:
+    memory: 256m
+    cpus: "1"
+    pids: 64
+  max_compartments: 2
+  env_allow: []
