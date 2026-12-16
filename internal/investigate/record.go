@@ -71,6 +71,16 @@ type Record struct {
 	ResourcesTouched []string `json:"resources_touched,omitempty"`
 	Status           string   `json:"status,omitempty"`
 
+	// ToolClass (tool_call) and DeclaredGrounding (step_started) are the
+	// OPERATOR-DECLARED labels the ledger records at run time: the tool's
+	// read/write class ("read_only"|"write") and the agent's grounding token
+	// ("none"|"generated"|"grounded"|"mixed"). Both are the operator's
+	// configuration, NOT a measurement, and each is origin.Clean'd (the
+	// ledger's writer may be hostile). Absent on a record written before
+	// receipt recording existed. Additive and omitempty (investigate/1).
+	ToolClass         string `json:"tool_class,omitempty"`
+	DeclaredGrounding string `json:"declared_grounding,omitempty"`
+
 	// Anchor is what a control "anchor" record says it pinned, and — on a
 	// success record — whether this reader could stand behind it, decided
 	// offline. Absent on every record that is not an anchor. Present on
@@ -153,21 +163,23 @@ func normalizeRun(e engine.Event, lineIdx int) Record {
 			Issuer:  e.Binding.Invoker.Issuer,
 			Method:  e.Binding.Invoker.Method,
 		},
-		Role:             e.Binding.Role,
-		Workflow:         e.Binding.Workflow,
-		Agent:            e.Agent,
-		Outcome:          outcome,
-		Reason:           e.Reason,
-		ConfigHash:       e.ConfigHash,
-		ArtifactSHA:      e.ArtifactSHA,
-		ParentRunID:      e.Binding.ParentRunID,
-		Depth:            e.Binding.Depth,
-		ChildArtifact:    childArtifact(e.ChildArtifact),
-		CallKind:         origin.Clean(e.CallKind),
-		Tool:             origin.Clean(e.Tool),
-		ResourcesTouched: cleanAll(e.ResourcesTouched),
-		Status:           status,
-		pos:              lineIdx,
+		Role:              e.Binding.Role,
+		Workflow:          e.Binding.Workflow,
+		Agent:             e.Agent,
+		Outcome:           outcome,
+		Reason:            e.Reason,
+		ConfigHash:        e.ConfigHash,
+		ArtifactSHA:       e.ArtifactSHA,
+		ParentRunID:       e.Binding.ParentRunID,
+		Depth:             e.Binding.Depth,
+		ChildArtifact:     childArtifact(e.ChildArtifact),
+		CallKind:          origin.Clean(e.CallKind),
+		Tool:              origin.Clean(e.Tool),
+		ResourcesTouched:  cleanAll(e.ResourcesTouched),
+		Status:            status,
+		ToolClass:         origin.Clean(e.ToolClass),
+		DeclaredGrounding: origin.Clean(e.DeclaredGrounding),
+		pos:               lineIdx,
 	}
 }
 
