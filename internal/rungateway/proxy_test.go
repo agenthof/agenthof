@@ -663,6 +663,11 @@ func TestProxyForwardRecordsToolAndArgsSHA(t *testing.T) {
 	if tc.Tool != "echo" {
 		t.Fatalf("Tool = %q, want echo", tc.Tool)
 	}
+	// The resource declares no read_only_tools, so echo is operator-classified
+	// as a write; the tool_call event records that class.
+	if tc.ToolClass != "write" {
+		t.Fatalf("ToolClass = %q, want write (resource has no read_only_tools)", tc.ToolClass)
+	}
 	// The wire arguments are the JSON encoding of map[string]any{"text":"hi"};
 	// encoding/json marshals a single-key map deterministically, so the exact
 	// wire bytes (and therefore ArgsSHA) are stable — assert the precise

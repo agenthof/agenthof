@@ -428,6 +428,16 @@ your data". When the leaf ledger's hash chain did not verify, the provenance
 line is qualified "(leaf ledger integrity not verified)", as the counts in the
 leaf's block are qualified above.
 
+The grounding the provenance line reports is **recorded on the ledger** at run
+time, as a `declared_grounding` field on each agent's `step_started` event
+(`none` | `generated` | `grounded` | `mixed`). It is the operator's
+declaration, recorded as the run happened — not a measurement — so the receipt
+is rebuilt from the run's own ledger alone, the same whether the local `ask`
+prints it or the server serves it over `GET /v1/runs/{id}/receipt`, and the
+same after a server restart. A run recorded before this field existed carries
+no `declared_grounding` and its grounding is reported as not-recorded, never
+guessed.
+
 The receipt reuses the honest wording of
 [Article III](constitution.md): each record is hash-chained to the one before
 it, so editing a record is caught by the next record's link — except the final
@@ -479,7 +489,8 @@ The loop is the one above; `serve` hosts it and the client steers it:
     |---------------------------------------->|   approval_resolved (mode: resume)
     |  GET /v1/runs/{id}  ... succeeded       |   the leaf runs
     |  GET /v1/runs/{id}/answer               |   the answer body, to the invoker only
-    |  GET /v1/runs/{id}/audit                |   the receipt text
+    |  GET /v1/runs/{id}/receipt              |   the ask receipt (grounding)
+    |  GET /v1/runs/{id}/audit                |   the audit text (with the consent pair)
 ```
 
 - **Who is asking.** The invoker is the verified OIDC identity of the token:
@@ -516,10 +527,22 @@ The loop is the one above; `serve` hosts it and the client steers it:
   caller. This is Article III again: the body never
   travels on a ledger or in a read-API result; it has one door, scoped to the
   person who asked.
-- **The receipt.** The audit text is `GET /v1/runs/{id}/audit` — the same
-  receipt the local command prints, from the server's ledgers, including the
-  consent pair above with its mode and the approver (for example, `consent
-  granted (resume) — … by dana@example.com`).
+- **The receipt.** Two read surfaces carry the run's account, both rendered
+  from the server's ledgers. `GET /v1/runs/{id}/receipt` is the **ask receipt** —
+  the same grounding-aware receipt the local `ask` prints after an answered run,
+  its enforced-by-construction and agent-asserted blocks; on success the served
+  client prints it inline exactly as the local command does, and like `/audit`
+  it is open to any authenticated caller (it is run evidence — grounding, door
+  counts, verdicts — never the answer body). On a deny or a no-match the served
+  client prints the **audit text** instead, `GET /v1/runs/{id}/audit` — what
+  `agenthof audit <run-id>` prints — which is where the consent pair rides, with
+  its mode and the approver (for example, `consent granted (resume) — … by
+  dana@example.com`); the local command shows no inline receipt on those paths
+  and leaves the consent record to `audit`. The ask receipt does not carry the
+  consent pair, local or served; the audit text does. Both are distinct from the
+  constitution's other sense of "receipt" — a run's anchored ledger head
+  (`audit anchor --run`); this page's "receipt" is always the ask provenance
+  summary.
 
 Honest limits of this topology:
 

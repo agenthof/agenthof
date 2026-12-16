@@ -56,6 +56,7 @@ Usage:
   agenthof ask [--server <url>] [--approve <role/workflow>] [--as <user>] [--groups <a,b>] [--token <jwt>] [--config <dir>] [--control-log <path>] [--verify-key <path>] [--log-dir <dir>] [--artifact-dir <dir>] [--log-level debug|info|warn|error] [--log-format text|json] "<prompt>"  (routes a prompt to one of the agents the installed orchestrator may spawn; flags precede the prompt, which is the single trailing argument — use -- before a prompt beginning with -)
   agenthof serve [--addr 127.0.0.1:8080] [--allow-non-loopback] [--allow-api-bootstrap] [--addr-file <path>] [--config <dir>] [--log-dir <dir>] [--artifact-dir <dir>] [--control-log <path>] [--max-concurrent-runs <n>] [--shutdown-timeout <dur>] [--log-level ...] [--log-format ...]  (AGENTHOF_OIDC_ISSUER required)
   agenthof audit <run-id> [--log-dir <dir>] [--control-log <path>] [--anchor-key <path>] [--server <url>] [--token <jwt>]
+  agenthof receipt <run-id> [--log-dir <dir>] [--json] [--server <url>] [--token <jwt>]  (the honest receipt for an ask run — its grounding, door counts and verdicts — rebuilt from that run's ledgers; --json is local-only)
   agenthof audit verify <run-id> [--expect-head <hex>|<count>:<hex>] [--log-dir <dir>] [--control-log <path>] [--anchor-key <path>] [--offline] [--anchor-timeout 30s]
   agenthof audit verify control [--control-log <path>] [--expect-head <hex>|<seq>:<hex>] [--anchor-key <path>] [--integrity <path>] [--offline] [--anchor-timeout 30s] [--sink-timeout 60s]
   agenthof audit anchor [--control-log <path>] [--run <run-id> | --pending [--limit 50]] [--log-dir <dir>] [--as <user>] [--groups <a,b>] [--token <jwt>] [--timeout 30s]  (pins the control-ledger head into the transparency log integrity.yaml names; with --run, a finished run's ledger head, the proof written beside it as <run-id>.anchor; an authorized control action, recorded whether it succeeded or failed; prints the anchored head and entry to ship off the box)
@@ -113,6 +114,8 @@ func dispatch(argv []string, stdout, stderr io.Writer) int {
 		return cmdGateway(argv[1:], stdout)
 	case "investigate":
 		return cmdInvestigate(argv[1:], stdout)
+	case "receipt":
+		return cmdReceipt(argv[1:], stdout)
 	case "serve":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

@@ -400,6 +400,20 @@ echo "$AUDIT" | grep -q "ledger completeness: complete" || { echo "$AUDIT"; fail
 echo "$AUDIT" | grep -q "invoked by dana@example.com (oidc, issuer http://localhost:5556/dex)" || { echo "$AUDIT"; fail "the ask run is not attributed to the verified dex user"; }
 echo "consent: approval_requested then approval_resolved granted (resume) on the run's own ledger; audit verified and complete — ok"
 
+# ---- the grounding-aware receipt over serve: GET /v1/runs/{id}/receipt,
+# fetched by the real client, is the same receipt the local command renders —
+# the enforced-by-construction and agent-asserted blocks, attributed to the
+# verified invoker. (Distinct from /audit; open to any authenticated caller.)
+RCPT="$("$WORK/agenthof" receipt "$RUN" --server "$BASE" --token "$DANA" 2>"$WORK/rcpt.err")" || { cat "$WORK/rcpt.err" >&2; fail "receipt --server failed"; }
+echo "$RCPT" | grep -q "receipt for ask $RUN" || { echo "$RCPT"; fail "served receipt missing its header"; }
+echo "$RCPT" | grep -q "enforced by construction" || { echo "$RCPT"; fail "served receipt missing the enforced-by-construction block"; }
+echo "$RCPT" | grep -q "agent-asserted (" || { echo "$RCPT"; fail "served receipt missing the agent-asserted block"; }
+echo "$RCPT" | grep -q "invoker: dana@example.com (oidc, verified)" || { echo "$RCPT"; fail "served receipt not attributed to the verified invoker"; }
+# A non-invoker may read it too (open like /audit); the answer body never appears.
+RCPT2="$("$WORK/agenthof" receipt "$RUN" --server "$BASE" --token "$SAM" 2>"$WORK/rcpt2.err")" || { cat "$WORK/rcpt2.err" >&2; fail "receipt --server failed for a non-invoker"; }
+grep -qF "$FULL" <<<"$RCPT2" && fail "the served receipt carries the full answer"
+echo "receipt: GET /v1/runs/\$RUN/receipt renders the grounding-aware receipt over serve to any authenticated caller, the answer body never on it — ok"
+
 # ---- (e) the client, pre-approved.
 ASK_OUT="$("$WORK/agenthof" ask --server "$BASE" --token "$DANA" --approve generic-chat/generic-chat "what is a mutex $NONCE" 2>"$WORK/ask.err")" || { cat "$WORK/ask.err" >&2; fail "ask --server failed"; }
 [ "$ASK_OUT" = "$FULL" ] || { echo "stdout: $ASK_OUT"; fail "the client's stdout is not exactly the full answer"; }

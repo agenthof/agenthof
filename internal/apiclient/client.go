@@ -282,6 +282,28 @@ func (c *Client) Audit(ctx context.Context, id string) (AuditResult, error) {
 	}, nil
 }
 
+// Receipt fetches the honest ask receipt: the server-rendered text and the
+// structured form. Open like Audit (any authenticated caller). A non-200
+// (400 for a non-ask run, 404, 422) is a StatusError.
+func (c *Client) Receipt(ctx context.Context, id string) (ReceiptResult, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/runs/"+id+"/receipt", nil)
+	if err != nil {
+		return ReceiptResult{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return ReceiptResult{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ReceiptResult{}, statusError(resp, body)
+	}
+	var out ReceiptResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ReceiptResult{}, err
+	}
+	return out, nil
+}
+
 // Investigate fetches the investigate/1 document for q, verbatim.
 func (c *Client) Investigate(ctx context.Context, q InvestigateQuery) ([]byte, error) {
 	path := "/v1/investigate"

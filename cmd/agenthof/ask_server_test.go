@@ -73,6 +73,10 @@ func (s *askStub) handler() http.Handler {
 	mux.HandleFunc("/v1/runs/r1/audit", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("RECEIPT\n"))
 	})
+	mux.HandleFunc("/v1/runs/r1/receipt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"receipt":null,"text":"RECEIPT\n"}`))
+	})
 	return mux
 }
 

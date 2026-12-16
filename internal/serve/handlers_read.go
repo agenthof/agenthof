@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/agenthof/agenthof/internal/investigate"
 	"github.com/agenthof/agenthof/internal/ledger"
 	"github.com/agenthof/agenthof/internal/origin"
+	"github.com/agenthof/agenthof/internal/receipt"
 	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
@@ -221,6 +223,72 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request, _ identity.Inv
 		w.Header().Set(apiclient.AnchorHeader, treeAnchor(anchors))
 	}
 	_, _ = w.Write([]byte(sb.String()))
+}
+
+// getReceipt is the honest ask receipt over serve: GET /v1/runs/{id}/receipt.
+// Open like /audit — the receipt is run evidence (grounding, door counts,
+// verdicts), never the answer body — so any authenticated caller may read it.
+// The response carries the structured receipt (receipt/1) a TUI consumes and
+// the server-rendered text a CLI client prints. Only an ask-orchestrator run
+// has a receipt; a non-ask run id is refused 400. A root ledger caught
+// mid-write on a run still in flight renders its outcome rather than erroring
+// (there is no 409); a torn or broken finished ledger is 422.
+func (s *Server) getReceipt(w http.ResponseWriter, r *http.Request, _ identity.Invoker, _ string) {
+	id, ok := runID(w, r)
+	if !ok {
+		return
+	}
+	events, _, verr, found, err := readLedger(s.cfg.LogDir, id)
+	if err != nil {
+		s.logger.Error("run ledger read failed", "run", id, "err", err)
+		http.Error(w, "run ledger unreadable", http.StatusInternalServerError)
+		return
+	}
+	if !found {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
+	// Only an ask-orchestrator run has a receipt. The run's binding is on its
+	// first event whatever its type — a refusal carries it on run_refused — so
+	// a lone run_refused for another role is refused here, not mislabelled.
+	if len(events) > 0 {
+		if b := events[0].Binding; b.Role != OrchestratorRole || b.Workflow != AskWorkflow {
+			http.Error(w, "not an ask run", http.StatusBadRequest)
+			return
+		}
+	}
+	if verr != nil {
+		// A record caught mid-write on a run this process is still running is
+		// in-flight, not damage: report the outcome, never a 500/422.
+		if integrity, _ := s.integrityOf(id, verr); integrity == apiclient.IntegrityInFlight {
+			s.writeReceipt(w, receipt.Receipt{Schema: receipt.Schema, RunID: id, Outcome: "unterminated"})
+			return
+		}
+		http.Error(w, "run ledger could not be read in full", http.StatusUnprocessableEntity)
+		return
+	}
+	rcpt, berr := receipt.Build(s.cfg.LogDir, id)
+	if berr != nil {
+		s.logger.Error("receipt build failed", "run", id, "err", berr)
+		http.Error(w, "receipt unavailable", http.StatusUnprocessableEntity)
+		return
+	}
+	s.writeReceipt(w, rcpt)
+}
+
+// writeReceipt encodes the receipt as {receipt, text}: the structured form and
+// the server-rendered human form, so a CLI client prints the text byte-for-byte
+// and a TUI consumes the structure.
+func (s *Server) writeReceipt(w http.ResponseWriter, rcpt receipt.Receipt) {
+	var text strings.Builder
+	rcpt.RenderText(&text)
+	structured, err := json.Marshal(rcpt)
+	if err != nil {
+		http.Error(w, "receipt render failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(apiclient.ReceiptResult{Receipt: structured, Text: text.String()})
 }
 
 // investigate is `agenthof investigate --json` over both ledgers. since

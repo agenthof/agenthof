@@ -151,7 +151,7 @@ func askViaServer(ctx context.Context, base, token, prompt string, approve map[s
 			resolved = p.RequestID
 			if decision == "deny" {
 				_, _ = fmt.Fprintf(msg, "ask %s: consent denied for %s\n", id, p.Subject)
-				printAskReceipt(ctx, c, id, msg)
+				printAskAudit(ctx, c, id, msg)
 				return 1
 			}
 		}
@@ -182,7 +182,7 @@ func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.R
 		var se *apiclient.StatusError
 		if errors.As(err, &se) && se.Code == http.StatusConflict {
 			_, _ = fmt.Fprintf(msg, "ask %s: no agent matched that request\n", st.RunID)
-			printAskReceipt(ctx, c, st.RunID, msg)
+			printAskAudit(ctx, c, st.RunID, msg)
 			return 0
 		}
 		_, _ = fmt.Fprintf(msg, "ask %s: answer: %v\n", st.RunID, err)
@@ -196,14 +196,41 @@ func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.R
 	return 0
 }
 
-// printAskReceipt prints the server-rendered audit text as the ask's receipt.
+// printAskReceipt prints the server-rendered ask receipt (grounding-aware) on
+// the success path, over GET /v1/runs/{id}/receipt — the same receipt the local
+// ask prints after an answered run.
 func printAskReceipt(ctx context.Context, c *apiclient.Client, runID string, msg io.Writer) {
+	res, err := c.Receipt(ctx, runID)
+	if err != nil {
+		_, _ = fmt.Fprintf(msg, "ask %s: receipt: %v\n", runID, err)
+		return
+	}
+	_, _ = fmt.Fprint(msg, res.Text)
+}
+
+// printAskAudit prints the server-rendered audit text (with the consent pair)
+// on the deny and no-match paths — where the local command shows no inline
+// grounding receipt but the consent / no-match record lives on /audit.
+func printAskAudit(ctx context.Context, c *apiclient.Client, runID string, msg io.Writer) {
 	res, err := c.Audit(ctx, runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(msg, "ask %s: receipt: %v\n", runID, err)
 		return
 	}
 	_, _ = fmt.Fprint(msg, res.Text)
+}
+
+// receiptViaServer prints the server-rendered ask receipt — the same text the
+// local command renders — from GET /v1/runs/{id}/receipt.
+func receiptViaServer(base, token, runID string, out io.Writer) int {
+	warnInsecureServer(base, os.Stderr)
+	res, err := apiclient.New(base, token, nil).Receipt(context.Background(), runID)
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "receipt: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprint(out, res.Text)
+	return 0
 }
 
 // auditViaServer prints the server-rendered audit — the same text the

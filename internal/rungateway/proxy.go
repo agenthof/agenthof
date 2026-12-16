@@ -159,6 +159,18 @@ func readOnlySet(res config.ToolResource) map[string]struct{} {
 	return names
 }
 
+// toolClass is the operator-declared read/write class recorded on a tool_call
+// event: "read_only" when the tool is in the resource's read_only_tools, else
+// "write". It reuses readOnlySet so the recorded class cannot disagree with the
+// allow-build's notion of "classified read-only". It is a declaration (the
+// operator's configuration), never a measurement.
+func toolClass(res config.ToolResource, tool string) string {
+	if _, ro := readOnlySet(res)[tool]; ro {
+		return "read_only"
+	}
+	return "write"
+}
+
 // Start serves one fronted step. It mints a run token, connects to each
 // resource the agent's tool grants name as an upstream MCP client, mirrors
 // their tools onto an inbound MCP server gated by that token, and binds an
@@ -521,6 +533,7 @@ func (p *Gateway) forward(stepCtx context.Context, bind engine.Binding, agent co
 				Status:           "refused",
 				Reason:           denyReason,
 				Tool:             req.Params.Name,
+				ToolClass:        toolClass(p.tools[resourceID], req.Params.Name),
 				ArgsSHA:          argsSHA(req.Params.Arguments),
 				ResourcesTouched: []string{resourceID},
 				Binding:          bind,
@@ -579,6 +592,7 @@ func (p *Gateway) forward(stepCtx context.Context, bind engine.Binding, agent co
 			Status:             status,
 			Reason:             reason,
 			Tool:               req.Params.Name,
+			ToolClass:          toolClass(p.tools[resourceID], req.Params.Name),
 			ArgsSHA:            argsSHA(req.Params.Arguments),
 			ResourcesTouched:   []string{resourceID},
 			Binding:            bind,

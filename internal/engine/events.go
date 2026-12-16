@@ -78,35 +78,63 @@ type RuntimeAttestation struct {
 // workflow_started: door calls are counted where the gateway admits them.
 const DoorAccountingAdmission = "admission"
 
+// declaredGroundingToken maps an agent's operator-declared grounding
+// (config AgentDef.Grounding, one of "", "generated", "grounded", "mixed") to
+// the positive token recorded on step_started's DeclaredGrounding. Empty
+// config grounding becomes "none" so an ABSENT field on a step_started event
+// unambiguously means a pre-feature run, never "the operator declared nothing".
+func declaredGroundingToken(g string) string {
+	if g == "" {
+		return "none"
+	}
+	return g
+}
+
 type Event struct {
-	Time              time.Time `json:"time"`
-	Type              string    `json:"type"`
-	Step              string    `json:"step,omitempty"`
-	Agent             string    `json:"agent,omitempty"`
-	Status            string    `json:"status,omitempty"`
-	Reason            string    `json:"reason,omitempty"`
-	Artifact          string    `json:"artifact,omitempty"`     // for tool_call, reused to carry a short preview of the tool result
-	ArtifactSHA       string    `json:"artifact_sha,omitempty"` // for tool_call, reused to carry the sha256 of the tool result
-	Execution         string    `json:"execution,omitempty"`
-	ConfigHash        string    `json:"config_hash,omitempty"`
-	AuthMode          string    `json:"auth_mode,omitempty"`           // set by tool_call to the resource's credential mode, e.g. "static_env"
-	ResourcesTouched  []string  `json:"resources_touched,omitempty"`   // set by tool_call to the touched tool resource's id; still reserved for a future multi-resource call
-	Tool              string    `json:"tool,omitempty"`                // set by tool_call: the tool name invoked (or attempted)
-	ArgsSHA           string    `json:"args_sha,omitempty"`            // set by tool_call: sha256 of the raw call arguments (never the args themselves)
-	Command           []string  `json:"command,omitempty"`             // set by exec: the reported argv
-	ExitCode          *int      `json:"exit_code,omitempty"`           // set by exec: pointer so 0 (success) is distinct from absent
-	OutputSHA         string    `json:"output_sha,omitempty"`          // set by exec: the runtime's sha256 of the output it returned (on a historical attested event, the hash the agent reported); set by spawn: sha256 of the child's final artifact; never the output or the artifact
-	Mode              string    `json:"mode,omitempty"`                // set by exec: "runtime" (a declared runtime ran it first-hand; see RuntimeAttestation). Ledgers written before exec became first-hand only carry "attested" (the agent's own report); the field is read and rendered verbatim
-	CallKind          string    `json:"call_kind,omitempty"`           // set by model_call: which model-door route made the call ("chat" or "embeddings"); absent on records written before it existed. Readers render an unknown value verbatim. Additive (Article VI)
-	Model             string    `json:"model,omitempty"`               // set by model_call: the logical model requested, on a chat or an embeddings call
-	PromptTokens      *int      `json:"prompt_tokens,omitempty"`       // set by model_call: usage, for a non-streaming chat call and for an embeddings call
-	CompletionTokens  *int      `json:"completion_tokens,omitempty"`   // set by model_call: usage, for a non-streaming chat call only; never set for an embeddings call
-	ChildRunID        string    `json:"child_run_id,omitempty"`        // set by spawn: the child run this event links to, whenever one was started (absent when the door refused before starting one)
-	ChildRole         string    `json:"child_role,omitempty"`          // set by spawn: the role the child ran, or was asked to run, as
-	ChildWorkflow     string    `json:"child_workflow,omitempty"`      // set by spawn: the child's workflow
-	Depth             int       `json:"depth,omitempty"`               // set by spawn: the child's depth in the delegation tree (this run's depth + 1)
-	ChildConfiner     string    `json:"child_confiner,omitempty"`      // set by spawn: the isolation tier the child's runtime applied, as it names it; recorded verbatim
-	ChildConfinerOpts []string  `json:"child_confiner_opts,omitempty"` // set by spawn: the per-deployment loosenings the child's backend applied, as tokens; recorded verbatim
+	Time        time.Time `json:"time"`
+	Type        string    `json:"type"`
+	Step        string    `json:"step,omitempty"`
+	Agent       string    `json:"agent,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	Artifact    string    `json:"artifact,omitempty"`     // for tool_call, reused to carry a short preview of the tool result
+	ArtifactSHA string    `json:"artifact_sha,omitempty"` // for tool_call, reused to carry the sha256 of the tool result
+	Execution   string    `json:"execution,omitempty"`
+	// DeclaredGrounding is set by step_started to the agent's OPERATOR-DECLARED
+	// grounding (config AgentDef.Grounding), as a positive token: "none" |
+	// "generated" | "grounded" | "mixed" ("none" is the recorded form of "the
+	// operator declared nothing"). It is a declaration, NOT a measurement.
+	// Absent on a record written before receipt recording existed, and on a
+	// step_started the engine does not stamp (the ask orchestrator writes its
+	// own "orchestrate" step directly, not through the step loop); the receipt
+	// reads only the leaf's step_started, where the engine stamps it. An absent
+	// field is never "declared nothing". Additive (Article VI).
+	DeclaredGrounding string   `json:"declared_grounding,omitempty"`
+	ConfigHash        string   `json:"config_hash,omitempty"`
+	AuthMode          string   `json:"auth_mode,omitempty"`         // set by tool_call to the resource's credential mode, e.g. "static_env"
+	ResourcesTouched  []string `json:"resources_touched,omitempty"` // set by tool_call to the touched tool resource's id; still reserved for a future multi-resource call
+	Tool              string   `json:"tool,omitempty"`              // set by tool_call: the tool name invoked (or attempted)
+	// ToolClass is set by tool_call to the OPERATOR-DECLARED read/write class of
+	// the tool on its resource: "read_only" (the tool is in the resource's
+	// read_only_tools) or "write". It is the operator's configuration, NOT a
+	// measurement. Absent on a record written before receipt recording existed,
+	// and on a refused call with no resource to classify. Additive (Article VI).
+	ToolClass         string   `json:"tool_class,omitempty"`
+	ArgsSHA           string   `json:"args_sha,omitempty"`            // set by tool_call: sha256 of the raw call arguments (never the args themselves)
+	Command           []string `json:"command,omitempty"`             // set by exec: the reported argv
+	ExitCode          *int     `json:"exit_code,omitempty"`           // set by exec: pointer so 0 (success) is distinct from absent
+	OutputSHA         string   `json:"output_sha,omitempty"`          // set by exec: the runtime's sha256 of the output it returned (on a historical attested event, the hash the agent reported); set by spawn: sha256 of the child's final artifact; never the output or the artifact
+	Mode              string   `json:"mode,omitempty"`                // set by exec: "runtime" (a declared runtime ran it first-hand; see RuntimeAttestation). Ledgers written before exec became first-hand only carry "attested" (the agent's own report); the field is read and rendered verbatim
+	CallKind          string   `json:"call_kind,omitempty"`           // set by model_call: which model-door route made the call ("chat" or "embeddings"); absent on records written before it existed. Readers render an unknown value verbatim. Additive (Article VI)
+	Model             string   `json:"model,omitempty"`               // set by model_call: the logical model requested, on a chat or an embeddings call
+	PromptTokens      *int     `json:"prompt_tokens,omitempty"`       // set by model_call: usage, for a non-streaming chat call and for an embeddings call
+	CompletionTokens  *int     `json:"completion_tokens,omitempty"`   // set by model_call: usage, for a non-streaming chat call only; never set for an embeddings call
+	ChildRunID        string   `json:"child_run_id,omitempty"`        // set by spawn: the child run this event links to, whenever one was started (absent when the door refused before starting one)
+	ChildRole         string   `json:"child_role,omitempty"`          // set by spawn: the role the child ran, or was asked to run, as
+	ChildWorkflow     string   `json:"child_workflow,omitempty"`      // set by spawn: the child's workflow
+	Depth             int      `json:"depth,omitempty"`               // set by spawn: the child's depth in the delegation tree (this run's depth + 1)
+	ChildConfiner     string   `json:"child_confiner,omitempty"`      // set by spawn: the isolation tier the child's runtime applied, as it names it; recorded verbatim
+	ChildConfinerOpts []string `json:"child_confiner_opts,omitempty"` // set by spawn: the per-deployment loosenings the child's backend applied, as tokens; recorded verbatim
 	// ChildArtifact is set by spawn: per child agent, the artifact its
 	// compartment was measured to run, as the runtime reported it and
 	// recorded verbatim (see ChildArtifactRef). Absent for an agent whose

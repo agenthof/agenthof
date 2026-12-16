@@ -7,6 +7,7 @@
 package apiclient
 
 import (
+	"encoding/json"
 	"net/url"
 	"time"
 
@@ -172,6 +173,16 @@ const (
 // header verdicts a client exits on. Anchor is "" when the server sent none.
 type AuditResult struct {
 	Text, Integrity, Completeness, Anchor string
+}
+
+// ReceiptResult is GET /v1/runs/{id}/receipt: the honest ask receipt. Text is
+// the server-rendered human form (what a CLI client prints, byte-for-byte with
+// the local receipt); Receipt is the structured form (receipt/1) a TUI
+// consumes, carried as raw JSON so this contract does not depend on the
+// receipt package's types.
+type ReceiptResult struct {
+	Receipt json.RawMessage `json:"receipt"`
+	Text    string          `json:"text"`
 }
 
 // InvestigateQuery is GET /v1/investigate's query string. Since and Until
