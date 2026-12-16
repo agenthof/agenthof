@@ -51,6 +51,11 @@ rejected at `apply`. `mode: read-write` leaves that set as it is; `mode:
 read-only` keeps only the tools the operator lists in that resource's
 `read_only_tools` — all of them for `["*"]`, and for a named list every name
 must be one of them. A tool not in `read_only_tools` is treated as mutating.
+Each `tool_call` event records this operator-declared class as `tool_class`
+(`read_only` or `write`), stamped at call time, so a run's reads and writes can
+be counted from its ledger alone (the receipt does so). The class is the
+operator's configuration, not a measurement; a record written before this field
+existed carries no `tool_class` and is reported as not-classified.
 Neither axis has a default: a grant missing `tools` or `mode` is rejected at
 `apply`, never widened. An entry that names no such
 resource is rejected at `apply`. An agent that declares no tools still gets

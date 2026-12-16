@@ -229,8 +229,10 @@ answers.
 ## The honest receipt
 
 After the answer, `ask` prints the receipt on stderr, built as described in
-[`lifecycle-ask.md`](lifecycle-ask.md#the-answer-and-the-receipt). For a
-retrieval run, three lines carry the weight.
+[`lifecycle-ask.md`](lifecycle-ask.md#the-answer-and-the-receipt). The receipt
+is rebuilt from the run's own ledger, so the same grounding-aware receipt is
+served over `GET /v1/runs/{id}/receipt` (and `agenthof receipt <run-id>`),
+readily and after a restart. For a retrieval run, three lines carry the weight.
 
 **The provenance line is evidence-gated.** It appears only when the leaf's own
 ledger holds a `chat` model call that succeeded or was streamed. The classifier's
