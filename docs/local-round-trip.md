@@ -38,11 +38,12 @@ leaves behind. It is not a production deployment.
   ollama pull llama3.2:3b
   ```
 
-- **A checkout of the agents hub at `v0.1.6`.** The round trip enrolls the hub's
-  signed `router-chat` (the classifier) and `generic-chat` (the answerer):
+- **A checkout of the agents hub at `v0.1.7`.** The round trip enrolls the hub's
+  signed `router-chat` (the classifier) and `generic-chat` (the answerer), and
+  under `--rag` the three signed rag agents:
 
   ```
-  git clone --branch v0.1.6 https://github.com/agenthof/hub.git
+  git clone --branch v0.1.7 https://github.com/agenthof/hub.git
   ```
 
 ## Run it
@@ -84,13 +85,17 @@ committed demo corpus under `examples/local-round-trip/notes`; point it at your
 own folder of `.txt` notes with `--notes-dir DIR`. It needs an Ollama embedding
 model (`ollama pull nomic-embed-text`) in addition to the chat model.
 
-`--rag` is macOS-only for now (the Seatbelt tier): the rag agents have no
-container images yet, and the notes-directory containment convention is a
-Seatbelt key. Before any agent runs, the runner **refuses to start** unless the
-notes directory is denied to every compartment (in refspawn's `deny_read`) and is
-outside the store and spawn roots — so a sandboxed agent cannot read your notes
-off the disk, only through the governed `drive` tool door. An operator who points
-`--notes-dir` somewhere unsafe gets an error, not a silent hole.
+`--rag` runs on both tiers. The notes directory is never reachable by a
+compartment directly — only through the governed `drive` tool door — but the two
+tiers enforce that differently. On **Seatbelt** (macOS), whose baseline allows
+host-wide reads, the runner **refuses to start** unless the notes directory is
+denied to every compartment (in refspawn's `deny_read`) and is outside the store
+and spawn roots; an operator who points `--notes-dir` somewhere unsafe gets an
+error, not a silent hole. On **podman** (Linux), a compartment has no host access
+by construction — it mounts only its own work volume and socket dir — so the notes
+directory is contained by absence, with no `deny_read` to set (the real-container
+e2e asserts this from the running compartment). The podman tier needs the rag OCI
+images (hub `v0.1.7`+).
 
 ## What the runner does
 
@@ -119,7 +124,8 @@ In order:
    answer and the receipt.
 6. **Stops** the processes and the LiteLLM container and removes the work
    directory. On Linux the agent images it built stay in your local podman store
-   (remove them with `podman image rm localhost/generic-chat localhost/router-chat`).
+   (remove them with `podman image rm localhost/generic-chat localhost/router-chat`,
+   and under `--rag` also `localhost/rag-gnotes-ingest localhost/rag-retrieve localhost/rag-research`).
 
 Two options change the shape of a run:
 

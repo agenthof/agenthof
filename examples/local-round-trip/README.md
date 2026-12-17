@@ -16,7 +16,9 @@ from their signed cards. Run it rather than copying the files by hand.
 | `agents/orchestrator.yaml.tmpl` | the trusted agent `ask` runs; `enroll` adds what it may spawn |
 | `workflows/ask.yaml`, `roles/*.yaml` | the `ask` workflow and its default-deny roles (group `spawn-users`) |
 | `refspawn.yaml.tmpl` | supervisor (macOS): Seatbelt tier, hash-bound host-program agents, config and control root denied to every compartment |
-| `refspawn.podman.yaml.tmpl` | supervisor (Linux): rootless-podman tier, digest-bound OCI-image agents, no host access by construction |
+| `refspawn.podman.yaml.tmpl` | supervisor (Linux): rootless-podman tier, digest-bound OCI-image agents; each compartment mounts only its own work volume and socket dir |
+| `refspawn.rag.yaml.tmpl` | supervisor (macOS, `--rag`): the rag cast on Seatbelt, with the notes directory also denied to every compartment |
+| `refspawn.rag.podman.yaml.tmpl` | supervisor (Linux, `--rag`): the rag cast on rootless podman, digest-bound; the notes directory is contained by absence (no mount) |
 
 The LiteLLM side lives in `deploy/litellm-config.yaml` and
 `deploy/docker-compose.yml`, a development convenience and not a containment
