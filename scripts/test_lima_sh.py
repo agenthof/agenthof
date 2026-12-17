@@ -85,10 +85,25 @@ class LimaShTest(unittest.TestCase):
         cmds = self.shell_cmds(calls)
         self.assertTrue(any(c.endswith("bash scripts/e2e-drive.sh --keep") for c in cmds), cmds)
 
+    def test_e2e_rag_runs_the_script_forwards_keep(self):
+        res, calls = self.lima("e2e", "rag")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cmds = self.shell_cmds(calls)
+        self.assertTrue(any(c.endswith("bash scripts/e2e-rag-podman.sh") for c in cmds), cmds)
+        res, calls = self.lima("e2e", "rag", "--keep")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cmds = self.shell_cmds(calls)
+        self.assertTrue(any(c.endswith("bash scripts/e2e-rag-podman.sh --keep") for c in cmds), cmds)
+
     def test_all_does_not_include_drive(self):
         res, calls = self.lima("e2e", "all")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(any("e2e-drive.sh" in c for c in self.shell_cmds(calls)))
+
+    def test_all_does_not_include_rag(self):
+        res, calls = self.lima("e2e", "all")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(any("e2e-rag-podman.sh" in c for c in self.shell_cmds(calls)))
 
     def test_all_ends_with_acceptance(self):
         res, calls = self.lima("e2e", "all")

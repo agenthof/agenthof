@@ -125,11 +125,31 @@ class MakefileTest(unittest.TestCase):
         self.assertNotIn("deploy/lima", res.stdout)
         self.assertFalse(any(l.strip().startswith("scripts/e2e-drive.sh") for l in res.stdout.splitlines()), res.stdout)
 
+    def test_rag_podman_darwin_boots_lima_then_runs_rag(self):
+        res = make_n("acceptance-rag-podman", "UNAME_S=Darwin")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = [l.strip() for l in res.stdout.splitlines() if l.strip() and not l.startswith("make:")]
+        self.assertEqual(lines, ["deploy/lima/lima.sh up", "deploy/lima/lima.sh e2e rag"])
+
+    def test_rag_podman_linux_runs_the_script_natively_behind_a_podman_guard(self):
+        res = make_n("acceptance-rag-podman", "UNAME_S=Linux", "HUB_DIR=/x", "KEEP=1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("command -v podman", res.stdout)
+        self.assertIn("HUB_DIR=/x KEEP=1 scripts/e2e-rag-podman.sh", res.stdout)
+        self.assertNotIn("lima.sh", res.stdout)
+
+    def test_rag_podman_unsupported_host_message(self):
+        res = make_n("acceptance-rag-podman", "UNAME_S=FreeBSD")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("unsupported host FreeBSD", res.stdout)
+        self.assertIn("exit 1", res.stdout)
+        self.assertFalse(any(l.strip().startswith("scripts/e2e-rag-podman.sh") for l in res.stdout.splitlines()), res.stdout)
+
     def test_every_script_a_recipe_runs_directly_is_executable(self):
         import os
         import re
         text = (REPO / "Makefile").read_text()
-        for rel in sorted(set(re.findall(r"^\t(?:@)?(?:\w+=\S+ )?(scripts/[\w./-]+\.sh)\b", text, re.M))):
+        for rel in sorted(set(re.findall(r"^\t(?:@)?(?:\w+=\S+ )*(scripts/[\w./-]+\.sh)\b", text, re.M))):
             self.assertTrue(os.access(REPO / rel, os.X_OK), rel + " is run directly by a Makefile recipe but is not executable")
 
     def test_help_is_the_default_goal(self):

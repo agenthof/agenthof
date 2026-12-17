@@ -55,12 +55,21 @@ checkout need be mounted. It needs podman 4.9.3 (the hub's pinned image builder)
 and builds linux/amd64 images, which run under `qemu-user` on the aarch64 VM. By
 judgment, never CI; skips cleanly when Ollama or the toolchain is absent.
 
+The `rag` e2e (`make acceptance-rag-podman HUB_DIR=<hub>`, or `lima.sh e2e rag`)
+runs the grounded RAG round trip (ingest, retrieve, research) CONTAINED under
+rootless podman: the three rag agents run as digest-pinned OCI images (hub
+v0.1.7+), the memory/notes MCP servers and the store run as host processes behind
+refbridge, and a deterministic fake provider keeps the grounding falsifiers exact.
+A live `podman inspect` of the retrieve leaf asserts it mounts only its own volume
+and socket dir and runs `--network none`. By judgment, never CI; needs podman 4.9.3
+and the rag OCI images, and skips cleanly without them.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `lima.sh up` | Create the VM on first run, or start it if it already exists. |
-| `lima.sh e2e [refbox\|refbridge\|refexec\|refspawn\|acceptance\|rekor\|embeddings\|memory\|drive\|ask-model\|all] [--keep]` | Run the compartment e2e(s) (default `all`; `rekor`, `embeddings`, `memory`, `drive` and `ask-model` each stand up a real backend and are by-judgment, so they are NOT in `all`), then self-clean unless `--keep` — which is also passed to the script, so the real-backend runs leave their state for inspection. |
+| `lima.sh e2e [refbox\|refbridge\|refexec\|refspawn\|acceptance\|rekor\|embeddings\|memory\|drive\|ask-model\|rag\|all] [--keep]` | Run the compartment e2e(s) (default `all`; `rekor`, `embeddings`, `memory`, `drive`, `ask-model` and `rag` each stand up a real backend and are by-judgment, so they are NOT in `all`), then self-clean unless `--keep` — which is also passed to the script, so the real-backend runs leave their state for inspection. |
 | `lima.sh build` | Compile `agenthof` (to `~/agenthof`) and build the compartment images (`refbridge:test`, `refbox-echo:test`, `refbox-langchain:test`), ready for manual runs. |
 | `lima.sh shell` | Open a shell in the VM at `/agenthof`, with Go, podman, podman-compose, and python3 on `PATH`. |
 | `lima.sh clean [--all]` | Remove stopped containers and dangling images; `--all` also drops cached base images. |

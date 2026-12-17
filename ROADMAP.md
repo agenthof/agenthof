@@ -255,14 +255,17 @@ The governed core is real and runnable today:
   agent's own ledger records a chat model call, beside whether any retrieval was
   observed. On macOS Seatbelt the
   installed configuration is denied to the compartments by the supervisor's
-  `deny_read`; on podman they have no host access by construction.
+  `deny_read`; on podman a compartment mounts only its own work volume and socket
+  dir, so the configuration is out of reach by construction.
 - **A local round trip, no cloud** — `scripts/local-round-trip.sh --ask "…"`
   stands up the whole `ask` loop on one machine: the real engine and doors, the
   classifier and answering agent from the agents hub each run as a governed
   child, and a real model served by a local Ollama through LiteLLM (or your own
   provider key). It runs under the macOS Seatbelt tier (each agent a hash-bound
   host-program binary) or the Linux rootless-podman tier (each agent a
-  digest-bound OCI image). It is a development convenience: the container-run
+  digest-bound OCI image). `--rag` runs the retrieval family (ingest, retrieve,
+  research) instead, grounding the answer in your own notes through a governed
+  memory store — on both tiers. It is a development convenience: the container-run
   LiteLLM is not a containment or production artifact. See
   [`docs/local-round-trip.md`](docs/local-round-trip.md).
 - **Served runs and a read API** — `agenthof serve` hosts concurrent

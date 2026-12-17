@@ -277,10 +277,13 @@ started, because the ledger does not record how a stream ended.
 Each agent is a **contained leaf**. The orchestrator spawns it through the spawn
 gate, the supervisor creates its compartment, and the receipt reports the
 containment tier the supervisor reported, as recorded in the ledger. On podman
-the compartment has no host filesystem access by construction; on macOS Seatbelt
-it is containment by configuration, as
+(Linux) the compartment mounts only its own work volume and its own socket dir —
+never the notes directory or the store — so it reaches your data only through the
+governed door, contained by construction; on macOS Seatbelt it is containment by
+configuration (the notes directory denied to every compartment), as
 [`lifecycle-ask.md`](lifecycle-ask.md#containment-of-the-installed-configuration)
-states plainly.
+states plainly. The real-container e2e asserts the podman mount set and
+`--network none` from the running compartment.
 
 Inside it, the agent has no network of its own to the model, the embeddings
 provider, Drive, or the memory store. It reaches each only through the per-run

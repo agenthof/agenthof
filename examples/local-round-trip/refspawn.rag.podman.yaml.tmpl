@@ -1,0 +1,38 @@
+# refspawn config for the local round trip's RAG variant on the Linux rootless-
+# podman tier (scripts/local-round-trip.sh --rag fills the tokens). Same podman
+# shape as refspawn.podman.yaml.tmpl — each agent bound by OCI image DIGEST, no
+# deny_read / store_root / pid_dir / deny_config_read because a podman compartment
+# mounts only its own work volume and socket dir — but the cast is the rag family (router-chat
+# the classifier plus the three rag agents), as in refspawn.rag.yaml.tmpl. The
+# notes dir is contained by ABSENCE here, not a deny_read rule: the compartment
+# never mounts it, so nothing can read it off the disk; the notes provider serves
+# it over the drive door. refspawn runs podman with --pull=never, so the runner
+# builds and loads every image first.
+confiner: podman
+socket: @@SUP_DIR@@/refspawn.sock
+spawn_root: @@SPAWN_ROOT@@
+images:
+  router-chat: @@RC_IMAGE_REF@@
+  rag-gnotes-ingest: @@RGI_IMAGE_REF@@
+  rag-retrieve: @@RRT_IMAGE_REF@@
+  rag-research: @@RRS_IMAGE_REF@@
+timeout: 5m
+ready_timeout: 60s
+limits:
+  memory: 256m
+  cpus: "1"
+  pids: 64
+max_compartments: 3
+# refexec is required by the supervisor config even though this round trip never
+# runs a command through the exec door; under podman an exec compartment needs an
+# image, so a small, standard one is pinned here. It is never invoked by the loop.
+refexec:
+  command: [@@WORK@@/refexec]
+  image: @@EXEC_IMAGE@@
+  timeout: 2m
+  limits:
+    memory: 256m
+    cpus: "1"
+    pids: 64
+  max_compartments: 2
+  env_allow: []
