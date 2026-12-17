@@ -318,7 +318,15 @@ func consentedForms(a config.AgentDef) []refspawn.ExpectedArtifact {
 	}
 	var out []refspawn.ExpectedArtifact
 	if dg := a.Provenance.ImageDigest(); wellFormedSHA256(dg) {
-		out = append(out, refspawn.ExpectedArtifact{Kind: "oci-image", Values: []string{dg}})
+		// The registry (pull) digest is the same content as the build digest
+		// in the registry's serialization: a locally-built image carries the
+		// build digest in its digest set, a pulled image the registry one, so
+		// both are consented for the one oci-image form.
+		values := []string{dg}
+		if rdg := a.Provenance.RegistryDigest(); wellFormedSHA256(rdg) {
+			values = append(values, rdg)
+		}
+		out = append(out, refspawn.ExpectedArtifact{Kind: "oci-image", Values: values})
 	}
 	if a.Provenance.Program != "" && len(a.Provenance.Builds) > 0 {
 		hashes := make([]string, 0, len(a.Provenance.Builds))
