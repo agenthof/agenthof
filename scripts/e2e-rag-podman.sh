@@ -27,8 +27,8 @@
 # all dated — plus the undated note-1/note-2 and the one unreadable fixture
 # (skipped); the store is examples/memory-store (embedded). Both MCP servers and
 # the store run as HOST processes behind refbridge (topology (a)); a podman leaf
-# compartment has no host access by construction, so the notes dir and the store
-# are contained by ABSENCE (no mount), asserted live from the running container.
+# compartment mounts only its own work volume and socket dir, so the store is
+# contained by ABSENCE (no host mount of it), asserted live from the container.
 #
 # Contract assumptions about the hub agents (the names this script is written
 # to): gateway resources `drive` and `memory`; models `router` (classifier),
@@ -76,50 +76,54 @@
 #               oci-image whose digest set carries the card's pinned digest, in a
 #               compartment named for it; a live `podman inspect` of the retrieve
 #               leaf shows exactly two mounts (its own /work volume and its own
-#               socket dir — never the notes dir, the store, the bridges or Qdrant)
-#               and --network none; the gateway key and the store token reach no
+#               socket dir — never the store, the bridge socket dirs or the root
+#               socket dir) and --network none; the gateway key and store token reach no
 #               ledger or artifact.
 #
-# Environment: HUB_DIR = a checkout of the agents hub (required; the script
-# skips cleanly when unset, off Linux, without rootless podman 4.9.3, or on a
-# toolchain that does not reproduce the cards' pinned digests). KEEP=1 leaves the
-# scratch directories for inspection. The hub pins go1.27.5 and podman 4.9.3 for
-# its reproducible image; keep the versions below in sync with it. Requires go,
-# curl, python3, pgrep and podman. Run from the repo root (or via
-# `make acceptance-rag-podman HUB_DIR=<hub>`; on macOS via deploy/lima/lima.sh e2e rag).
+# Environment: HUB_DIR = a checkout of the agents hub, or unset to clone HUB_TAG
+# (default v0.1.7). The script SKIPs cleanly off Linux, without rootless podman
+# 4.9.3 or the pinned toolchain, or when it cannot obtain the hub — UNLESS
+# RAG_PODMAN_REQUIRE=1 (set by `make acceptance-rag-podman`), which turns each such
+# SKIP into a failure so a harness run cannot look green by skipping. KEEP=1 (env
+# or --keep) leaves the scratch dirs. The hub pins go1.27.5 and podman 4.9.3; keep
+# the versions below in sync. Requires go, curl, python3, podman and git. Run from
+# the repo root (make acceptance-rag-podman HUB_DIR=<hub>; macOS: deploy/lima/lima.sh e2e rag).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-
-if [ -z "${HUB_DIR:-}" ]; then
-	echo "e2e-rag-podman: SKIP — set HUB_DIR to an agents hub checkout"
-	exit 0
-fi
-if [ "$(uname)" != Linux ]; then
-	echo "e2e-rag-podman: SKIP — the podman tier is Linux-only (on macOS use deploy/lima/lima.sh e2e rag)"
-	exit 0
-fi
-for tool in go curl python3 pgrep podman; do
-	command -v "$tool" >/dev/null 2>&1 || { echo "e2e-rag-podman: SKIP — $tool is required"; exit 0; }
+HUB_TAG="${HUB_TAG:-v0.1.7}"
+KEEP="${KEEP:-0}"
+for arg in "$@"; do [ "$arg" = --keep ] && KEEP=1; done
+REQUIRE="${RAG_PODMAN_REQUIRE:-}"
+# SKIP (exit 0) unless RAG_PODMAN_REQUIRE is set, then FAIL (exit 1): the make
+# target sets it so a skip in a harness run is a hard failure, not a green pass.
+skip_or_fail() {
+	if [ -n "$REQUIRE" ]; then echo "e2e-rag-podman: FAIL — $1 (RAG_PODMAN_REQUIRE is set)"; exit 1; fi
+	echo "e2e-rag-podman: SKIP — $1"; exit 0
+}
+[ "$(uname)" = Linux ] || skip_or_fail "the podman tier is Linux-only (on macOS use deploy/lima/lima.sh e2e rag)"
+for tool in go curl python3 podman git; do
+	command -v "$tool" >/dev/null 2>&1 || skip_or_fail "$tool is required"
 done
 PODMAN_PIN=4.9.3
 PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
-if [ "$PV" != "$PODMAN_PIN" ]; then
-	echo "e2e-rag-podman: SKIP — the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none})"
-	exit 0
-fi
-AGENTS="router-chat rag-gnotes-ingest rag-retrieve rag-research"
-[ -f "$HUB_DIR/scripts/build-image.sh" ] || { echo "e2e-rag-podman: FAIL — HUB_DIR has no scripts/build-image.sh (needs hub v0.1.7+ with rag images)"; exit 1; }
-for a in $AGENTS; do
-	[ -f "$HUB_DIR/agents/$a/card.json" ] || { echo "e2e-rag-podman: FAIL — the hub has no agents/$a/card.json (the rag agents must exist before this runs)"; exit 1; }
-done
-HUB_DIR="$(cd "$HUB_DIR" && pwd)"
+[ "$PV" = "$PODMAN_PIN" ] || skip_or_fail "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none})"
 HUB_GO=go1.27.5   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
-if [ "$(go env GOVERSION)" != "$HUB_GO" ]; then
-	echo "e2e-rag-podman: SKIP — the hub's pinned digests reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
-	exit 0
+[ "$(go env GOVERSION)" = "$HUB_GO" ] || skip_or_fail "the hub's pinned digests reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
+AGENTS="router-chat rag-gnotes-ingest rag-retrieve rag-research"
+CLONE=""   # set when the hub is cloned (vs a supplied HUB_DIR); removed in cleanup
+if [ -n "${HUB_DIR:-}" ]; then
+	[ -f "$HUB_DIR/scripts/build-image.sh" ] || { echo "e2e-rag-podman: FAIL — HUB_DIR has no scripts/build-image.sh (needs hub v0.1.7+ with rag images)"; exit 1; }
+	HUB_DIR="$(cd "$HUB_DIR" && pwd)"
+else
+	CLONE="$(mktemp -d /tmp/rgh.XXXXXX)"
+	git clone --depth 1 --branch "$HUB_TAG" https://github.com/agenthof/hub "$CLONE/hub" >/dev/null 2>&1 || { rm -rf "$CLONE"; skip_or_fail "could not clone the hub at $HUB_TAG (set HUB_DIR to a checkout)"; }
+	HUB_DIR="$CLONE/hub"
 fi
+for a in $AGENTS; do
+	[ -f "$HUB_DIR/agents/$a/card.json" ] || { echo "e2e-rag-podman: FAIL — the hub has no agents/$a/card.json (needs hub v0.1.7+)"; exit 1; }
+done
 
 SOCK_DIR="$(mktemp -d /tmp/rg.XXXXXX)"
 SUP_DIR="$(mktemp -d /tmp/rg.XXXXXX)"
@@ -128,8 +132,8 @@ DRIVE_DIR="$(mktemp -d /tmp/rgd.XXXXXX)"  # refbridge socket dir for the drive M
 MEM_DIR="$(mktemp -d /tmp/rgm.XXXXXX)"    # refbridge socket dir for the memory MCP (0700, separate)
 WORK="$(mktemp -d /tmp/rg.XXXXXX)"
 # The embedded store lives in a host dir of its own. Under podman the leaf
-# compartment gets no host mount, so the store is unreachable by ABSENCE (no
-# deny_read needed, unlike the Seatbelt tier); the live inspect below asserts it.
+# compartment mounts only its own work volume and socket dir, so the store is
+# unreachable by ABSENCE (no deny_read needed, unlike Seatbelt); live inspect asserts it.
 STORE_DIR="$(cd -P "$(mktemp -d /tmp/rgs.XXXXXX)" && pwd -P)"
 chmod 0700 "$DRIVE_DIR" "$MEM_DIR" "$STORE_DIR"
 STORE_FILE="$STORE_DIR/memory.json"
@@ -145,7 +149,7 @@ cleanup() {
 		echo "e2e-rag-podman: KEEP=1 — left $WORK (logs, ledgers under control/) and $STORE_DIR (the store); socket dirs $SOCK_DIR $SUP_DIR $SPAWN_ROOT $DRIVE_DIR $MEM_DIR" >&2
 		return 0
 	fi
-	rm -rf "$SOCK_DIR" "$SUP_DIR" "$SPAWN_ROOT" "$DRIVE_DIR" "$MEM_DIR" "$STORE_DIR" "$WORK"
+	rm -rf "$SOCK_DIR" "$SUP_DIR" "$SPAWN_ROOT" "$DRIVE_DIR" "$MEM_DIR" "$STORE_DIR" "$WORK" ${CLONE:+"$CLONE"}
 }
 trap cleanup EXIT
 fail() {
@@ -196,10 +200,7 @@ for a in $AGENTS; do
 	BUILT="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
 	WANT="$(card_artifact "$a")"
 	[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; the rag agents need hub v0.1.7 or later"
-	if [ "$BUILT" != "$WANT" ]; then
-		echo "e2e-rag-podman: SKIP — this $HUB_GO/$PODMAN_PIN build does not reproduce $a's pinned digest ($BUILT != $WANT)"
-		exit 0
-	fi
+	[ "$BUILT" = "$WANT" ] || skip_or_fail "this $HUB_GO/$PODMAN_PIN build does not reproduce $a's pinned digest ($BUILT != $WANT)"
 done
 
 # --- the checks that read provider logs, the store and the MCP stream. One
@@ -459,8 +460,8 @@ EOC
 done
 
 # The config dir and control root exist before refspawn starts. Under podman the
-# leaf compartment has no host mount, so nothing here is deny-listed (unlike the
-# Seatbelt tier) — containment is the container itself, asserted live below. Each
+# leaf compartment mounts only its own work volume and socket dir, so nothing here
+# is deny-listed (unlike Seatbelt) — containment is the container itself. Each
 # agent is bound by its card's OCI image DIGEST; refexec needs an image too.
 CFG="$WORK/config"
 mkdir -p "$CFG/agents" "$CFG/workflows" "$CFG/roles"
@@ -765,31 +766,38 @@ PROVIDER_PID=$!
 for i in $(seq 1 60); do curl -s -o /dev/null "http://127.0.0.1:$PROVIDER_PORT/" && break; [ "$i" = 60 ] && fail "the delayed provider never came up"; sleep 0.2; done
 ( printf '' | "$WORK/agenthof" ask --approve rag-retrieve/rag-retrieve "${ARGS[@]}" --log-dir "$CTL_DIR/runs" --artifact-dir "$CTL_DIR/artifacts" "entitlement revocation" >"$WORK/inspect-ask.out" 2>"$WORK/inspect-ask.err" ) &
 INSPECT_ASK=$!
+PIDS+=("$INSPECT_ASK")   # cleanup kills it on any fail path (no orphaned ask)
 LEAF_CTR=""
 for i in $(seq 1 160); do
 	LEAF_CTR="$(podman ps --format '{{.Names}}' --filter 'name=^agenthof-spawn-.*-rag-retrieve$' | head -1)"
 	[ -n "$LEAF_CTR" ] && break
-	kill -0 "$INSPECT_ASK" 2>/dev/null || { wait "$INSPECT_ASK" || true; fail "the retrieve run ended before its leaf could be inspected (provider delay too short?)"; }
+	kill -0 "$INSPECT_ASK" 2>/dev/null || fail "the retrieve run ended before its leaf could be inspected (provider delay too short?)"
 	sleep 0.25
 done
-[ -n "$LEAF_CTR" ] || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "no rag-retrieve compartment appeared to inspect"; }
+[ -n "$LEAF_CTR" ] || fail "no rag-retrieve compartment appeared to inspect"
 CID="${LEAF_CTR#agenthof-spawn-}"; CID="${CID%-rag-retrieve}"
 NETMODE="$(podman inspect "$LEAF_CTR" --format '{{.HostConfig.NetworkMode}}')"
-[ "$NETMODE" = none ] || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "the leaf's network mode is $NETMODE, not none"; }
+[ "$NETMODE" = none ] || fail "the leaf's network mode is $NETMODE, not none"
 INSP_IMG="$(podman inspect "$LEAF_CTR" --format '{{.ImageName}}')"
-printf '%s' "$INSP_IMG" | grep -q rag-retrieve || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "the leaf runs $INSP_IMG, not the rag-retrieve image"; }
-VOLUMES="$(podman inspect "$LEAF_CTR" --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{.Destination}}{{"\n"}}{{end}}{{end}}')"
-echo "$VOLUMES" | grep -qx "agenthof-spawn-$CID-work /work" || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "the leaf's own /work volume is not the only volume: $VOLUMES"; }
-[ "$(echo "$VOLUMES" | grep -c . || true)" = 1 ] || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "unexpected volumes on the leaf: $VOLUMES"; }
+printf '%s' "$INSP_IMG" | grep -q "localhost/rag-retrieve" || fail "the leaf runs $INSP_IMG, not the rag-retrieve image"
 MOUNTS="$(podman inspect "$LEAF_CTR" --format '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}}{{"\n"}}{{end}}')"
-echo "$MOUNTS" | grep -q "^bind $SPAWN_ROOT/$CID $SPAWN_ROOT/$CID$" || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "the leaf's socket dir is not mounted at its own path: $MOUNTS"; }
-[ "$(echo "$MOUNTS" | grep -c '^bind ' || true)" = 1 ] || { kill "$INSPECT_ASK" 2>/dev/null || true; fail "unexpected binds on the leaf: $MOUNTS"; }
-for forbidden in "$STORE_DIR" "$DRIVE_DIR" "$MEM_DIR" "$SOCK_DIR"; do
-	if echo "$MOUNTS" | grep -qF -- "$forbidden"; then kill "$INSPECT_ASK" 2>/dev/null || true; fail "the leaf mounts a forbidden host path ($forbidden): $MOUNTS"; fi
+# Exactly two mounts: this child's own /work volume and its own socket dir — nothing else.
+VOLUMES="$(printf '%s' "$MOUNTS" | awk '$1=="volume"')"
+NVOL="$(podman inspect "$LEAF_CTR" --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{.Destination}}{{"\n"}}{{end}}{{end}}')"
+echo "$NVOL" | grep -qx "agenthof-spawn-$CID-work /work" || fail "the leaf's own /work volume is not the only volume: $NVOL"
+[ "$(printf '%s\n' "$MOUNTS" | grep -c . || true)" = 2 ] || fail "the leaf has other than exactly two mounts: $MOUNTS"
+[ "$(printf '%s\n' "$VOLUMES" | grep -c . || true)" = 1 ] || fail "unexpected volumes on the leaf: $VOLUMES"
+echo "$MOUNTS" | grep -q "^bind $SPAWN_ROOT/$CID $SPAWN_ROOT/$CID$" || fail "the leaf's socket dir is not mounted at its own path: $MOUNTS"
+[ "$(echo "$MOUNTS" | grep -c '^bind ' || true)" = 1 ] || fail "unexpected binds on the leaf: $MOUNTS"
+for forbidden in "$STORE_DIR" "$DRIVE_DIR" "$MEM_DIR" "$SOCK_DIR" "$SUP_DIR" "$WORK"; do
+	if echo "$MOUNTS" | grep -qF -- "$forbidden"; then fail "the leaf mounts a forbidden host path ($forbidden): $MOUNTS"; fi
 done
-if podman inspect "$LEAF_CTR" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -Ei 'TOKEN|SECRET|BEARER|API_KEY|AGENTHOF_|MEMORY_' >/dev/null; then kill "$INSPECT_ASK" 2>/dev/null || true; fail "the leaf compartment carries credential-like environment"; fi
-wait "$INSPECT_ASK" || true
-echo "containment: the rag-retrieve leaf ran --network none, mounted only its own volume and socket dir (no store/bridge/root-socket paths), carried no credential env — ok"
+if podman inspect "$LEAF_CTR" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -Ei 'TOKEN|SECRET|BEARER|API_KEY|AGENTHOF_|MEMORY_' >/dev/null; then fail "the leaf compartment carries credential-like environment"; fi
+# The held ask must still complete successfully — a leaf that was contained but
+# then failed would make the inspection prove nothing about a working run.
+set +e; wait "$INSPECT_ASK"; IRC=$?; set -e
+[ "$IRC" = 0 ] || { tail -n 20 "$WORK/inspect-ask.err" >&2; fail "the inspected retrieve run exited $IRC"; }
+echo "containment: the rag-retrieve leaf ran --network none, mounted EXACTLY its own /work volume and socket dir (no store/bridge/root-socket/work paths), carried no credential env, and the run succeeded — ok"
 
 # ----------------------------------------------- retrieve with a date range
 # The extraction call returns a window spanning note-3 (2026-09-14) but not

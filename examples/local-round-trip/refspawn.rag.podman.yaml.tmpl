@@ -2,7 +2,7 @@
 # podman tier (scripts/local-round-trip.sh --rag fills the tokens). Same podman
 # shape as refspawn.podman.yaml.tmpl — each agent bound by OCI image DIGEST, no
 # deny_read / store_root / pid_dir / deny_config_read because a podman compartment
-# has no host access by construction — but the cast is the rag family (router-chat
+# mounts only its own work volume and socket dir — but the cast is the rag family (router-chat
 # the classifier plus the three rag agents), as in refspawn.rag.yaml.tmpl. The
 # notes dir is contained by ABSENCE here, not a deny_read rule: the compartment
 # never mounts it, so nothing can read it off the disk; the notes provider serves

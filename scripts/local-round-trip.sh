@@ -149,8 +149,8 @@ Linux)
 esac
 
 # --rag runs on both tiers. On Seatbelt the notes-dir containment is a load-bearing
-# deny_read rule (verified fail-closed below); on podman the compartment has no host
-# access by construction, so the notes dir is contained by absence (no mount) and
+# deny_read rule (verified fail-closed below); on podman the compartment mounts only
+# its own work volume and socket dir, so the notes dir is contained by absence and
 # refspawn carries no deny_read. A podman run needs the rag OCI images (hub v0.1.7+);
 # the image loop below fails closed with a remedy if a rag card carries no artifact.
 
@@ -158,7 +158,13 @@ esac
 if ! curl -sf "$OLLAMA_HOST_BASE/api/version" >/dev/null; then
 	die "Ollama is not reachable at $OLLAMA_HOST_BASE; start it (ollama serve) or set OLLAMA_HOST_BASE"
 fi
-curl -sf "$OLLAMA_HOST_BASE/api/tags" | grep -q "\"$MODEL\"" || die "the model $MODEL is not present at $OLLAMA_HOST_BASE; run: ollama pull $MODEL"
+# Capture the tag list once and match without a pipe (a large payload can SIGPIPE
+# a `| grep -q` under pipefail). --rag also needs the embedding model.
+OLLAMA_TAGS="$(curl -sf "$OLLAMA_HOST_BASE/api/tags" || true)"
+case "$OLLAMA_TAGS" in *"\"$MODEL\""*) ;; *) die "the model $MODEL is not present at $OLLAMA_HOST_BASE; run: ollama pull $MODEL" ;; esac
+if [ "$RAG" = 1 ]; then
+	case "$OLLAMA_TAGS" in *'"nomic-embed-text'*) ;; *) die "--rag needs the embedding model nomic-embed-text at $OLLAMA_HOST_BASE; run: ollama pull nomic-embed-text" ;; esac
+fi
 if curl -s -o /dev/null http://127.0.0.1:4000/; then
 	die "something already answers on 127.0.0.1:4000 (the LiteLLM port); stop it first"
 fi
@@ -466,6 +472,12 @@ setup)
 	echo "CTL_DIR=$CTL_DIR"
 	echo "WORK=$WORK"
 	echo "AGENTHOF_GATEWAY_KEY=$AGENTHOF_GATEWAY_KEY"
+	# Under --rag the tool doors (drive, memory) resolve these bearers in the
+	# caller's process, so a client ask against this handoff must export them too.
+	if [ "$RAG" = 1 ]; then
+		echo "MEMORY_TOKEN=$MEMORY_TOKEN"
+		echo "DRIVE_BRIDGE_BEARER=$DRIVE_BRIDGE_BEARER"
+	fi
 	echo "TIER=$TIER"
 	echo "READY=1"
 	# Hold the supervisor and LiteLLM up until the caller signals us.

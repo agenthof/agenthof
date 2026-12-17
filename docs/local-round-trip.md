@@ -91,11 +91,16 @@ tiers enforce that differently. On **Seatbelt** (macOS), whose baseline allows
 host-wide reads, the runner **refuses to start** unless the notes directory is
 denied to every compartment (in refspawn's `deny_read`) and is outside the store
 and spawn roots; an operator who points `--notes-dir` somewhere unsafe gets an
-error, not a silent hole. On **podman** (Linux), a compartment has no host access
-by construction — it mounts only its own work volume and socket dir — so the notes
-directory is contained by absence, with no `deny_read` to set (the real-container
-e2e asserts this from the running compartment). The podman tier needs the rag OCI
-images (hub `v0.1.7`+).
+error, not a silent hole. On **podman** (Linux), a compartment mounts only its own
+work volume and socket dir, so the notes directory is contained by absence, with no
+`deny_read` to set (the real-container e2e asserts the mount set from the running
+compartment). The podman tier needs the rag OCI images (hub `v0.1.7`+).
+
+On both tiers the containment is of the *agent*, not the tool tier: the refbridge
+and the memory/notes MCP servers run as ordinary host processes, and the Qdrant
+store (when used) listens unauthenticated on host loopback. The agent reaches them
+only through the governed door; a process already on the host is not confined by
+this round trip.
 
 ## What the runner does
 
@@ -115,7 +120,8 @@ In order:
    throwaway work directory, and starts the supervisor with the chosen tier and
    its artifact binding (hash-bound binaries under Seatbelt with the installed
    configuration and control root denied to every compartment; digest-bound
-   images under podman, where a compartment has no host access by construction).
+   images under podman, where a compartment mounts only its own work volume and
+   socket dir).
 4. **Applies** the base configuration, **enrolls** both hub agents from their
    signed cards exactly as published, allows the orchestrator to spawn them,
    and applies again.

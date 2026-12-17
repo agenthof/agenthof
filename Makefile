@@ -266,7 +266,7 @@ endif
 acceptance-rag-podman:
 ifeq ($(UNAME_S),Linux)
 	@command -v podman >/dev/null || { echo "make acceptance-rag-podman: podman is not installed (rootless podman 4.9.3 is required)"; exit 1; }
-	HUB_DIR=$(HUB_DIR) KEEP=$(KEEP) scripts/e2e-rag-podman.sh
+	RAG_PODMAN_REQUIRE=1 HUB_DIR=$(HUB_DIR) KEEP=$(KEEP) scripts/e2e-rag-podman.sh
 else ifeq ($(UNAME_S),Darwin)
 	deploy/lima/lima.sh up
 	deploy/lima/lima.sh e2e rag
