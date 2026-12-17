@@ -128,7 +128,7 @@ class MakefileTest(unittest.TestCase):
     def test_rag_podman_darwin_boots_lima_then_runs_rag(self):
         res = make_n("acceptance-rag-podman", "UNAME_S=Darwin")
         self.assertEqual(res.returncode, 0, res.stderr)
-        lines = [l.strip() for l in res.stdout.splitlines() if l.strip()]
+        lines = [l.strip() for l in res.stdout.splitlines() if l.strip() and not l.startswith("make:")]
         self.assertEqual(lines, ["deploy/lima/lima.sh up", "deploy/lima/lima.sh e2e rag"])
 
     def test_rag_podman_linux_runs_the_script_natively_behind_a_podman_guard(self):
