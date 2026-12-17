@@ -136,9 +136,12 @@ In order:
    agent from the menu, the answerer runs as a governed child, and you get the
    answer and the receipt.
 6. **Stops** the processes and the LiteLLM container and removes the work
-   directory. On Linux the agent images it built stay in your local podman store
-   (remove them with `podman image rm localhost/generic-chat localhost/router-chat`,
-   and under `--rag` also `localhost/rag-gnotes-ingest localhost/rag-retrieve localhost/rag-research`).
+   directory. On Linux the agent images stay in your local podman store — built
+   as `localhost/<agent>` or, under `--pull`, fetched as
+   `ghcr.io/agenthof/<agent>`. Remove them with `podman image rm`, e.g.
+   `podman image rm localhost/generic-chat localhost/router-chat` (and under
+   `--rag` the three `localhost/rag-*`), or the `ghcr.io/agenthof/*` images if
+   you pulled them.
 
 Two options change the shape of a run:
 

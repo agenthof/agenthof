@@ -19,6 +19,10 @@
 #                                                  KEY=VALUE handoff lines on
 #                                                  stdout, then hold the
 #                                                  processes up until signalled
+#   --rag                                          add the grounded-RAG agents
+#   --pull                                         podman tier: pull agent images
+#                                                  from the registry by digest
+#                                                  instead of building them
 #   --keep                                         leave the work directory
 # Processes and the LiteLLM container are always stopped on exit; --keep only
 # preserves the work directory.
@@ -133,9 +137,12 @@ Linux)
 	TIER=podman
 	command -v podman >/dev/null 2>&1 || die "rootless podman is required on Linux (the podman tier)"
 	PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
-	[ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it"
+	# The exact-builder pin and build-image.sh matter only when BUILDING the
+	# agent images; --pull fetches prebuilt ones, so any podman that can pull
+	# and run them is fine.
+	[ "$PULL" = 1 ] || [ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it, or use --pull to fetch prebuilt images"
 	command -v podman-compose >/dev/null 2>&1 || die "podman-compose is required on Linux (runs LiteLLM)"
-	[ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later for the chat agents; v0.1.7 or later for the rag agents under --rag)"
+	[ "$PULL" = 1 ] || [ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later for the chat agents; v0.1.7 or later for the rag agents under --rag), or use --pull"
 	if [ "$(uname -m)" != x86_64 ] && ! amd64_emulation_enabled; then
 		die "the agents are linux/amd64 images; this host is $(uname -m) with no enabled amd64 binfmt handler (install qemu-user-static, or enable Rosetta, to run them under emulation)"
 	fi
@@ -198,9 +205,9 @@ CTL_DIR="$WORK/control"
 PROJECT="lrt-$(basename "$WORK" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
 PIDS=()
 COMPOSE_UP=0
-GC_IMAGE_REF=""   # set by the Linux build path; empty tokens are harmless to the Seatbelt template
+GC_IMAGE_REF=""   # set by the Linux podman tier (built or pulled); empty tokens are harmless to the Seatbelt template
 RC_IMAGE_REF=""
-RGI_IMAGE_REF=""  # set by the Linux --rag build path; empty tokens are harmless to templates that omit them
+RGI_IMAGE_REF=""  # set by the Linux --rag podman tier (built or pulled); empty tokens are harmless to templates that omit them
 RRT_IMAGE_REF=""
 RRS_IMAGE_REF=""
 DRIVE_SOCK=""     # set by --rag; empty tokens are harmless to the generic template
@@ -336,7 +343,9 @@ seatbelt)
 	done
 	;;
 podman)
-	# Each agent is an OCI image; its digest must reproduce the card's artifact.
+	# Each agent is an OCI image: with --pull it is fetched from the registry by
+	# the card's pinned digest; otherwise it is built and its digest must
+	# reproduce the card's artifact.
 	# refspawn runs --pull=never, so the refexec image must be present locally too.
 	podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || fail "could not obtain the refexec image $EXEC_IMAGE"
 	for a in $AGENTS; do
@@ -344,9 +353,18 @@ podman)
 			# Pull the published image by digest (the operator-side fetch). The
 			# confiner verifies at launch that the pulled image's digest set
 			# contains the card's consented digest, so a wrong image is refused.
-			REF="$(card_registry "$a")"
+			REF="$(card_registry "$a")" || fail "could not read $a's card"
 			[ -n "$REF" ] || fail "$a's card has no registry (pull) form; --pull needs a hub at v0.1.8 or later"
-			podman pull "$REF" >/dev/null 2>&1 || fail "could not pull $a image $REF; is the ghcr package public? (github.com/orgs/agenthof/packages)"
+			# Shape-check before the ref reaches `podman` and `sed` (fill): it must
+			# be this agent's own digest-pinned ghcr reference, nothing else.
+			case "$REF" in
+			ghcr.io/agenthof/"$a"@sha256:*) ;;
+			*) fail "$a's card names an unexpected registry ref: $REF" ;;
+			esac
+			if ! podman pull "$REF" >"$WORK/pull-$a.err" 2>&1; then
+				tail -n 3 "$WORK/pull-$a.err" >&2 2>/dev/null || true
+				fail "could not pull $a image $REF (if it is 'unauthorized', the ghcr package is private: make it public at github.com/orgs/agenthof/packages)"
+			fi
 		else
 			REF="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
 			WANT="$(card_artifact "$a")"
