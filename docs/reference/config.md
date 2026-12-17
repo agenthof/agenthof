@@ -39,7 +39,7 @@ not present in `examples/config/` — they exist to show a rule from
 | Endpoint | `endpoint` | string | yes (omitted on spawn-only agents) | — |
 | Exec | `exec` | object | no | none |
 | MaySpawn | `may_spawn` | list of `{role, workflow}` objects | no | none (the agent spawns nothing) |
-| Provenance | `provenance` | object (`image`, `program`, `builds`, `card_sha256`, `card_version`) | no | none (not an enrolled agent) |
+| Provenance | `provenance` | object (`image`, `registry`, `program`, `builds`, `card_sha256`, `card_version`) | no | none (not an enrolled agent) |
 
 `provenance` records where an enrolled third-party agent came from. It carries
 at least one well-formed artifact form: `image`, a digest-pinned image
@@ -47,7 +47,12 @@ reference (`name@sha256:...`), and/or a host program, `program` (its
 identifier) plus `builds`, a list of entries with `os`, `arch`, and `sha256`, where
 `sha256` is `sha256:` followed by 64 lowercase hex characters. `apply` refuses
 a `provenance` with no well-formed form (`bad-provenance`), such as an empty
-block or a tag-only `image`. `card_sha256` is
+block or a tag-only `image`. `registry` is an optional second digest-pinned
+image reference (for example `ghcr.io/agenthof/<name>@sha256:...`): the same
+image content in a registry's serialization, so an image *pulled* from that
+registry is admitted as well as one *built* locally. It must itself be
+digest-pinned and requires the build `image` form beside it (`apply` refuses a
+tag-only or a lone `registry` with `bad-provenance`). `card_sha256` is
 the SHA-256 of the card's canonical body with its `signatures` removed (not of the card file, so `sha256sum` will not match it), and `card_version` is the version
 the card declares. An agent that carries a `provenance` block is spawn-only:
 it runs only as a spawned child, never as a root run (a root run of a

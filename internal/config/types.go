@@ -69,11 +69,12 @@ func (a AgentDef) HoldsReadWriteToolGrant() bool {
 // artifact is a digest-pinned container image, a host program bound by content
 // hash, or both; at least one well-formed form is required (see HasWellFormedForm).
 type Provenance struct {
-	Image       string      `yaml:"image,omitempty"`   // optional: digest-pinned image reference (name@sha256:...)
-	Program     string      `yaml:"program,omitempty"` // optional: host-program identifier; goes with Builds
-	Builds      []HostBuild `yaml:"builds,omitempty"`  // host-program builds, one per {os, arch}, each bound by content hash
-	CardSHA256  string      `yaml:"card_sha256"`       // SHA-256 of the JCS-canonical card body with its signatures removed (not of the card file; sha256sum will not match)
-	CardVersion string      `yaml:"card_version"`      // the card's declared version
+	Image       string      `yaml:"image,omitempty"`    // optional: digest-pinned BUILD image reference (name@sha256:...), the locally-built form
+	Registry    string      `yaml:"registry,omitempty"` // optional: digest-pinned REGISTRY image reference (e.g. ghcr.io/agenthof/<name>@sha256:...), the pulled form; requires Image
+	Program     string      `yaml:"program,omitempty"`  // optional: host-program identifier; goes with Builds
+	Builds      []HostBuild `yaml:"builds,omitempty"`   // host-program builds, one per {os, arch}, each bound by content hash
+	CardSHA256  string      `yaml:"card_sha256"`        // SHA-256 of the JCS-canonical card body with its signatures removed (not of the card file; sha256sum will not match)
+	CardVersion string      `yaml:"card_version"`       // the card's declared version
 }
 
 // HostBuild is one build of a host program: the executable content hash
@@ -112,6 +113,19 @@ func (p Provenance) ImageDigest() string {
 		return ""
 	}
 	_, digest, _ := strings.Cut(p.Image, "@")
+	return digest
+}
+
+// RegistryDigest returns the "sha256:<hex>" digest of the digest-pinned
+// registry image form, or "" when there is none (no registry ref, or one not
+// digest-pinned). The registry form is the same content as the build Image in
+// the registry's serialization: a pulled image carries this digest in its
+// digest set, while a locally-built image carries ImageDigest().
+func (p Provenance) RegistryDigest() string {
+	if !isDigestPinned(p.Registry) {
+		return ""
+	}
+	_, digest, _ := strings.Cut(p.Registry, "@")
 	return digest
 }
 
