@@ -158,6 +158,52 @@ func TestExtensionRequiresAnArtifactForm(t *testing.T) {
 	}
 }
 
+func twoExtCard(agentParams, distParams string) string {
+	return `{"capabilities":{"extensions":[` +
+		`{"uri":"https://agenthof.dev/ext/agent/v1","params":` + agentParams + `},` +
+		`{"uri":"https://agenthof.dev/ext/distribution/v1","params":` + distParams + `}]}}`
+}
+
+func TestDistributionExtension(t *testing.T) {
+	reg := "ghcr.io/agenthof/x@sha256:" + strings.Repeat("a", 64)
+	agent := `{"artifact":"localhost/x@sha256:` + strings.Repeat("b", 64) + `","interface":"a2a"}`
+	parse := func(in string) *Card {
+		c, err := Parse([]byte(in))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return c
+	}
+
+	// present + valid: Distribution returns it, and the agent extension still parses.
+	c := parse(twoExtCard(agent, `{"registry":"`+reg+`"}`))
+	d, ok, err := c.Distribution()
+	if err != nil || !ok || d.Registry != reg {
+		t.Fatalf("present: ok=%v err=%v reg=%q", ok, err, d.Registry)
+	}
+	if _, err := c.Extension(); err != nil {
+		t.Fatalf("agent extension must still parse alongside the distribution one: %v", err)
+	}
+
+	// absent (a pre-extension/v0.1.7 card): (zero, false, nil), NOT an error.
+	if d, ok, err := parse(extCard(agent)).Distribution(); ok || err != nil || d.Registry != "" {
+		t.Fatalf("absent: ok=%v err=%v reg=%q", ok, err, d.Registry)
+	}
+
+	// malformed registry ref (tag, not digest-pinned): error.
+	if _, _, err := parse(twoExtCard(agent, `{"registry":"ghcr.io/agenthof/x:latest"}`)).Distribution(); err == nil {
+		t.Fatalf("malformed registry ref must error")
+	}
+
+	// two distribution extensions: error.
+	dup := `{"capabilities":{"extensions":[` +
+		`{"uri":"https://agenthof.dev/ext/distribution/v1","params":{"registry":"` + reg + `"}},` +
+		`{"uri":"https://agenthof.dev/ext/distribution/v1","params":{"registry":"` + reg + `"}}]}}`
+	if _, _, err := parse(dup).Distribution(); err == nil {
+		t.Fatalf("two distribution extensions must error")
+	}
+}
+
 func TestExtensionRejectsMalformedHostProgram(t *testing.T) {
 	build := func(h string) string {
 		return `{"host-program":{"program":"p","builds":[{"os":"darwin","arch":"arm64","sha256":"` + h + `"}]}}`

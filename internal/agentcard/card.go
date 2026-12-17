@@ -20,6 +20,12 @@ import (
 // capabilities.extensions list.
 const ExtensionURI = "https://agenthof.dev/ext/agent/v1"
 
+// DistributionExtensionURI identifies the OPTIONAL Agenthof distribution
+// extension: where a signed card's image can be pulled from, by digest. It is
+// a separate extension so a card that carries it still enrolls on an engine
+// that predates it (an old engine ignores an unknown extension URI).
+const DistributionExtensionURI = "https://agenthof.dev/ext/distribution/v1"
+
 // MaxCardBytes caps the size of a card Parse will accept.
 const MaxCardBytes = 256 << 10
 
@@ -203,6 +209,50 @@ func (c *Card) Extension() (AgenthofExt, error) {
 		return AgenthofExt{}, errors.New("agenthof extension needs at least one artifact form (artifact or host-program)")
 	}
 	return ext, nil
+}
+
+// DistributionExt is the params of the distribution extension: the registry
+// image reference (digest-pinned) — the same image content as the build
+// artifact, in a registry's serialization, so a PULLED image is admitted as
+// well as a locally-built one.
+type DistributionExt struct {
+	Registry string `json:"registry"`
+}
+
+// Distribution returns the card's distribution extension if present. The bool
+// is false with a nil error when the card carries none — a card predating the
+// extension still enrolls on the build artifact. It errors when more than one
+// is present or the registry ref is not digest-pinned.
+func (c *Card) Distribution() (DistributionExt, bool, error) {
+	var found *Extension
+	for i := range c.Capabilities.Extensions {
+		if c.Capabilities.Extensions[i].URI != DistributionExtensionURI {
+			continue
+		}
+		if found != nil {
+			return DistributionExt{}, false, fmt.Errorf("agent card has more than one %s extension", DistributionExtensionURI)
+		}
+		found = &c.Capabilities.Extensions[i]
+	}
+	if found == nil {
+		return DistributionExt{}, false, nil
+	}
+	var ext DistributionExt
+	dec := json.NewDecoder(bytes.NewReader(found.Params))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ext); err != nil {
+		return DistributionExt{}, false, fmt.Errorf("parse distribution extension params: %w", err)
+	}
+	if !validDigestPinnedRef(ext.Registry) {
+		return DistributionExt{}, false, errors.New("distribution extension: registry must be a digest-pinned image ref (name@sha256:<64 lowercase hex>)")
+	}
+	return ext, true, nil
+}
+
+// validDigestPinnedRef reports whether ref is "name@sha256:<64 lowercase hex>".
+func validDigestPinnedRef(ref string) bool {
+	name, digest, ok := strings.Cut(ref, "@")
+	return ok && name != "" && validSHA256(digest)
 }
 
 // rejectDuplicateKeys walks the token stream and errors on a repeated key in
