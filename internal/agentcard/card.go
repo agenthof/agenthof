@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/agenthof/agenthof/internal/config"
@@ -19,6 +20,12 @@ import (
 // ExtensionURI identifies the Agenthof extension in a card's
 // capabilities.extensions list.
 const ExtensionURI = "https://agenthof.dev/ext/agent/v1"
+
+// DistributionExtensionURI identifies the OPTIONAL Agenthof distribution
+// extension: where a signed card's image can be pulled from, by digest. It is
+// a separate extension so a card that carries it still enrolls on an engine
+// that predates it (an old engine ignores an unknown extension URI).
+const DistributionExtensionURI = "https://agenthof.dev/ext/distribution/v1"
 
 // MaxCardBytes caps the size of a card Parse will accept.
 const MaxCardBytes = 256 << 10
@@ -203,6 +210,61 @@ func (c *Card) Extension() (AgenthofExt, error) {
 		return AgenthofExt{}, errors.New("agenthof extension needs at least one artifact form (artifact or host-program)")
 	}
 	return ext, nil
+}
+
+// DistributionExt is the params of the distribution extension: the registry
+// image reference (digest-pinned) — the same image content as the build
+// artifact, in a registry's serialization, so a PULLED image is admitted as
+// well as a locally-built one.
+type DistributionExt struct {
+	Registry string `json:"registry"`
+}
+
+// Distribution returns the card's distribution extension if present. The bool
+// is false with a nil error when the card carries none — a card predating the
+// extension still enrolls on the build artifact. It errors when more than one
+// is present or the registry ref is not digest-pinned.
+func (c *Card) Distribution() (DistributionExt, bool, error) {
+	var found *Extension
+	for i := range c.Capabilities.Extensions {
+		if c.Capabilities.Extensions[i].URI != DistributionExtensionURI {
+			continue
+		}
+		if found != nil {
+			return DistributionExt{}, false, fmt.Errorf("agent card has more than one %s extension", DistributionExtensionURI)
+		}
+		found = &c.Capabilities.Extensions[i]
+	}
+	if found == nil {
+		return DistributionExt{}, false, nil
+	}
+	var ext DistributionExt
+	dec := json.NewDecoder(bytes.NewReader(found.Params))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ext); err != nil {
+		return DistributionExt{}, false, fmt.Errorf("parse distribution extension params: %w", err)
+	}
+	if !validDigestPinnedRef(ext.Registry) {
+		return DistributionExt{}, false, errors.New("distribution extension: registry must be a digest-pinned image ref (name@sha256:<64 lowercase hex>)")
+	}
+	return ext, true, nil
+}
+
+// maxArtifactRefLen bounds a card's image reference. It matches the enroll
+// record's cap (control.MaxEnrollArtifactLen = 2048); a ref over it would be
+// refused when the enrollment is recorded, so it is refused here first.
+const maxArtifactRefLen = 2048
+
+// digestPinnedRefRE is a pinned image reference, "<ref>@sha256:<64 hex>", with
+// no whitespace or control characters — the same grammar the engine's enroll
+// holds the build artifact to. It bounds what reaches the operator's consent
+// screen, the agent config, and the ledger.
+var digestPinnedRefRE = regexp.MustCompile(`^[A-Za-z0-9._:/+-]+@sha256:[0-9a-f]{64}$`)
+
+// validDigestPinnedRef reports whether ref is a well-formed, length-bounded
+// pinned image reference "name@sha256:<64 lowercase hex>".
+func validDigestPinnedRef(ref string) bool {
+	return len(ref) <= maxArtifactRefLen && digestPinnedRefRE.MatchString(ref)
 }
 
 // rejectDuplicateKeys walks the token stream and errors on a repeated key in

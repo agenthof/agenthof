@@ -147,6 +147,18 @@ func Validate(cfg config.Config) []ValidationError {
 				add(a.SourceFile, a.Name, "bad-provenance",
 					"provenance must carry a well-formed artifact: a digest-pinned image (name@sha256:<64 hex>) or a host program with an id and at least one build {os, arch, sha256:<64 hex>}")
 			}
+			// The registry image form (the pulled digest) is additive: it is the
+			// same content as the build image in the registry's serialization, so
+			// it must itself be digest-pinned and must accompany the build image.
+			if a.Provenance.Registry != "" {
+				if a.Provenance.RegistryDigest() == "" {
+					add(a.SourceFile, a.Name, "bad-provenance",
+						"the registry image ref must be digest-pinned (name@sha256:<64 hex>)")
+				} else if a.Provenance.ImageDigest() == "" {
+					add(a.SourceFile, a.Name, "bad-provenance",
+						"a registry image ref requires the build image form (image: name@sha256:<64 hex>)")
+				}
+			}
 			if a.Endpoint != "" {
 				add(a.SourceFile, a.Name, "spawn-only-endpoint",
 					"a spawn-only agent (one with provenance) runs only as a spawned child and must not declare an endpoint")

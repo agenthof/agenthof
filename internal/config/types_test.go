@@ -695,3 +695,17 @@ func TestGatewayConfigRejectsDefaultsKey(t *testing.T) {
 		t.Fatalf("gateway = %+v", gw)
 	}
 }
+
+func TestProvenanceRegistryDigest(t *testing.T) {
+	d := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct{ name, ref, want string }{
+		{"valid ghcr ref", "ghcr.io/agenthof/x@" + d, d},
+		{"empty", "", ""},
+		{"tag, not digest-pinned", "ghcr.io/agenthof/x:latest", ""},
+		{"malformed digest", "ghcr.io/agenthof/x@sha256:zz", ""},
+	} {
+		if got := (Provenance{Registry: tc.ref}).RegistryDigest(); got != tc.want {
+			t.Errorf("%s: RegistryDigest(%q) = %q, want %q", tc.name, tc.ref, got, tc.want)
+		}
+	}
+}

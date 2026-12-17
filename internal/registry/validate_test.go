@@ -1004,6 +1004,40 @@ func TestValidateSpawnOnly(t *testing.T) {
 	}
 }
 
+func TestValidateRegistryProvenance(t *testing.T) {
+	build := "localhost/a@sha256:" + strings.Repeat("a", 64)
+	reg := "ghcr.io/agenthof/a@sha256:" + strings.Repeat("b", 64)
+	hostBuild := config.HostBuild{OS: "linux", Arch: "amd64", SHA256: "sha256:" + strings.Repeat("c", 64)}
+	run := func(p *config.Provenance) map[string]int {
+		cfg := baseCfg()
+		cfg.Agents[0].Provenance = p
+		cfg.Agents[0].Endpoint = ""
+		return codes(Validate(cfg))
+	}
+	card := func(p *config.Provenance) *config.Provenance {
+		p.CardSHA256 = strings.Repeat("d", 64)
+		p.CardVersion = "1"
+		return p
+	}
+
+	// build + valid registry ref: valid (dual-pin).
+	if c := run(card(&config.Provenance{Image: build, Registry: reg})); len(c) != 0 {
+		t.Fatalf("build+registry both digest-pinned must be valid: %v", c)
+	}
+	// malformed registry ref beside a valid build image: exactly one bad-provenance.
+	if c := run(card(&config.Provenance{Image: build, Registry: "ghcr.io/agenthof/a:latest"})); c["bad-provenance"] != 1 {
+		t.Fatalf("malformed registry ref must be exactly one bad-provenance: %v", c)
+	}
+	// a registry ref with a host-program form but NO build image: registry requires the image form.
+	if c := run(card(&config.Provenance{Registry: reg, Program: "a", Builds: []config.HostBuild{hostBuild}})); c["bad-provenance"] != 1 {
+		t.Fatalf("registry ref without a build image must be exactly one bad-provenance: %v", c)
+	}
+	// no registry (a v0.1.7 enrollment): unchanged, valid.
+	if c := run(card(&config.Provenance{Image: build})); len(c) != 0 {
+		t.Fatalf("no-registry provenance must stay valid: %v", c)
+	}
+}
+
 func TestGroundingRejectsUnknown(t *testing.T) {
 	for _, g := range []string{"", "generated", "grounded", "mixed"} {
 		cfg := baseCfg()

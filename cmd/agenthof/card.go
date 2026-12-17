@@ -197,6 +197,12 @@ func cmdCardSign(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "card sign: %v\n", err)
 		return 1
 	}
+	// Validate the optional distribution extension too, so a curator cannot
+	// sign a card that every enrolling engine will then refuse.
+	if _, _, err := card.Distribution(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "card sign: %v\n", err)
+		return 1
+	}
 	keyPEM, err := os.ReadFile(*keyFile)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "card sign: %v\n", err)

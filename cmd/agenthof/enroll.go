@@ -502,6 +502,13 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	if ext.Interface != enrollInterface {
 		return enrollRefusal(stderr, "the card's interface %q is not supported; want %q", origin.Clean(ext.Interface), enrollInterface)
 	}
+	// The distribution extension (optional) names where the image can be
+	// pulled from, by digest; a card without it still enrolls on the build
+	// artifact. Distribution validates the ref is digest-pinned.
+	dist, hasDist, err := card.Distribution()
+	if err != nil {
+		return enrollRefusal(stderr, "%s", origin.Clean(err.Error()))
+	}
 	// Each artifact form present is judged on its own; the card parse has
 	// already refused a card naming neither. The host-program form's shape is
 	// checked there and again when the event is recorded.
@@ -546,6 +553,9 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	// The files, marshaled once: the bytes disclosed are the bytes written.
 	def.Provenance.CardSHA256 = digest
 	def.Provenance.CardVersion = card.Version
+	// "" when the card has no distribution extension; registry.Build (below)
+	// enforces that a registry ref requires the build image.
+	def.Provenance.Registry = dist.Registry
 	files, err := enrollFiles(*name, def, owner.AllowedGroups, card.Description)
 	if err != nil {
 		return enrollRefusal(stderr, "%v", err)
@@ -575,6 +585,7 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	payload := &control.Enroll{
 		CardSHA256: digest,
 		Artifact:   ext.Artifact,
+		Registry:   dist.Registry, // "" when absent; omitempty on the wire
 		Requested:  requested,
 		SignerKID:  kid,
 	}
@@ -591,6 +602,9 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "signed by:   %s\n", origin.Clean(kid))
 	if ext.Artifact != "" {
 		_, _ = fmt.Fprintf(stdout, "artifact:    %s (recorded; enforced at launch: the confiner binds it and the gateway refuses a mismatch)\n", ext.Artifact)
+	}
+	if hasDist {
+		_, _ = fmt.Fprintf(stdout, "registry:    %s (the pull form; the card also names this registry digest, so an image carrying either digest is consented at launch)\n", origin.Clean(dist.Registry))
 	}
 	if hp := ext.HostProgram; hp != nil {
 		_, _ = fmt.Fprintf(stdout, "program:     %s (a logical id, not a path; recorded; enforced at launch: the confiner binds its hash and the gateway refuses a mismatch)\n", origin.Clean(hp.Program))
@@ -662,7 +676,11 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "  1. in the trusted orchestrator's agent file, add:\n       may_spawn:\n         - role: %q\n           workflow: %q\n", *name, *name)
 	_, _ = fmt.Fprintf(stdout, "  2. in the spawn supervisor's config, add under images: (one entry per isolation tier you run)\n")
 	if ext.Artifact != "" {
-		_, _ = fmt.Fprintf(stdout, "       podman (a digest-pinned image reference):\n         %q: %q\n", *name, ext.Artifact)
+		if hasDist {
+			_, _ = fmt.Fprintf(stdout, "       podman (use the one matching how you obtained the image):\n       if you built it from source:\n         %q: %q\n       if you pulled it from the registry:\n         %q: %q\n", *name, ext.Artifact, *name, dist.Registry)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "       podman (a digest-pinned image reference):\n         %q: %q\n", *name, ext.Artifact)
+		}
 	}
 	if hp := ext.HostProgram; hp != nil {
 		_, _ = fmt.Fprintf(stdout, "       seatbelt (program %q: map it to your local path to the executable; its sha256 must be one of):\n", origin.Clean(hp.Program))

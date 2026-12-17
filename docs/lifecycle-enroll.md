@@ -51,7 +51,11 @@ format), carrying an **Agenthof extension** that declares what the agent is
 and what it needs: the artifact to run — an OCI image reference pinned by
 digest (`ref@sha256:…`), a **host program** (a program id plus the content
 hashes of its per-platform builds), or both — the interface it speaks (`a2a`), and the
-capabilities it **requests** — tools, a model, an embedding model, and exec commands. The card is
+capabilities it **requests** — tools, a model, an embedding model, and exec commands. A card may
+also carry a separate, signed **distribution extension** naming where its image can be *pulled*
+from, by digest (`registry`, for example `ghcr.io/…@sha256:…`), recorded alongside the build
+artifact in [`provenance`](reference/config.md) so an operator can pull the image instead of
+building it; the run admits an image carrying either digest. The card is
 **signed** (a detached JWS over its canonical bytes). You get it from a
 **card source** you curate: a local file, or an `https` URL. A card is a
 **request, never a grant** — nothing in it grants the agent anything; a human

@@ -109,23 +109,25 @@ func TestCardSignRefusesBadInput(t *testing.T) {
 	}
 	noExt := write("noext.json", `{"name":"x","version":"1","capabilities":{"extensions":[]}}`)
 	dupExt := strings.Replace(goodCardJSON, `"extensions":[`, `"extensions":[{"uri":"https://agenthof.dev/ext/agent/v1","params":{"artifact":"a@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","interface":"a2a"}},`, 1)
+	distBad := strings.Replace(goodCardJSON, `"a2a"}}]}}`, `"a2a"}},{"uri":"https://agenthof.dev/ext/distribution/v1","params":{"registry":"ghcr.io/x:latest"}}]}}`, 1)
 	short := write("short.key", "not a key")
 	type refusal struct {
 		args   []string
 		stderr string
 	}
 	cases := map[string]refusal{
-		"malformed":     {[]string{"--key", key, "--kid", kid, write("bad.json", `{not json`)}, "card sign"},
-		"no extension":  {[]string{"--key", key, "--kid", kid, noExt}, "no https://agenthof.dev/ext/agent/v1 extension"},
-		"two ext":       {[]string{"--key", key, "--kid", kid, write("dup.json", dupExt)}, "card sign"},
-		"bad key":       {[]string{"--key", short, "--kid", kid, write("c1.json", goodCardJSON)}, "short.key"},
-		"missing key":   {[]string{"--key", filepath.Join(dir, "none.key"), "--kid", kid, write("c2.json", goodCardJSON)}, "none.key"},
-		"long kid":      {[]string{"--key", key, "--kid", strings.Repeat("k", 129), write("c3.json", goodCardJSON)}, "printable ASCII"},
-		"kid space":     {[]string{"--key", key, "--kid", "a b", write("c5.json", goodCardJSON)}, "printable ASCII"},
-		"kid newline":   {[]string{"--key", key, "--kid", "a\nb", write("c6.json", goodCardJSON)}, "printable ASCII"},
-		"kid non-ASCII": {[]string{"--key", key, "--kid", "k\u00e9y", write("c7.json", goodCardJSON)}, "printable ASCII"},
-		"missing card":  {[]string{"--key", key, "--kid", kid, filepath.Join(dir, "absent.json")}, "absent.json"},
-		"dup keys":      {[]string{"--key", key, "--kid", kid, write("c8.json", `{"name":"a","name":"b"}`)}, "card sign"},
+		"malformed":        {[]string{"--key", key, "--kid", kid, write("bad.json", `{not json`)}, "card sign"},
+		"no extension":     {[]string{"--key", key, "--kid", kid, noExt}, "no https://agenthof.dev/ext/agent/v1 extension"},
+		"two ext":          {[]string{"--key", key, "--kid", kid, write("dup.json", dupExt)}, "card sign"},
+		"bad distribution": {[]string{"--key", key, "--kid", kid, write("distbad.json", distBad)}, "distribution extension"},
+		"bad key":          {[]string{"--key", short, "--kid", kid, write("c1.json", goodCardJSON)}, "short.key"},
+		"missing key":      {[]string{"--key", filepath.Join(dir, "none.key"), "--kid", kid, write("c2.json", goodCardJSON)}, "none.key"},
+		"long kid":         {[]string{"--key", key, "--kid", strings.Repeat("k", 129), write("c3.json", goodCardJSON)}, "printable ASCII"},
+		"kid space":        {[]string{"--key", key, "--kid", "a b", write("c5.json", goodCardJSON)}, "printable ASCII"},
+		"kid newline":      {[]string{"--key", key, "--kid", "a\nb", write("c6.json", goodCardJSON)}, "printable ASCII"},
+		"kid non-ASCII":    {[]string{"--key", key, "--kid", "k\u00e9y", write("c7.json", goodCardJSON)}, "printable ASCII"},
+		"missing card":     {[]string{"--key", key, "--kid", kid, filepath.Join(dir, "absent.json")}, "absent.json"},
+		"dup keys":         {[]string{"--key", key, "--kid", kid, write("c8.json", `{"name":"a","name":"b"}`)}, "card sign"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
