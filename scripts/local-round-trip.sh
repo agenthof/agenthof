@@ -133,7 +133,7 @@ Linux)
 	PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
 	[ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it"
 	command -v podman-compose >/dev/null 2>&1 || die "podman-compose is required on Linux (runs LiteLLM)"
-	[ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later)"
+	[ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later for the chat agents; v0.1.7 or later for the rag agents under --rag)"
 	if [ "$(uname -m)" != x86_64 ] && ! amd64_emulation_enabled; then
 		die "the agents are linux/amd64 images; this host is $(uname -m) with no enabled amd64 binfmt handler (install qemu-user-static, or enable Rosetta, to run them under emulation)"
 	fi
@@ -148,12 +148,11 @@ Linux)
 	;;
 esac
 
-# --rag is Seatbelt-only for now: the rag agents have no OCI images until the
-# Slice-3 hub release, and the podman tier rejects deny_read (the notes-dir
-# containment convention is a Seatbelt key).
-if [ "$RAG" = 1 ] && [ "$TIER" != seatbelt ]; then
-	die "--rag is Seatbelt-only for now (no rag OCI images yet; the podman tier cannot apply the notes-dir deny_read); run it on macOS"
-fi
+# --rag runs on both tiers. On Seatbelt the notes-dir containment is a load-bearing
+# deny_read rule (verified fail-closed below); on podman the compartment has no host
+# access by construction, so the notes dir is contained by absence (no mount) and
+# refspawn carries no deny_read. A podman run needs the rag OCI images (hub v0.1.7+);
+# the image loop below fails closed with a remedy if a rag card carries no artifact.
 
 # --- model reachability (host side) + the LiteLLM port, now that the tier is known.
 if ! curl -sf "$OLLAMA_HOST_BASE/api/version" >/dev/null; then
@@ -188,6 +187,9 @@ PIDS=()
 COMPOSE_UP=0
 GC_IMAGE_REF=""   # set by the Linux build path; empty tokens are harmless to the Seatbelt template
 RC_IMAGE_REF=""
+RGI_IMAGE_REF=""  # set by the Linux --rag build path; empty tokens are harmless to templates that omit them
+RRT_IMAGE_REF=""
+RRS_IMAGE_REF=""
 DRIVE_SOCK=""     # set by --rag; empty tokens are harmless to the generic template
 MEM_SOCK=""
 NOTES_REAL=""
@@ -253,6 +255,9 @@ fill() { # fill SRC DST: substitute the runner's per-run values for the @@TOKENS
 		-e "s|@@NOTES_REAL@@|$NOTES_REAL|g" \
 		-e "s|@@GC_IMAGE_REF@@|$GC_IMAGE_REF|g" \
 		-e "s|@@RC_IMAGE_REF@@|$RC_IMAGE_REF|g" \
+		-e "s|@@RGI_IMAGE_REF@@|$RGI_IMAGE_REF|g" \
+		-e "s|@@RRT_IMAGE_REF@@|$RRT_IMAGE_REF|g" \
+		-e "s|@@RRS_IMAGE_REF@@|$RRS_IMAGE_REF|g" \
 		-e "s|@@EXEC_IMAGE@@|$EXEC_IMAGE|g" \
 		-e "s|@@WORK@@|$WORK|g" "$1" >"$2"
 	if grep -q '@@' "$2"; then fail "an unfilled placeholder remains in $2"; fi
@@ -314,14 +319,17 @@ podman)
 	# Each agent is an OCI image; its digest must reproduce the card's artifact.
 	# refspawn runs --pull=never, so the refexec image must be present locally too.
 	podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || fail "could not obtain the refexec image $EXEC_IMAGE"
-	for a in generic-chat router-chat; do
+	for a in $AGENTS; do
 		BUILT="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
 		WANT="$(card_artifact "$a")"
-		[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; rebuild the hub at a tag whose cards carry one"
+		[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; the podman tier needs the agent's OCI image — rebuild the hub at a tag whose cards carry one (the rag agents need hub v0.1.7 or later)"
 		[ "$BUILT" = "$WANT" ] || fail "this podman $PODMAN_PIN build of $a produced $BUILT, not the card's pinned $WANT; the image does not reproduce"
 		case "$a" in
 		generic-chat) GC_IMAGE_REF="$BUILT" ;;
 		router-chat) RC_IMAGE_REF="$BUILT" ;;
+		rag-gnotes-ingest) RGI_IMAGE_REF="$BUILT" ;;
+		rag-retrieve) RRT_IMAGE_REF="$BUILT" ;;
+		rag-research) RRS_IMAGE_REF="$BUILT" ;;
 		esac
 	done
 	;;
@@ -330,7 +338,11 @@ esac
 # --- instantiate the committed templates and start the supervisor.
 GATEWAY_TMPL="$TPL/gateway.yaml.tmpl"
 if [ "$RAG" = 1 ]; then
-	REFSPAWN_TMPL="$TPL/refspawn.rag.yaml.tmpl"
+	if [ "$TIER" = podman ]; then
+		REFSPAWN_TMPL="$TPL/refspawn.rag.podman.yaml.tmpl"
+	else
+		REFSPAWN_TMPL="$TPL/refspawn.rag.yaml.tmpl"
+	fi
 	GATEWAY_TMPL="$TPL/gateway.rag.yaml.tmpl"
 	# Start the two host MCP servers behind refbridge: the folder notes provider
 	# (serving the notes dir) and the Qdrant-backed store.
@@ -372,11 +384,14 @@ fill "$TPL/agents/orchestrator.yaml.tmpl" "$CFG/agents/orchestrator.yaml"
 cp "$TPL/workflows/ask.yaml" "$CFG/workflows/ask.yaml"
 cp "$TPL/roles/orchestrator.yaml" "$TPL/roles/lead.yaml" "$CFG/roles/"
 
-# Fail-closed containment (--rag, Seatbelt): the notes dir must be in refspawn's
+# Fail-closed containment (--rag, Seatbelt only): the notes dir must be in refspawn's
 # deny_read AND path-disjoint from the re-opened roots, or a compartment could
 # read it off the disk with no grant and no tool_call. The rendered refspawn.yaml
-# is the source of truth for the check.
-if [ "$RAG" = 1 ]; then
+# is the source of truth for the check. On the podman tier there is nothing to
+# check — the compartment mounts only its own work volume and socket dir, so the
+# notes dir is contained by absence (refspawn carries no deny_read under podman);
+# the e2e asserts that containment from the running container instead.
+if [ "$RAG" = 1 ] && [ "$TIER" = seatbelt ]; then
 	# shellcheck source=scripts/rag-containment-lib.sh
 	. "$ROOT/scripts/rag-containment-lib.sh"
 	rag_containment_check "$NOTES_REAL" "$WORK/refspawn.yaml" || fail "the notes dir is not contained by refspawn's deny_read; refusing to start"
