@@ -8,7 +8,7 @@
 # the governed Drive read against a real Drive (Linux/Lima, plus Seatbelt on macOS) —
 # run by judgment on a developer machine, never by CI.
 .DEFAULT_GOAL := help
-.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag acceptance-rag-qdrant acceptance-ask-serve
+.PHONY: help install build-runtimes acceptance-podman acceptance-seatbelt acceptance-rekor acceptance-embeddings acceptance-memory acceptance-drive acceptance-enroll acceptance-hub acceptance-ask acceptance-ask-model acceptance-ask-model-podman acceptance-rag acceptance-rag-podman acceptance-rag-qdrant acceptance-ask-serve
 
 GO ?= go
 UNAME_S ?= $(shell uname -s)
@@ -81,6 +81,11 @@ help:
 	@echo "    a fake Drive and memory store, the grounding proof and its falsifiers. By judgment, NEVER"
 	@echo "    CI; needs the rag-* hub agents to exist. macOS only; same toolchain note and skip as"
 	@echo "    acceptance-hub. KEEP=1 leaves the scratch directories."
+	@echo "make acceptance-rag-podman HUB_DIR=<hub checkout> [KEEP=1]"
+	@echo "    The Linux sibling of acceptance-rag: the grounded retrieval loop with every leaf"
+	@echo "    CONTAINED under rootless podman, bound by OCI image digest (scripts/e2e-rag-podman.sh)."
+	@echo "    By judgment, NEVER CI; needs the rag OCI images (hub v0.1.7+). Linux: runs natively"
+	@echo "    (needs podman 4.9.3). macOS: boots the Lima VM and runs it there."
 	@echo "make acceptance-rag-qdrant HUB_DIR=<hub checkout> [RAG_QDRANT_PORT=6399] [KEEP=1]"
 	@echo "    The RAG loop against a REAL Qdrant container over the folder provider and the demo"
 	@echo "    corpus (scripts/e2e-rag-qdrant-seatbelt.sh): the Gemini note layouts parsed and dated"
@@ -252,6 +257,21 @@ else ifeq ($(UNAME_S),Darwin)
 	deploy/lima/lima.sh e2e ask-model
 else
 	@echo "make acceptance-ask-model-podman: unsupported host $(UNAME_S) — run scripts/e2e-ask-model-podman.sh on a Linux host with rootless podman 4.9.3"; exit 1
+endif
+
+# The grounded RAG loop under the real rootless-podman backend on Linux, every leaf
+# bound by OCI image digest — the Linux sibling of acceptance-rag. By judgment, NEVER
+# CI (the real-container rule); needs the rag OCI images (hub v0.1.7+). HUB_DIR is the
+# hub checkout; KEEP=1 leaves the scratch directories and the store.
+acceptance-rag-podman:
+ifeq ($(UNAME_S),Linux)
+	@command -v podman >/dev/null || { echo "make acceptance-rag-podman: podman is not installed (rootless podman 4.9.3 is required)"; exit 1; }
+	HUB_DIR=$(HUB_DIR) KEEP=$(KEEP) scripts/e2e-rag-podman.sh
+else ifeq ($(UNAME_S),Darwin)
+	deploy/lima/lima.sh up
+	deploy/lima/lima.sh e2e rag
+else
+	@echo "make acceptance-rag-podman: unsupported host $(UNAME_S) — run scripts/e2e-rag-podman.sh on a Linux host with rootless podman 4.9.3"; exit 1
 endif
 
 # The grounded RAG loop (ingest, retrieve, research) through agenthof ask under the
