@@ -224,7 +224,12 @@ The governed core is real and runnable today:
   contained. The hub distributes the signed card and the
   program, never a grant — your gateway still decides what the agent may do, and
   your confiner still refuses any bytes but the ones the card pins — so you can
-  install an agent you do not have to trust. The hub's first retrieval agents
+  install an agent you do not have to trust. On Linux the hub also **publishes
+  each agent's image to a registry** (`ghcr.io/agenthof`), pinned by digest in the
+  signed card, so you can pull the image and enroll it instead of building it
+  from source; the digest is the trust anchor, so the registry is a convenience,
+  not something you must trust, and the engine itself never pulls (the confiner
+  runs offline-by-construction). The hub's first retrieval agents
   put this to work: one indexes your meeting notes into a governed memory store,
   and two answer questions from them — strictly from the notes, or from the notes
   plus the model's own knowledge. A time phrase in the question ("last week",

@@ -81,7 +81,7 @@
 #               ledger or artifact.
 #
 # Environment: HUB_DIR = a checkout of the agents hub, or unset to clone HUB_TAG
-# (default v0.1.7). The script SKIPs cleanly off Linux, without rootless podman
+# (default v0.1.8). The script SKIPs cleanly off Linux, without rootless podman
 # 4.9.3 or the pinned toolchain, or when it cannot obtain the hub — UNLESS
 # RAG_PODMAN_REQUIRE=1 (set by `make acceptance-rag-podman`), which turns each such
 # SKIP into a failure so a harness run cannot look green by skipping. KEEP=1 (env
@@ -92,7 +92,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-HUB_TAG="${HUB_TAG:-v0.1.7}"
+HUB_TAG="${HUB_TAG:-v0.1.8}"
 KEEP="${KEEP:-0}"
 for arg in "$@"; do [ "$arg" = --keep ] && KEEP=1; done
 REQUIRE="${RAG_PODMAN_REQUIRE:-}"

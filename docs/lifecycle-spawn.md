@@ -258,6 +258,10 @@ Two nodes, one event each, no double counting:
   and `audit` renders it as a `[child-artifact (runtime-reported, not proof):
   …]` suffix. That is what the supervisor reported each compartment was
   launched with, recorded verbatim; it is evidence of what ran, not proof.
+  For an OCI-image agent the measured digest depends on how the image was
+  obtained: a locally-built image reports the build digest, an image pulled from
+  the registry reports the registry digest. A card that carries both consents to
+  either, so both are expected values, not a mismatch.
 - On the **child**, its own full trail, every event carrying
   `parent_run_id` and `depth` on its binding; its `exec` events carry the
   child's refexec's first-hand account.

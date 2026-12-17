@@ -1032,7 +1032,7 @@ func TestValidateRegistryProvenance(t *testing.T) {
 	if c := run(card(&config.Provenance{Registry: reg, Program: "a", Builds: []config.HostBuild{hostBuild}})); c["bad-provenance"] != 1 {
 		t.Fatalf("registry ref without a build image must be exactly one bad-provenance: %v", c)
 	}
-	// no registry (a v0.1.7 enrollment): unchanged, valid.
+	// no registry (a card without the distribution extension): unchanged, valid.
 	if c := run(card(&config.Provenance{Image: build})); len(c) != 0 {
 		t.Fatalf("no-registry provenance must stay valid: %v", c)
 	}

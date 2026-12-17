@@ -38,13 +38,20 @@ leaves behind. It is not a production deployment.
   ollama pull llama3.2:3b
   ```
 
-- **A checkout of the agents hub at `v0.1.7`.** The round trip enrolls the hub's
+- **A checkout of the agents hub at `v0.1.8`.** The round trip enrolls the hub's
   signed `router-chat` (the classifier) and `generic-chat` (the answerer), and
   under `--rag` the three signed rag agents:
 
   ```
-  git clone --branch v0.1.7 https://github.com/agenthof/hub.git
+  git clone --branch v0.1.8 https://github.com/agenthof/hub.git
   ```
+
+  On the podman tier you can pass `--pull` to **fetch** each agent's published
+  image from the registry (`ghcr.io/agenthof/<agent>@sha256:...`, the pull form
+  the `v0.1.8` cards pin) instead of building it from source. The confiner
+  admits the pulled image because its digest set contains the consented digest;
+  the engine itself never pulls (the tier runs `--pull=never`). Without `--pull`
+  the tier builds each image reproducibly, as before.
 
 ## Run it
 
