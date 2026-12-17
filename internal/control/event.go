@@ -156,7 +156,8 @@ type EnrollFile struct {
 // Enroll is what an "enroll" record says about a governed-agent enrollment.
 type Enroll struct {
 	CardSHA256 string `json:"card_sha256"`        // lowercase hex SignedDigest: sha256 of the JCS-canonical card with signatures removed, not of the card file
-	Artifact   string `json:"artifact,omitempty"` // the OCI image the card names; empty for a host-program-only card
+	Artifact   string `json:"artifact,omitempty"` // the OCI image the card names (the build form); empty for a host-program-only card
+	Registry   string `json:"registry,omitempty"` // the registry (pull) image ref the card names, if any; additive and omitempty (Article VI)
 	// HostProgram is the host-program artifact form the card names: a logical
 	// program id and its per-platform content hashes. At least one of Artifact
 	// and HostProgram is present. Additive and omitempty (Article VI).
