@@ -33,7 +33,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HUB_GO=go1.27.5   # the hub's pinned build toolchain
 PODMAN_PIN=4.9.3  # the hub's pinned image builder
 MODEL=llama3.2:3b
-HUB_TAG="${HUB_TAG:-v0.1.6}"
+EMBED_MODEL=nomic-embed-text   # the embedding route used by the --rag (RAG=1) leg
+HUB_TAG="${HUB_TAG:-v0.1.7}"
+RAG="${RAG:-0}"                # RAG=1 drives the runner's --rag podman path (Leg B)
 
 if [ "$(uname)" != Linux ]; then
 	echo "$ME: SKIP — the podman tier is Linux-only (on macOS use deploy/lima/lima.sh e2e ask-model)"
@@ -106,13 +108,20 @@ if MAC_IP="$(getent hosts host.lima.internal 2>/dev/null | awk '{print $1}')" &&
 	echo "$ME: Lima VM detected; reaching Ollama on the host at $MAC_IP:11434"
 fi
 OLLAMA_PROBE="${OLLAMA_HOST_BASE:-http://127.0.0.1:11434}"
-if ! curl -sf "$OLLAMA_PROBE/api/tags" | grep -q "\"$MODEL\""; then
+OLLAMA_TAGS="$(curl -sf "$OLLAMA_PROBE/api/tags" || true)"
+if ! printf '%s' "$OLLAMA_TAGS" | grep -q "\"$MODEL\""; then
 	echo "$ME: SKIP — Ollama with $MODEL is not reachable at $OLLAMA_PROBE"
+	exit 0
+fi
+if [ "$RAG" = 1 ] && ! printf '%s' "$OLLAMA_TAGS" | grep -q "\"$EMBED_MODEL"; then
+	echo "$ME: SKIP — the --rag leg needs the embedding model $EMBED_MODEL at $OLLAMA_PROBE (ollama pull $EMBED_MODEL)"
 	exit 0
 fi
 
 # --- stand everything up through the runner and read its handoff.
-HUB_DIR="$HUB" "$ROOT/scripts/local-round-trip.sh" --setup-only >"$SCRATCH/runner.out" 2>"$SCRATCH/runner.err" &
+SETUP_FLAGS=(--setup-only)
+[ "$RAG" = 1 ] && SETUP_FLAGS+=(--rag)   # Leg B: exercise the runner's lifted --rag podman path
+HUB_DIR="$HUB" "$ROOT/scripts/local-round-trip.sh" "${SETUP_FLAGS[@]}" >"$SCRATCH/runner.out" 2>"$SCRATCH/runner.err" &
 RUNNER_PID=$!
 for i in $(seq 1 900); do
 	grep -q '^READY=1$' "$SCRATCH/runner.out" 2>/dev/null && break
@@ -143,6 +152,66 @@ print(e["params"]["artifact"].split("@",1)[1])' "$HUB/agents/$1/card.json"; }
 GC_DIGEST="$(card_digest generic-chat)"
 RC_DIGEST="$(card_digest router-chat)"
 ledger() { echo "$CTL_DIR/runs/$1.jsonl"; }
+
+# --- Leg B (RAG=1): the runner's lifted --rag podman path with a real embedding
+# model. One ingest ask: the rag-gnotes-ingest leaf runs CONTAINED under podman,
+# digest-bound, embeds every chunk through the real embed model and memory_upserts.
+# Chunk text/count is not model-pinned, so the assertions are ledger facts plus the
+# "indexed N" artifact. Leg A (scripts/e2e-rag-podman.sh) proves grounding/containment
+# deterministically; this leg proves the RUNNER's --rag podman wiring end to end.
+if [ "$RAG" = 1 ]; then
+	RGI_DIGEST="$(card_digest rag-gnotes-ingest)"
+	# The runner's --setup-only --rag ran an ingest under podman to populate the store
+	# (scripts/local-round-trip.sh:448) BEFORE it printed READY — that run IS the
+	# runner's lifted --rag podman path end to end, with a real embedding model behind
+	# the gateway. Assert it from the recorded run ledgers (no new ask → no real-model
+	# classifier variance; Leg A proves grounding/containment deterministically).
+	INGEST_LEAF="$(python3 - "$CTL_DIR/runs" "$RGI_DIGEST" <<'PY'
+import json, os, sys
+runs, want = sys.argv[1], sys.argv[2]
+for fn in os.listdir(runs):
+    if not fn.endswith(".jsonl"):
+        continue
+    for line in open(os.path.join(runs, fn), encoding="utf-8"):
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        if (e.get("type") == "spawn" and e.get("status") == "succeeded"
+                and e.get("child_role") == "rag-gnotes-ingest"
+                and e.get("child_confiner") == "podman"
+                and want in json.dumps(e.get("child_artifact", ""))):
+            print(e.get("child_run_id", ""))
+            sys.exit(0)
+sys.exit(1)
+PY
+)" || fail "no succeeded rag-gnotes-ingest spawn under the podman tier, digest-bound to $RGI_DIGEST, is on record (the runner's --rag setup ingest)"
+	[ -n "$INGEST_LEAF" ] || fail "could not identify the setup ingest leaf run id"
+	IL="$(ledger "$INGEST_LEAF")"
+	[ -f "$IL" ] || fail "the setup ingest leaf ledger $IL is missing"
+	# The leaf did real ingest work: embeddings through the real model and memory writes.
+	python3 - "$IL" <<'PY' || fail "the setup ingest leaf ledger shows no succeeded memory_upsert and embeddings calls"
+import json, re, sys
+ups = embs = 0
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.strip():
+        continue
+    e = json.loads(line)
+    if e.get("status") != "succeeded":
+        continue
+    if e.get("type") == "tool_call" and re.search(r"memory_upsert", str(e.get("tool", ""))):
+        ups += 1
+    if e.get("type") == "model_call" and e.get("call_kind") == "embeddings":
+        embs += 1
+sys.exit(0 if ups >= 1 and embs >= 1 else 1)
+PY
+	AAUDIT="$("$AGENTHOF" audit "$INGEST_LEAF" --log-dir "$CTL_DIR/runs" --control-log "$CTL_DIR/control.jsonl")"
+	echo "$AAUDIT" | grep -q "ledger integrity: verified" || { echo "$AAUDIT"; fail "audit does not verify the setup ingest leaf ledger"; }
+	rc=0; grep -rqF -- "$GATEWAY_KEY" "$CTL_DIR" || rc=$?
+	[ "$rc" = 1 ] || fail "gateway key value leaked into the control root (or scan errored: grep rc=$rc)"
+	echo "rag (Leg B): the runner's --rag podman path ran rag-gnotes-ingest ($INGEST_LEAF) CONTAINED under podman, digest-bound to $RGI_DIGEST, embedded through the real model and wrote the store; audit verified; no key leak — ok"
+	echo "$ME: PASS (--rag)"
+	exit 0
+fi
 
 # --- (a)-(c): ask, end to end, against the real model. Flags go BEFORE the prompt.
 # The 3B classifier is non-deterministic and sometimes answers "nothing fits"
