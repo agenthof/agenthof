@@ -185,7 +185,7 @@ func TestDistributionExtension(t *testing.T) {
 		t.Fatalf("agent extension must still parse alongside the distribution one: %v", err)
 	}
 
-	// absent (a pre-extension/v0.1.7 card): (zero, false, nil), NOT an error.
+	// absent (a card with no distribution extension): (zero, false, nil), NOT an error.
 	if d, ok, err := parse(extCard(agent)).Distribution(); ok || err != nil || d.Registry != "" {
 		t.Fatalf("absent: ok=%v err=%v reg=%q", ok, err, d.Registry)
 	}
@@ -193,6 +193,22 @@ func TestDistributionExtension(t *testing.T) {
 	// malformed registry ref (tag, not digest-pinned): error.
 	if _, _, err := parse(twoExtCard(agent, `{"registry":"ghcr.io/agenthof/x:latest"}`)).Distribution(); err == nil {
 		t.Fatalf("malformed registry ref must error")
+	}
+
+	// a ref whose name part carries control characters, whitespace, or is
+	// over-length must be refused (it is printed on the consent screen and
+	// written to config/the ledger) — the same grammar + cap the build
+	// artifact is held to.
+	d64 := "sha256:" + strings.Repeat("a", 64)
+	for name, bad := range map[string]string{
+		"newline":     "ghcr.io/x\\n@" + d64, // JSON \n -> a real newline in the ref
+		"escape":      "ghcr.io/x\\u001b[2K@" + d64,
+		"space":       "ghcr.io/ x@" + d64,
+		"over-length": "ghcr.io/" + strings.Repeat("a", 3000) + "@" + d64,
+	} {
+		if _, _, err := parse(twoExtCard(agent, `{"registry":"`+bad+`"}`)).Distribution(); err == nil {
+			t.Fatalf("%s registry ref must be refused", name)
+		}
 	}
 
 	// two distribution extensions: error.

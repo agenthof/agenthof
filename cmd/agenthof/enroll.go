@@ -553,7 +553,9 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	// The files, marshaled once: the bytes disclosed are the bytes written.
 	def.Provenance.CardSHA256 = digest
 	def.Provenance.CardVersion = card.Version
-	def.Provenance.Registry = dist.Registry // "" when the card has no distribution extension (registry.Build enforces that it requires the build image)
+	// "" when the card has no distribution extension; registry.Build (below)
+	// enforces that a registry ref requires the build image.
+	def.Provenance.Registry = dist.Registry
 	files, err := enrollFiles(*name, def, owner.AllowedGroups, card.Description)
 	if err != nil {
 		return enrollRefusal(stderr, "%v", err)
@@ -602,7 +604,7 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "artifact:    %s (recorded; enforced at launch: the confiner binds it and the gateway refuses a mismatch)\n", ext.Artifact)
 	}
 	if hasDist {
-		_, _ = fmt.Fprintf(stdout, "registry:    %s (the pull form; the same content as the artifact, so an image pulled from the registry is consented at launch as well as a locally-built one)\n", dist.Registry)
+		_, _ = fmt.Fprintf(stdout, "registry:    %s (the pull form; the card also names this registry digest, so an image carrying either digest is consented at launch)\n", origin.Clean(dist.Registry))
 	}
 	if hp := ext.HostProgram; hp != nil {
 		_, _ = fmt.Fprintf(stdout, "program:     %s (a logical id, not a path; recorded; enforced at launch: the confiner binds its hash and the gateway refuses a mismatch)\n", origin.Clean(hp.Program))
@@ -675,7 +677,7 @@ func cmdEnroll(argv []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "  2. in the spawn supervisor's config, add under images: (one entry per isolation tier you run)\n")
 	if ext.Artifact != "" {
 		if hasDist {
-			_, _ = fmt.Fprintf(stdout, "       podman — map it to the image you obtained (use ONE, matching how you got it):\n         if you built it from source:        %q: %q\n         if you pulled it from the registry: %q: %q\n", *name, ext.Artifact, *name, dist.Registry)
+			_, _ = fmt.Fprintf(stdout, "       podman (use the one matching how you obtained the image):\n       if you built it from source:\n         %q: %q\n       if you pulled it from the registry:\n         %q: %q\n", *name, ext.Artifact, *name, dist.Registry)
 		} else {
 			_, _ = fmt.Fprintf(stdout, "       podman (a digest-pinned image reference):\n         %q: %q\n", *name, ext.Artifact)
 		}

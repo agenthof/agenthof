@@ -57,6 +57,32 @@ func TestAppendEnrollEvent(t *testing.T) {
 	}
 }
 
+func TestAppendEnrollRegistryRoundTrips(t *testing.T) {
+	reg := "ghcr.io/agenthof/coder@sha256:" + enrollDigest
+	e := goodEnroll()
+	e.Registry = reg
+	p := filepath.Join(t.TempDir(), "control.jsonl")
+	if _, err := control.Append(p, enrollEvent(e)); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(raw))
+	if !strings.Contains(line, `"registry":"`+reg+`"`) {
+		t.Fatalf("registry is not on the wire:\n%s", line)
+	}
+	d, err := control.Decode([]byte(line))
+	if err != nil || d.Enroll == nil || d.Enroll.Registry != reg {
+		t.Fatalf("registry did not round-trip: %+v (err %v)", d.Enroll, err)
+	}
+	// The raw-byte hash chain still verifies with the added field present.
+	if _, err := control.Read(p, 0); err != nil {
+		t.Fatalf("chain must verify with the added field: %v", err)
+	}
+}
+
 func TestAppendEnrollDeclinedRendersDecision(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "control.jsonl")
 	e := enrollEvent(goodEnroll())
@@ -105,6 +131,8 @@ func TestEnrollShapeRejects(t *testing.T) {
 			e.HostProgram.Builds[0].SHA256 = "sha256:" + strings.ToUpper(enrollDigest)
 		})),
 		"long artifact":              enrollEvent(mut(func(e *control.Enroll) { e.Artifact = long })),
+		"long registry":              enrollEvent(mut(func(e *control.Enroll) { e.Registry = long })),
+		"registry without artifact":  enrollEvent(mut(func(e *control.Enroll) { e.Registry = "ghcr.io/example/coder@sha256:" + enrollDigest; e.Artifact = "" })),
 		"long kid":                   enrollEvent(mut(func(e *control.Enroll) { e.SignerKID = long })),
 		"too many requested":         enrollEvent(mut(func(e *control.Enroll) { e.Requested = many })),
 		"long requested":             enrollEvent(mut(func(e *control.Enroll) { e.Requested = []string{long} })),

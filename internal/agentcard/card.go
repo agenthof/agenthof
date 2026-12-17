@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/agenthof/agenthof/internal/config"
@@ -249,10 +250,21 @@ func (c *Card) Distribution() (DistributionExt, bool, error) {
 	return ext, true, nil
 }
 
-// validDigestPinnedRef reports whether ref is "name@sha256:<64 lowercase hex>".
+// maxArtifactRefLen bounds a card's image reference. It matches the enroll
+// record's cap (control.MaxEnrollArtifactLen = 2048); a ref over it would be
+// refused when the enrollment is recorded, so it is refused here first.
+const maxArtifactRefLen = 2048
+
+// digestPinnedRefRE is a pinned image reference, "<ref>@sha256:<64 hex>", with
+// no whitespace or control characters — the same grammar the engine's enroll
+// holds the build artifact to. It bounds what reaches the operator's consent
+// screen, the agent config, and the ledger.
+var digestPinnedRefRE = regexp.MustCompile(`^[A-Za-z0-9._:/+-]+@sha256:[0-9a-f]{64}$`)
+
+// validDigestPinnedRef reports whether ref is a well-formed, length-bounded
+// pinned image reference "name@sha256:<64 lowercase hex>".
 func validDigestPinnedRef(ref string) bool {
-	name, digest, ok := strings.Cut(ref, "@")
-	return ok && name != "" && validSHA256(digest)
+	return len(ref) <= maxArtifactRefLen && digestPinnedRefRE.MatchString(ref)
 }
 
 // rejectDuplicateKeys walks the token stream and errors on a repeated key in

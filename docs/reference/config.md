@@ -48,11 +48,13 @@ identifier) plus `builds`, a list of entries with `os`, `arch`, and `sha256`, wh
 `sha256` is `sha256:` followed by 64 lowercase hex characters. `apply` refuses
 a `provenance` with no well-formed form (`bad-provenance`), such as an empty
 block or a tag-only `image`. `registry` is an optional second digest-pinned
-image reference (for example `ghcr.io/agenthof/<name>@sha256:...`): the same
-image content in a registry's serialization, so an image *pulled* from that
-registry is admitted as well as one *built* locally. It must itself be
-digest-pinned and requires the build `image` form beside it (`apply` refuses a
-tag-only or a lone `registry` with `bad-provenance`). `card_sha256` is
+image reference (for example `ghcr.io/agenthof/<name>@sha256:...`): the digest
+the card names for the image when *pulled* from a registry, so an image pulled
+from that registry is admitted as well as one *built* locally (the engine
+admits an image carrying either digest; it does not check the two are the same
+content). It must itself be digest-pinned and requires the build `image` form
+beside it (`apply` refuses a tag-only or a lone `registry` with
+`bad-provenance`). `card_sha256` is
 the SHA-256 of the card's canonical body with its `signatures` removed (not of the card file, so `sha256sum` will not match it), and `card_version` is the version
 the card declares. An agent that carries a `provenance` block is spawn-only:
 it runs only as a spawned child, never as a root run (a root run of a

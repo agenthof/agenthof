@@ -11,7 +11,7 @@ import (
 )
 
 // signedDualCard builds a curator-signed card carrying the agent extension AND
-// the distribution extension (shape c).
+// the distribution extension.
 func signedDualCard(t *testing.T, kid string, priv ed25519.PrivateKey, agentParams, distParams map[string]any) []byte {
 	t.Helper()
 	body := map[string]any{
@@ -79,8 +79,8 @@ func TestEnrollRecordsRegistryForm(t *testing.T) {
 }
 
 func TestEnrollWithoutRegistryUnchanged(t *testing.T) {
-	// A card with no distribution extension (a v0.1.7 card) writes no registry
-	// key (omitempty) and records none.
+	// A card with no distribution extension writes no registry key (omitempty)
+	// and records none.
 	e := newEnrollEnv(t, true) // default card = agent extension only
 	code, stdout, stderr := e.run(opsFlags...)
 	if code != 0 {
@@ -99,5 +99,13 @@ func TestEnrollWithoutRegistryUnchanged(t *testing.T) {
 	}
 	if ev := e.last(t); ev.Enroll == nil || ev.Enroll.Registry != "" {
 		t.Fatalf("enroll event carries an unexpected registry: %+v", ev.Enroll)
+	}
+	// Byte level: the omitempty field leaves no "registry" key in the ledger.
+	rawLog, err := os.ReadFile(e.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawLog), `"registry"`) {
+		t.Fatalf("control ledger carries a registry key nobody declared:\n%s", rawLog)
 	}
 }

@@ -118,9 +118,10 @@ func (p Provenance) ImageDigest() string {
 
 // RegistryDigest returns the "sha256:<hex>" digest of the digest-pinned
 // registry image form, or "" when there is none (no registry ref, or one not
-// digest-pinned). The registry form is the same content as the build Image in
-// the registry's serialization: a pulled image carries this digest in its
-// digest set, while a locally-built image carries ImageDigest().
+// digest-pinned). The card names this digest for the pulled form of the image:
+// a pulled image carries it in its digest set, while a locally-built image
+// carries ImageDigest(). The engine does not check the two are the same
+// content; it admits an image carrying either.
 func (p Provenance) RegistryDigest() string {
 	if !isDigestPinned(p.Registry) {
 		return ""

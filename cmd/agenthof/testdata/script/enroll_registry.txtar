@@ -1,0 +1,52 @@
+# A curator signs a card that names both where the agent's image is BUILT (the
+# artifact) and where it can be PULLED from (the registry form, a separate
+# signed extension). Enrolling it discloses both digests, offers both
+# supervisor-mapping alternatives, and writes the registry form into the agent
+# file.
+
+exec agenthof card keygen --dir curator
+stdoutvar PUBKEY 'public_key: (\S+)'
+stdoutvar KID 'kid: (\S+)'
+
+exec agenthof card sign --key curator/curator.key --kid $KID --out signed.json card.json
+exists signed.json
+addsigner cfg/gateway.yaml PUBKEY KID
+carddigest signed.json DIGEST
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+
+# inspect: the pull form is disclosed; nothing is written yet.
+exec agenthof enroll signed.json --name triage --role dev --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry:.*ghcr\.io/agenthof/triage@sha256:'
+! exists cfg/agents/triage.yaml
+
+# accept: both supervisor-mapping alternatives are offered, and the agent file
+# carries the registry form.
+exec agenthof enroll signed.json --name triage --role dev --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept $DIGEST
+stdout 'enrolled "triage"'
+stdout 'if you built it from source:'
+stdout 'if you pulled it from the registry:'
+grep 'registry: ghcr\.io/agenthof/triage@sha256:' cfg/agents/triage.yaml
+
+-- card.json --
+{"name":"Triage Bot","version":"1.2.0","capabilities":{"extensions":[{"uri":"https://agenthof.dev/ext/agent/v1","params":{"artifact":"ghcr.io/acme/triage@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","interface":"a2a","model":"fast","tools":[{"resource":"code-search","tools":["search"],"mode":"read-only"}]}},{"uri":"https://agenthof.dev/ext/distribution/v1","params":{"registry":"ghcr.io/agenthof/triage@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]}}
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+tools:
+  code-search: {kind: mcp, url: https://mcp.example.internal/cs, credential_source: static_env, token_env: T, read_only_tools: [search]}
+-- cfg/agents/orch.yaml --
+name: orch
+endpoint: http://localhost:9
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [ops]
+control: [apply, enroll]
+-- cfg/roles/dev.yaml --
+name: dev
+workflows: [main]
+allowed_groups: [devs]

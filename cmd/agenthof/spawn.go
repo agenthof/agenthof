@@ -318,10 +318,11 @@ func consentedForms(a config.AgentDef) []refspawn.ExpectedArtifact {
 	}
 	var out []refspawn.ExpectedArtifact
 	if dg := a.Provenance.ImageDigest(); wellFormedSHA256(dg) {
-		// The registry (pull) digest is the same content as the build digest
-		// in the registry's serialization: a locally-built image carries the
-		// build digest in its digest set, a pulled image the registry one, so
-		// both are consented for the one oci-image form.
+		// The card also names a registry (pull) digest for the image: a
+		// locally-built image carries the build digest in its digest set, a
+		// pulled image the registry one, so both are consented for the one
+		// oci-image form. The engine does not verify the two are the same
+		// content — that is the curator's signed claim.
 		values := []string{dg}
 		if rdg := a.Provenance.RegistryDigest(); wellFormedSHA256(rdg) {
 			values = append(values, rdg)

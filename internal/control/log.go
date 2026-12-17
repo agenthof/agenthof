@@ -289,8 +289,13 @@ func checkEnrollShape(e Event) error {
 	if n.Artifact != "" && len(n.Artifact) > MaxEnrollArtifactLen {
 		return fmt.Errorf("control: enroll artifact must be 1 to %d bytes", MaxEnrollArtifactLen)
 	}
-	if n.Registry != "" && len(n.Registry) > MaxEnrollArtifactLen {
-		return fmt.Errorf("control: enroll registry ref must be 1 to %d bytes", MaxEnrollArtifactLen)
+	if n.Registry != "" {
+		if n.Artifact == "" {
+			return errors.New("control: an enroll with a registry ref must also name the build artifact")
+		}
+		if len(n.Registry) > MaxEnrollArtifactLen {
+			return fmt.Errorf("control: enroll registry ref must be at most %d bytes", MaxEnrollArtifactLen)
+		}
 	}
 	if hp := n.HostProgram; hp != nil {
 		if hp.Program == "" || len(hp.Program) > MaxEnrollProgramLen {
