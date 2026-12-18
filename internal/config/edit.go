@@ -254,6 +254,9 @@ func GrantTool(agent *yaml.Node, resource string, tools []string, mode string) (
 	if len(want) == 0 {
 		return GrantChange{}, errors.New("grant: at least one tool (or \"*\") is required")
 	}
+	if err := refuseMergedTools(agent); err != nil {
+		return GrantChange{}, err
+	}
 	seq, err := childOfKind(agent, "tools", yaml.SequenceNode)
 	if err != nil {
 		return GrantChange{}, err
@@ -347,6 +350,9 @@ func RevokeTool(agent *yaml.Node, resource string, tools []string, mode string) 
 	drop, all, err := normTools(tools)
 	if err != nil {
 		return GrantChange{}, fmt.Errorf("revoke: %w", err)
+	}
+	if err := refuseMergedTools(agent); err != nil {
+		return GrantChange{}, err
 	}
 	seq := mapValue(agent, "tools")
 	if seq == nil || seq.Kind != yaml.SequenceNode {
@@ -568,6 +574,21 @@ func mergedHas(m *yaml.Node, key string) bool {
 		}
 	}
 	return false
+}
+
+// refuseMergedTools refuses an edit when the agent has no direct tools: key
+// but a merge key (<<) supplies one: the grants would be missed by a revoke,
+// and a new direct key would shadow them on a grant.
+func refuseMergedTools(agent *yaml.Node) error {
+	if mapValue(agent, "tools") != nil {
+		return nil
+	}
+	for _, src := range mergeSources(agent) {
+		if mapValue(src, "tools") != nil || refuseMergedTools(src) != nil {
+			return errors.New("tools are supplied through a YAML merge key (<<); edit by hand")
+		}
+	}
+	return nil
 }
 
 // findGrants returns the mapping items of the tools sequence whose resource is

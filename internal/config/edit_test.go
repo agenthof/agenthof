@@ -719,3 +719,34 @@ func TestNoOpZeroValue(t *testing.T) {
 		t.Fatal("a tool change is not a no-op")
 	}
 }
+
+const mergedToolsSrc = `x-base: &base
+  tools:
+    - {resource: inherited, tools: ["*"], mode: read-write}
+<<: *base
+name: foo
+`
+
+func TestGrantToolRefusesToolsViaMergeKey(t *testing.T) {
+	n := parseAgent(t, mergedToolsSrc)
+	before := renderAgent(t, n)
+	_, err := GrantTool(n, "mail", []string{"*"}, "read-only")
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("err = %v, want merge-key refusal", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused grant modified the node (shadowing tools: appended?)")
+	}
+}
+
+func TestRevokeToolRefusesToolsViaMergeKey(t *testing.T) {
+	n := parseAgent(t, mergedToolsSrc)
+	before := renderAgent(t, n)
+	ch, err := RevokeTool(n, "inherited", nil, "")
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("ch=%+v err=%v, want merge-key refusal (not a no-op)", ch, err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused revoke modified the node")
+	}
+}
