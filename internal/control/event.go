@@ -152,6 +152,9 @@ type GrantChange struct {
 	From     string   `json:"from,omitempty"`     // scalar kinds: previous value
 	To       string   `json:"to,omitempty"`       // scalar kinds: new value
 	Widened  bool     `json:"widened,omitempty"`  // the change added reach
+	// AcceptSHA256 is the lowercase hex digest of the post-edit agent file the
+	// operator consented to; set on a successful grant, empty on a revoke.
+	AcceptSHA256 string `json:"accept_sha256,omitempty"`
 }
 
 // EnrollMCP is what an "enroll_mcp" record says about a governed MCP

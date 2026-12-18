@@ -27,6 +27,10 @@ import (
 // test can fail it.
 var registryGrantAppend = control.Append
 
+// grantBeforeExclusiveLock is a test seam: called after the consent check and
+// just before the exclusive lock is taken. Nil in production.
+var grantBeforeExclusiveLock func()
+
 const msgGrantDeclined = "the accepted digest does not match the proposed agent file"
 
 // grantRequest is one parsed `registry grant|revoke` invocation. Exactly one
@@ -51,6 +55,7 @@ type grantProposal struct {
 	change   config.GrantChange
 	digest   string // lowercase hex sha256 of newBytes
 	def      config.AgentDef
+	before   []config.ToolGrant // the agent's grants before the edit
 }
 
 // cmdRegistryGrant is `registry grant|revoke <agent> ...`: the verb is the
@@ -293,6 +298,17 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		}
 		cur := workCfg.Agents[idx]
 		p.path = filepath.Join(*cfgDir, filepath.FromSlash(cur.SourceFile))
+		p.before = cur.Tools
+		// An explicit read-only on a grant the agent already holds read-write
+		// is a narrowing, whatever else the request adds: wrong verb.
+		if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
+			for _, g := range cur.Tools {
+				if g.Resource == req.resource && g.Mode == "read-write" {
+					return p, false, refuse("grant only widens; %q holds %q read-write, to narrow it use `registry revoke %s --tool %s --mode read-only`; nothing written",
+						origin.Clean(agent), origin.Clean(req.resource), origin.Clean(agent), origin.Clean(req.resource))
+				}
+			}
+		}
 		raw, err := os.ReadFile(p.path)
 		if err != nil {
 			return p, false, refuse("%v; nothing written", err)
@@ -321,16 +337,6 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			return p, false, refuse("%v; nothing written", err)
 		}
 		if p.change.NoOp() {
-			// A grant that names a narrower mode than the agent holds changes
-			// nothing, but it is the wrong verb, not an already-held grant.
-			if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
-				for _, g := range cur.Tools {
-					if g.Resource == req.resource && g.Mode == "read-write" {
-						return p, false, refuse("grant only widens; %q holds %q read-write, to narrow it use `registry revoke %s --tool %s --mode read-only`; nothing written",
-							origin.Clean(agent), origin.Clean(req.resource), origin.Clean(agent), origin.Clean(req.resource))
-					}
-				}
-			}
 			return p, true, 0
 		}
 		if p.change.Widened != (verb == "grant") {
@@ -373,7 +379,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	if noop {
 		return nothingTo(out, verb, req)
 	}
-	payload := toControlGrant(p.change)
+	var payload *control.GrantChange
 
 	// A pending edit elsewhere in the directory is installed by apply too.
 	var dirNote string
@@ -383,7 +389,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 
 	if verb == "grant" {
 		_, _ = fmt.Fprintf(out, "registry grant: proposed widening for agent %q\n", origin.Clean(agent))
-		_, _ = fmt.Fprint(out, describeChange(p.change))
+		_, _ = fmt.Fprint(out, describeChange(p))
 		if prov := p.def.Provenance; prov != nil {
 			_, _ = fmt.Fprintf(out, "note: this agent was enrolled from card version %s; this widening goes beyond what card version %s requested\n",
 				origin.Clean(prov.CardVersion), origin.Clean(prov.CardVersion))
@@ -396,10 +402,13 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		}
 		if err := checkAccept("sha256:"+acceptDigest, p.digest); err != nil {
 			_, _ = fmt.Fprintf(out, "registry grant: %s; nothing written\n", msgGrantDeclined)
-			return record("refused", &control.Reason{Code: control.CodeConsentDeclined, Message: msgGrantDeclined}, payload, 1)
+			return record("refused", &control.Reason{Code: control.CodeConsentDeclined, Message: msgGrantDeclined}, toControlGrant(p, ""), 1)
 		}
 	}
 
+	if grantBeforeExclusiveLock != nil {
+		grantBeforeExclusiveLock()
+	}
 	// Write, under the installed-configuration lock, and only if the installed
 	// configuration is still the one this decision was made against.
 	wunlock, lockErr := ledger.LockFile(installedLock(*controlLog))
@@ -424,7 +433,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	if verb == "grant" && p2.digest != p.digest {
 		return refuse("the agent file or configuration changed since the digest was disclosed; nothing written; run again")
 	}
-	p, payload = p2, toControlGrant(p2.change)
+	p, payload = p2, toControlGrant(p2, acceptDigest)
 
 	snap, err := snapshot(p.path)
 	if err != nil {
@@ -463,7 +472,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		return fail("the change could not be recorded")
 	}
 	_, _ = fmt.Fprintf(out, "%s: agent %q, 1 file edited under %s\n", verb, origin.Clean(agent), *cfgDir)
-	_, _ = fmt.Fprint(out, describeChange(p.change))
+	_, _ = fmt.Fprint(out, describeChange(p))
 	_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
 	_, _ = fmt.Fprint(out, dirNote)
 	_, _ = fmt.Fprintf(out, "next: agenthof apply --config %s\n", *cfgDir)
@@ -504,21 +513,82 @@ func nothingTo(out io.Writer, verb string, r grantRequest) int {
 	return 0
 }
 
+// grantsFor returns the grants for resource.
+func grantsFor(gs []config.ToolGrant, resource string) []config.ToolGrant {
+	var out []config.ToolGrant
+	for _, g := range gs {
+		if g.Resource == resource {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func grantMode(g config.ToolGrant) string {
+	if g.Mode == "" {
+		return "read-only"
+	}
+	return g.Mode
+}
+
+// fmtGrants renders a resource's grants as the agent holds them.
+func fmtGrants(gs []config.ToolGrant) string {
+	if len(gs) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(gs))
+	for i, g := range gs {
+		tools := "all tools (\"*\")"
+		if !g.AllTools() {
+			cleaned := make([]string, len(g.Tools))
+			for j, t := range g.Tools {
+				cleaned[j] = origin.Clean(t)
+			}
+			tools = strings.Join(cleaned, ", ")
+		}
+		parts[i] = fmt.Sprintf("tools: %s, mode: %s", tools, grantMode(g))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// effectiveGrant folds a resource's resulting grants into the one reach they
+// confer: the union of their tools (nil means all) and the widest mode.
+func effectiveGrant(gs []config.ToolGrant) (tools []string, mode string) {
+	for _, g := range gs {
+		if mode == "" || grantMode(g) == "read-write" {
+			mode = grantMode(g)
+		}
+	}
+	for _, g := range gs {
+		if g.AllTools() {
+			return nil, mode
+		}
+		for _, t := range g.Tools {
+			if !slices.Contains(tools, t) {
+				tools = append(tools, t)
+			}
+		}
+	}
+	return tools, mode
+}
+
 // describeChange is the plain-language statement of a change, as disclosed
-// before a grant and echoed after either verb.
-func describeChange(c config.GrantChange) string {
+// before a grant and echoed after either verb. A grant states what the agent
+// will actually hold afterwards, from the edited file, not what was asked.
+func describeChange(p grantProposal) string {
+	c := p.change
 	show := func(s string) string {
 		if s == "" {
 			return "(none)"
 		}
 		return fmt.Sprintf("%q", origin.Clean(s))
 	}
-	verb := "revokes"
-	if c.Widened {
-		verb = "adds"
-	}
 	switch c.Kind {
 	case "tool":
+		if c.Widened {
+			return fmt.Sprintf("tool access on %q:\n  before: %s\n  after:  %s\n",
+				origin.Clean(c.Resource), fmtGrants(grantsFor(p.before, c.Resource)), fmtGrants(grantsFor(p.def.Tools, c.Resource)))
+		}
 		tools := "all tools (\"*\")"
 		if len(c.Tools) > 0 {
 			tools = strings.Join(c.Tools, ", ")
@@ -527,18 +597,27 @@ func describeChange(c config.GrantChange) string {
 		if mode == "" {
 			mode = "(unchanged)"
 		}
-		return fmt.Sprintf("change %s tool access: resource %q, tools: %s, mode: %s\n", verb, origin.Clean(c.Resource), tools, mode)
+		return fmt.Sprintf("change revokes tool access: resource %q, tools: %s, mode: %s\n", origin.Clean(c.Resource), tools, mode)
 	default:
 		return fmt.Sprintf("change: %s %s: %s -> %s\n", c.Kind, "model", show(c.From), show(c.To))
 	}
 }
 
-// toControlGrant translates the config package's change into the control
-// package's event payload field by field; the two types are deliberately
-// independent.
-func toControlGrant(c config.GrantChange) *control.GrantChange {
-	return &control.GrantChange{
+// toControlGrant translates the change into the control package's event
+// payload field by field; the two types are deliberately independent. A tool
+// grant records the EFFECTIVE resulting reach on the resource (from the edited
+// file), not the request, and the digest the operator consented to.
+func toControlGrant(p grantProposal, acceptHex string) *control.GrantChange {
+	c := p.change
+	g := &control.GrantChange{
 		Kind: c.Kind, Resource: c.Resource, Tools: c.Tools, Mode: c.Mode,
 		From: c.From, To: c.To, Widened: c.Widened,
 	}
+	if c.Kind == "tool" && c.Widened {
+		g.Tools, g.Mode = effectiveGrant(grantsFor(p.def.Tools, c.Resource))
+	}
+	if c.Widened {
+		g.AcceptSHA256 = acceptHex
+	}
+	return g
 }

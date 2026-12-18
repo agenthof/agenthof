@@ -222,7 +222,7 @@ func checkGrantShape(e Event) error {
 			return fmt.Errorf("control: a %s tool entry is %d bytes; the cap is %d", e.Action, len(s), MaxEnrollRequestedLen)
 		}
 	}
-	for name, s := range map[string]string{"mode": g.Mode, "from": g.From, "to": g.To} {
+	for name, s := range map[string]string{"mode": g.Mode, "from": g.From, "to": g.To, "accept_sha256": g.AcceptSHA256} {
 		if len(s) > MaxEnrollRequestedLen {
 			return fmt.Errorf("control: %s %s is %d bytes; the cap is %d", e.Action, name, len(s), MaxEnrollRequestedLen)
 		}

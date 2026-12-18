@@ -75,6 +75,24 @@ func TestGrantScalarRender(t *testing.T) {
 	}
 }
 
+func TestGrantAcceptDigestRoundTrips(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "control.jsonl")
+	c := toolChange()
+	c.AcceptSHA256 = enrollDigest
+	if _, err := control.Append(p, grantEvent("grant", c)); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	d, err := control.Decode([]byte(strings.TrimSpace(string(raw))))
+	if err != nil || d.Grant == nil || d.Grant.AcceptSHA256 != enrollDigest {
+		t.Fatalf("digest did not round-trip: %+v %v", d.Grant, err)
+	}
+	c.AcceptSHA256 = strings.Repeat("x", control.MaxEnrollRequestedLen+1)
+	if _, err := control.Append(filepath.Join(t.TempDir(), "control.jsonl"), grantEvent("grant", c)); err == nil {
+		t.Fatal("an over-long digest must be rejected")
+	}
+}
+
 func TestGrantShapeRejects(t *testing.T) {
 	long := strings.Repeat("x", control.MaxEnrollRequestedLen+1)
 	cases := map[string]func(*control.Event){

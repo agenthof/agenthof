@@ -374,3 +374,133 @@ func TestGrantRefusesWhenAgentFileChangedAfterConsent(t *testing.T) {
 		t.Fatalf("consent applied to a different file: %d %s", code, out)
 	}
 }
+
+// grantAndRead runs a disclose-only grant then the accepted one, returning the
+// disclosure text and the recorded event.
+func grantAndRead(t *testing.T, cfg, ctl string, args ...string) (string, control.DecodedEvent) {
+	t.Helper()
+	argv := append([]string{"grant", "orch"}, args...)
+	code, disclosed := runRegistry(t, cfg, ctl, argv...)
+	if code != 0 {
+		t.Fatalf("disclose: %d %s", code, disclosed)
+	}
+	d := digestLine(t, disclosed)
+	code, out := runRegistry(t, cfg, ctl, append(argv, "--accept", d)...)
+	if code != 0 {
+		t.Fatalf("accept: %d %s", code, out)
+	}
+	return disclosed, lastControlEvent(t, ctl)
+}
+
+func TestGrantDisclosesAndRecordsEffectiveGrant(t *testing.T) {
+	rw := "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n"
+	ro := "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+	cases := []struct {
+		name      string
+		agent     string
+		args      []string
+		wantAfter string
+		wantMode  string
+		wantTools []string
+	}{
+		{"add a tool to a read-write grant", rw, []string{"--tool", "docs", "--tools", "read"}, "tools: search, read, mode: read-write", "read-write", []string{"search", "read"}},
+		{"add a tool, explicit read-write, to a read-only grant", ro, []string{"--tool", "docs", "--tools", "read", "--mode", "read-write"}, "tools: search, read, mode: read-write", "read-write", []string{"search", "read"}},
+		{"add a tool to a read-only grant keeps it read-only", ro, []string{"--tool", "docs", "--tools", "read"}, "tools: search, read, mode: read-only", "read-only", []string{"search", "read"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, ctl := grantEnv(t, "", c.agent)
+			disclosed, e := grantAndRead(t, cfg, ctl, c.args...)
+			if !strings.Contains(disclosed, "after:  "+c.wantAfter) || !strings.Contains(disclosed, "before: tools: search, mode:") {
+				t.Errorf("disclosure does not state the effective grant:\n%s", disclosed)
+			}
+			written := readFile(t, filepath.Join(cfg, "agents/orch.yaml"))
+			if !strings.Contains(written, "mode: "+c.wantMode) {
+				t.Fatalf("written file mode differs from expectation:\n%s", written)
+			}
+			g := e.Grant
+			if g == nil || g.Mode != c.wantMode || strings.Join(g.Tools, ",") != strings.Join(c.wantTools, ",") {
+				t.Fatalf("recorded payload is not the effective grant: %+v", g)
+			}
+			if g.AcceptSHA256 != strings.TrimPrefix(fileDigest(t, filepath.Join(cfg, "agents/orch.yaml")), "sha256:") {
+				t.Fatalf("recorded digest %q is not the written file's", g.AcceptSHA256)
+			}
+		})
+	}
+}
+
+func TestGrantExplicitReadOnlyOnReadWriteGrantRejected(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "docs", "--tools", "read", "--mode", "read-only")
+	if code == 0 || !strings.Contains(out, "use `registry revoke") {
+		t.Fatalf("want direction rejection: %d %s", code, out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("rejected request wrote something")
+	}
+}
+
+func TestGrantAuthorizesAgainstInstalledRolesNotWorkingRoles(t *testing.T) {
+	cfg, ctl := grantEnv(t, "control: [apply, revoke]", "")
+	// The working copy now claims grant; the installed configuration does not.
+	writeTree(t, cfg, map[string]string{"roles/admin.yaml": "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, grant, revoke]\n"})
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	before := readFile(t, ag)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	if code == 0 || strings.Contains(out, "accept-digest") || readFile(t, ag) != before {
+		t.Fatalf("working-copy roles authorized a grant: %d %s", code, out)
+	}
+	if e := lastControlEvent(t, ctl); e.Action != "grant" || e.Outcome != "refused" || e.Reason == nil || e.Reason.Code != control.CodeNotAuthorized {
+		t.Fatalf("bad event: %+v", e)
+	}
+}
+
+func TestGrantRecheckUnderLockRefusesChangedAgentFile(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	d := digestLine(t, out)
+	var changed string
+	grantBeforeExclusiveLock = func() {
+		writeTree(t, cfg, map[string]string{"agents/orch.yaml": "name: orch\nendpoint: http://localhost:9\nmodel: fast\ndescription: raced\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"})
+		changed = readFile(t, ag)
+	}
+	t.Cleanup(func() { grantBeforeExclusiveLock = nil })
+	logBefore := readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--accept", d)
+	if code == 0 || !strings.Contains(out, "changed since the digest was disclosed") {
+		t.Fatalf("want under-lock refusal: %d %s", code, out)
+	}
+	if changed == "" || readFile(t, ag) != changed || readFile(t, ctl) != logBefore {
+		t.Fatal("the raced file was overwritten or a record was written")
+	}
+}
+
+func TestGrantRecheckUnderLockRefusesChangedInstalledConfig(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	d := digestLine(t, out)
+	before := readFile(t, ag)
+	grantBeforeExclusiveLock = func() {
+		// Another operator installs a different configuration in the window.
+		writeTree(t, cfg, map[string]string{"workflows/main.yaml": "name: main\nsteps:\n  - {name: s2, agent: orch}\n"})
+		var ob bytes.Buffer
+		if c := cmdApply([]string{"--config", cfg, "--control-log", ctl, "--as", "ops-user", "--groups", "ops"}, &ob); c != 0 {
+			t.Errorf("racing apply: %d %s", c, ob.String())
+		}
+	}
+	t.Cleanup(func() { grantBeforeExclusiveLock = nil })
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--accept", d)
+	if code == 0 || !strings.Contains(out, "installed configuration changed") {
+		t.Fatalf("want installed-changed refusal: %d %s", code, out)
+	}
+	if readFile(t, ag) != before {
+		t.Fatal("agent file written despite the changed installed configuration")
+	}
+	if e := lastControlEvent(t, ctl); e.Action == "grant" {
+		t.Fatalf("a grant record was written: %+v", e)
+	}
+}
