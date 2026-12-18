@@ -599,9 +599,10 @@ One event per change: `grant` (authorized by the `grant` operation) or
 tools and mode as the agent holds them afterwards for a widening, or as
 removed for a narrowing, or the previous and new value of a model route. A
 successful `grant` also carries the **accept-digest** consented to. A caller
-without the operation records `refused` / `not_authorized`, a wrong
-`--accept` records `refused` / `consent_declined`, and so does a failed
-token check, or the absence of any installed configuration to authorize against.
+without the operation, or with no installed configuration to authorize
+against, records `refused` / `not_authorized`; a failed token check records
+`refused` / `token_verification_failed`; a wrong `--accept` records
+`refused` / `consent_declined`.
 Other refusals (an unknown agent, a configuration that does not load or
 validate, the wrong direction, a busy lock) print and are not recorded.
 `agenthof audit control` renders each record as a plain line naming the
@@ -610,7 +611,8 @@ direction, the change and the agent.
 ### How an edited grant takes effect
 
 After `apply`, the edited agent is part of the installed configuration. The
-tool door admits only the tools and modes the agent is granted, and the model
+tool door admits only the tools the agent's grants cover (a read-only grant
+reaches only the tools the resource classifies read-only), and the model
 door only the routes it names; a revoked grant is simply no longer there to
 be used, and `apply` is also what makes that true for the next run. The
 calls are ledgered like any other ([`lifecycle.md`](lifecycle.md)).
@@ -636,7 +638,7 @@ Only what ships is a guarantee.
   request, not that it is in force.
 - **A crash can split the write from the record.** If the process dies after
   the file is edited but before the event is appended, the file is changed
-  with no record. Either way the ledger is the limited, not-tamper-proof
+  with no record. The ledger is the limited, not-tamper-proof
   evidence described in [`concepts.md`](concepts.md), not a guarantee that no
   one else wrote the configuration.
 
