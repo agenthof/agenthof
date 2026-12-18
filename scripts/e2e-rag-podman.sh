@@ -80,21 +80,47 @@
 #               socket dir) and --network none; the gateway key and store token reach no
 #               ledger or artifact.
 #
+# --pull (or PULL=1) proves the PULL distribution path instead of the build path:
+# each agent image is fetched from ghcr by the digest its card pins (the
+# distribution extension, hub v0.1.8+) rather than built from source, and every
+# leaf is admitted by that REGISTRY digest. The build-only preflights (podman 4.9.3,
+# go1.27.5, build-image.sh) are then irrelevant and skipped. It needs the ghcr
+# packages PUBLIC and a clean image store: if a localhost build of an agent is
+# already present, the pulled image shares its .Id and podman folds both digests
+# into one record, so the measured set carries the build digest too and the run
+# refuses — remove the WHOLE record by id (podman rmi -f <id>; an untag leaves the
+# digest) and re-run, the script re-pulls. Build and --pull share one image store
+# (e.g. the Lima VM), so clear an agent's record by id when switching modes. On a
+# Mac: deploy/lima/lima.sh e2e rag --pull (the VM needs an amd64 binfmt handler;
+# note `make acceptance-rag-podman` on macOS does not forward --pull — use lima.sh).
+#
 # Environment: HUB_DIR = a checkout of the agents hub, or unset to clone HUB_TAG
 # (default v0.1.8). The script SKIPs cleanly off Linux, without rootless podman
-# 4.9.3 or the pinned toolchain, or when it cannot obtain the hub — UNLESS
-# RAG_PODMAN_REQUIRE=1 (set by `make acceptance-rag-podman`), which turns each such
-# SKIP into a failure so a harness run cannot look green by skipping. KEEP=1 (env
-# or --keep) leaves the scratch dirs. The hub pins go1.27.5 and podman 4.9.3; keep
-# the versions below in sync. Requires go, curl, python3, podman and git. Run from
-# the repo root (make acceptance-rag-podman HUB_DIR=<hub>; macOS: deploy/lima/lima.sh e2e rag).
+# 4.9.3 or the pinned toolchain (build mode only), or when it cannot obtain the hub
+# or pull the images — UNLESS RAG_PODMAN_REQUIRE=1 (set by `make acceptance-rag-podman`),
+# which turns each such SKIP into a failure so a harness run cannot look green by
+# skipping. KEEP=1 (env or --keep) leaves the scratch dirs. The hub pins go1.27.5 and
+# podman 4.9.3; keep the versions below in sync. Requires go, curl, python3, podman and
+# git. Run from the repo root (make acceptance-rag-podman HUB_DIR=<hub>; macOS:
+# deploy/lima/lima.sh e2e rag [--pull]).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 HUB_TAG="${HUB_TAG:-v0.1.8}"
 KEEP="${KEEP:-0}"
-for arg in "$@"; do [ "$arg" = --keep ] && KEEP=1; done
+# --pull (or PULL=1): fetch each agent's published image from the registry by its
+# card's pinned digest instead of building it from the hub source, so this proves
+# the PULL admission path (the registry digest is the consented anchor), not the
+# build path. Needs a hub at v0.1.8 or later (the cards carry the distribution ext).
+PULL="${PULL:-0}"
+for arg in "$@"; do
+	case "$arg" in
+	--keep) KEEP=1 ;;
+	--pull) PULL=1 ;;
+	*) echo "e2e-rag-podman: FAIL — unknown argument: $arg (want [--pull] [--keep])"; exit 1 ;;
+	esac
+done
 REQUIRE="${RAG_PODMAN_REQUIRE:-}"
 # SKIP (exit 0) unless RAG_PODMAN_REQUIRE is set, then FAIL (exit 1): the make
 # target sets it so a skip in a harness run is a hard failure, not a green pass.
@@ -106,15 +132,19 @@ skip_or_fail() {
 for tool in go curl python3 podman git; do
 	command -v "$tool" >/dev/null 2>&1 || skip_or_fail "$tool is required"
 done
+# Build-only preflights: the pinned podman and Go reproduce the BUILD digest.
+# --pull fetches prebuilt images by digest, so any podman that can pull and run
+# linux/amd64 suffices and the build toolchain is irrelevant.
 PODMAN_PIN=4.9.3
 PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
-[ "$PV" = "$PODMAN_PIN" ] || skip_or_fail "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none})"
+[ "$PULL" = 1 ] || [ "$PV" = "$PODMAN_PIN" ] || skip_or_fail "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); or use --pull to fetch prebuilt images"
 HUB_GO=go1.27.5   # the hub's pinned build toolchain; keep in sync with its scripts/build.sh
-[ "$(go env GOVERSION)" = "$HUB_GO" ] || skip_or_fail "the hub's pinned digests reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH"
+[ "$PULL" = 1 ] || [ "$(go env GOVERSION)" = "$HUB_GO" ] || skip_or_fail "the hub's pinned digests reproduce only on $HUB_GO (found $(go env GOVERSION)); put $HUB_GO first on PATH, or use --pull"
 AGENTS="router-chat rag-gnotes-ingest rag-retrieve rag-research"
 CLONE=""   # set when the hub is cloned (vs a supplied HUB_DIR); removed in cleanup
 if [ -n "${HUB_DIR:-}" ]; then
-	[ -f "$HUB_DIR/scripts/build-image.sh" ] || { echo "e2e-rag-podman: FAIL — HUB_DIR has no scripts/build-image.sh (needs hub v0.1.7+ with rag images)"; exit 1; }
+	# Build mode needs build-image.sh; pull mode needs only the signed cards.
+	[ "$PULL" = 1 ] || [ -f "$HUB_DIR/scripts/build-image.sh" ] || { echo "e2e-rag-podman: FAIL — HUB_DIR has no scripts/build-image.sh (needs hub v0.1.7+ with rag images, or use --pull)"; exit 1; }
 	HUB_DIR="$(cd "$HUB_DIR" && pwd)"
 else
 	CLONE="$(mktemp -d /tmp/rgh.XXXXXX)"
@@ -188,19 +218,55 @@ go build -o "$WORK/echo-agent" ./examples/echo-agent
 # refspawn --pull=never needs the exec compartment image present locally too.
 EXEC_IMAGE=docker.io/library/busybox:1.36.1   # the podman refexec image; never invoked by the ask loop
 podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || fail "could not obtain the refexec image $EXEC_IMAGE"
-card_artifact() { # card_artifact AGENT: the OCI image ref the agent's card pins
+card_artifact() { # card_artifact AGENT: the local-build OCI image ref the agent's card pins
 	python3 -c 'import json,sys
 c=json.load(open(sys.argv[1]))
 e=[x for x in c["capabilities"]["extensions"] if x.get("uri")=="https://agenthof.dev/ext/agent/v1"][0]
 print(e["params"].get("artifact",""))' "$HUB_DIR/agents/$1/card.json"
 }
-# Each agent is a linux/amd64 OCI image; its digest must reproduce the card's
-# artifact (build-image.sh loads localhost/<agent>:local and prints the digest ref).
+card_registry() { # card_registry AGENT: the ghcr registry (pull) ref the card pins, or ""
+	python3 -c 'import json,sys
+c=json.load(open(sys.argv[1]))
+for x in c["capabilities"]["extensions"]:
+    if x.get("uri")=="https://agenthof.dev/ext/distribution/v1":
+        print(x.get("params",{}).get("registry","")); break' "$HUB_DIR/agents/$1/card.json"
+}
+# image_ref AGENT: the ref the supervisor maps and runs --pull=never — the ghcr
+# pull ref in --pull mode, the local-build ref otherwise.
+image_ref() { if [ "$PULL" = 1 ]; then card_registry "$1"; else card_artifact "$1"; fi; }
+
+# Each agent is a linux/amd64 OCI image. Build mode builds it and asserts its
+# digest reproduces the card's artifact; --pull mode fetches the card's published
+# image from ghcr by its pinned digest (the operator-side fetch) — no build, so
+# the registry digest is the only consented anchor the leaf can be bound to.
 for a in $AGENTS; do
-	BUILT="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
-	WANT="$(card_artifact "$a")"
-	[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; the rag agents need hub v0.1.7 or later"
-	[ "$BUILT" = "$WANT" ] || skip_or_fail "this $HUB_GO/$PODMAN_PIN build does not reproduce $a's pinned digest ($BUILT != $WANT)"
+	if [ "$PULL" = 1 ]; then
+		REF="$(card_registry "$a")" || fail "could not read $a's card"
+		[ -n "$REF" ] || fail "$a's card has no registry (pull) form; --pull needs a hub at v0.1.8 or later"
+		# Shape-check before the ref reaches `podman` (and, unquoted, refspawn.yaml):
+		# it must be this agent's own ghcr repo with a 64-hex sha256 digest, nothing else.
+		case "$REF" in
+		ghcr.io/agenthof/"$a"@sha256:*) ;;
+		*) fail "$a's card names an unexpected registry ref: $REF" ;;
+		esac
+		DIG="${REF##*@sha256:}"
+		{ [ "${#DIG}" = 64 ] && [ -z "${DIG//[0-9a-f]/}" ]; } || fail "$a's registry ref has a malformed digest (want 64 lowercase hex): $REF"
+		if ! podman pull "$REF" >"$WORK/pull-$a.err" 2>&1; then
+			tail -n 3 "$WORK/pull-$a.err" >&2 2>/dev/null || true
+			# A pinned digest the registry does not serve is a provenance FAILURE (the
+			# card and ghcr disagree), not an environmental skip; network or an
+			# unauthorized (private package) is environmental → skip_or_fail.
+			if grep -qiE "manifest unknown|no such manifest|unknown manifest|unknown blob" "$WORK/pull-$a.err"; then
+				fail "$a: ghcr does not serve the card's pinned registry digest $REF — the signed card and the registry disagree"
+			fi
+			skip_or_fail "could not pull $a image $REF (network, or 'unauthorized' = the ghcr package is private: make it public at github.com/orgs/agenthof/packages)"
+		fi
+	else
+		BUILT="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
+		WANT="$(card_artifact "$a")"
+		[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; the rag agents need hub v0.1.7 or later"
+		[ "$BUILT" = "$WANT" ] || skip_or_fail "this $HUB_GO/$PODMAN_PIN build does not reproduce $a's pinned digest ($BUILT != $WANT)"
+	fi
 done
 
 # --- the checks that read provider logs, the store and the MCP stream. One
@@ -472,10 +538,10 @@ confiner: podman
 socket: $SUP_DIR/refspawn.sock
 spawn_root: $SPAWN_ROOT
 images:
-  router-chat: $(card_artifact router-chat)
-  rag-gnotes-ingest: $(card_artifact rag-gnotes-ingest)
-  rag-retrieve: $(card_artifact rag-retrieve)
-  rag-research: $(card_artifact rag-research)
+  router-chat: $(image_ref router-chat)
+  rag-gnotes-ingest: $(image_ref rag-gnotes-ingest)
+  rag-retrieve: $(image_ref rag-retrieve)
+  rag-research: $(image_ref rag-research)
 timeout: 5m
 ready_timeout: 60s
 limits:
@@ -591,8 +657,16 @@ ENROLL_ARGS=("${ARGS[@]}")
 AGENTHOF="$WORK/agenthof"
 for a in $AGENTS; do
 	enroll_agent "$HUB_DIR/agents/$a/card.json" "$a" "$CFG"
-	printf '%s\n' "$ENROLL_OUT" | grep -q "podman (a digest-pinned image reference)" || { echo "$ENROLL_OUT"; fail "enroll of $a did not offer the image mapping for the podman tier"; }
-	grep -q "$(card_artifact "$a")" "$CFG/agents/$a.yaml" || fail "the enrolled $a does not record the consented image"
+	# The v0.1.8 cards carry both image forms, so enroll discloses BOTH podman
+	# mappings — the build (localhost) ref and the pull (ghcr) ref. Assert each is
+	# offered, whichever way this run obtained the image. (An older v0.1.7 HUB_DIR
+	# has no registry form; skip that grep rather than match the empty string.)
+	REG="$(card_registry "$a")"
+	printf '%s\n' "$ENROLL_OUT" | grep -qF "$(card_artifact "$a")" || { echo "$ENROLL_OUT"; fail "enroll of $a did not offer the build (localhost) image mapping for the podman tier"; }
+	[ -z "$REG" ] || printf '%s\n' "$ENROLL_OUT" | grep -qF "$REG" || { echo "$ENROLL_OUT"; fail "enroll of $a did not offer the registry (ghcr/pull) image mapping for the podman tier"; }
+	grep -q "$(card_artifact "$a")" "$CFG/agents/$a.yaml" || fail "the enrolled $a does not record the consented build image"
+	# Pull mode's load-bearing provenance is the registry form; assert it is recorded.
+	[ "$PULL" = 0 ] || grep -qF "$REG" "$CFG/agents/$a.yaml" || fail "the enrolled $a does not record the consented registry (pull) image"
 done
 stamp() { # $1 = agent, $2 = grounding
 	! grep -q '^grounding:' "$CFG/agents/$1.yaml" || fail "the card already sets grounding for $1; the operator stamp would duplicate it"
@@ -627,6 +701,31 @@ ask() {
 }
 # ran_ok AGENT: the ask just run picked AGENT/AGENT and its leaf ran contained:
 # sets ASK_RUN, LEAF (the leaf's run id) and LEAF_LEDGER.
+# assert_admitted AGENT LEDGER: the agent's leaf was admitted by the digest for
+# THIS mode and NOT by the other mode's digest. The card is dual-pinned (a local
+# build digest and a ghcr registry digest), podman admission is set-based, and a
+# build and a pull of one agent share a .Id — so a mixed image store would carry
+# both digests in the measured set and let a run pass on the wrong one. Requiring
+# the expected digest present AND the other absent refuses that store. It never
+# deletes images; a mixed store prints the id to remove (an untag is not enough —
+# podman keeps the digest, so the whole record must go).
+assert_admitted() {
+	local ag="$1" lg="$2" ran dset want other label id
+	ran="$(ran_of "$lg" "$ag")"
+	[ "$(printf '%s\n' "$ran" | awk '{print $1}')" = oci-image ] || { echo "$ran"; fail "$ag: the spawn's child_artifact is not an oci-image"; }
+	dset="$(printf '%s\n' "$ran" | cut -d' ' -f2- | tr ' ' '\n')"   # the measured digest set
+	if [ "$PULL" = 1 ]; then
+		label=registry; want="$(card_registry "$ag" | cut -d@ -f2)"; other="$(card_artifact "$ag" | cut -d@ -f2)"
+	else
+		label=build; want="$(card_artifact "$ag" | cut -d@ -f2)"; other="$(card_registry "$ag" | cut -d@ -f2)"
+	fi
+	printf '%s\n' "$dset" | grep -qxF "$want" || { echo "$ran"; fail "$ag: the measured digest set does not carry the expected $label digest $want"; }
+	if [ -n "$other" ] && printf '%s\n' "$dset" | grep -qxF "$other"; then
+		echo "$ran"
+		id="$(podman image inspect "$(image_ref "$ag")" --format '{{.Id}}' 2>/dev/null || true)"
+		fail "$ag: the measured set ALSO carries the other-mode digest $other — the image store is mixed (a localhost build and a ghcr pull of $ag share one image record), so admission could match the wrong digest and this run proves nothing; remove the WHOLE record by id and re-run (the script re-pulls): podman rmi -f ${id:-<id of $(image_ref "$ag")>}"
+	fi
+}
 ran_ok() {
 	local a="$1" c
 	[ "$ASK_RC" = 0 ] || fail "ask for $a exited $ASK_RC"
@@ -636,9 +735,10 @@ ran_ok() {
 	al="$(ledger "$ASK_RUN")"
 	[ "$(count "$al" spawn succeeded)" = 2 ] || fail "$a: expected two succeeded spawns (the classifier, the leaf) on the ask ledger"
 	[ "$(field "$al" workflow_finished status)" = succeeded ] || fail "$a: the ask run did not finish succeeded"
-	local RAN; RAN="$(ran_of "$al" "$a")"
-	[ "$(printf '%s\n' "$RAN" | awk '{print $1}')" = oci-image ] || { echo "$RAN"; fail "$a: the spawn's child_artifact is not an oci-image"; }
-	printf '%s\n' "$RAN" | cut -d' ' -f2- | tr ' ' '\n' | grep -qx "$(card_artifact "$a" | cut -d@ -f2)" || { echo "$RAN"; fail "$a: the recorded digest set does not carry the card's pinned digest"; }
+	# The picked leaf AND the classifier (router-chat, spawned on every ask) are both
+	# pulled/built images; admit-check each, so a mixed store cannot slip either in.
+	assert_admitted "$a" "$al"
+	assert_admitted router-chat "$al"
 	[ "$(field "$al" spawn child_confiner succeeded | sort -u)" = podman ] || fail "$a: a spawn does not record the podman tier"
 	for c in $(field "$al" spawn child_run_id succeeded); do
 		grep -q "compartment started.*child=$c.*compartment=agenthof-spawn-$c-" "$WORK/sup-tail.err" || fail "$a: child $c did not run in a compartment named for it"
@@ -778,8 +878,13 @@ done
 CID="${LEAF_CTR#agenthof-spawn-}"; CID="${CID%-rag-retrieve}"
 NETMODE="$(podman inspect "$LEAF_CTR" --format '{{.HostConfig.NetworkMode}}')"
 [ "$NETMODE" = none ] || fail "the leaf's network mode is $NETMODE, not none"
-INSP_IMG="$(podman inspect "$LEAF_CTR" --format '{{.ImageName}}')"
-printf '%s' "$INSP_IMG" | grep -q "localhost/rag-retrieve" || fail "the leaf runs $INSP_IMG, not the rag-retrieve image"
+# Compare the IMAGE ID the container runs against the mapped ref's id (not the
+# name): a pulled image carries a ghcr name and a mixed store carries several, so
+# a name grep is mode-fragile; the id is exact in both modes.
+INSP_ID="$(podman inspect "$LEAF_CTR" --format '{{.Image}}')" || fail "could not inspect the rag-retrieve leaf container"
+WANT_ID="$(podman image inspect "$(image_ref rag-retrieve)" --format '{{.Id}}')" || fail "could not inspect the mapped rag-retrieve image"
+[ -n "$WANT_ID" ] || fail "could not resolve the mapped rag-retrieve image id"
+[ "${INSP_ID#sha256:}" = "${WANT_ID#sha256:}" ] || fail "the leaf runs image $INSP_ID, not the mapped rag-retrieve image $WANT_ID"
 MOUNTS="$(podman inspect "$LEAF_CTR" --format '{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}}{{"\n"}}{{end}}')"
 # Exactly two mounts: this child's own /work volume and its own socket dir — nothing else.
 VOLUMES="$(printf '%s' "$MOUNTS" | awk '$1=="volume"')"
@@ -832,4 +937,8 @@ for secret in "$AGENTHOF_GATEWAY_KEY" "$MEMORY_TOKEN" "$DRIVE_BRIDGE_BEARER"; do
 done
 echo "no leak: no host-side credential reached any ledger or artifact — ok"
 
-echo "e2e-rag-podman: PASS"
+if [ "$PULL" = 1 ]; then
+	echo "e2e-rag-podman: PASS (--pull: every leaf admitted by the card's REGISTRY digest, pulled from ghcr; no local build present)"
+else
+	echo "e2e-rag-podman: PASS (build: every leaf admitted by the reproduced local-build digest)"
+fi
