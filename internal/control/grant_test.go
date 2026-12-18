@@ -11,7 +11,23 @@ import (
 	"github.com/agenthof/agenthof/internal/ledger"
 )
 
+// grantEvent builds a successful event; a grant payload is made to satisfy
+// the consent invariant (widened, with a digest) and a revoke payload to
+// narrow, unless the caller built it otherwise.
 func grantEvent(action string, g *control.GrantChange) control.Event {
+	if g != nil && action == "grant" {
+		c := *g
+		c.Widened = true
+		if c.AcceptSHA256 == "" {
+			c.AcceptSHA256 = enrollDigest
+		}
+		g = &c
+	}
+	if g != nil && action == "revoke" {
+		c := *g
+		c.Widened, c.AcceptSHA256 = false, ""
+		g = &c
+	}
 	return control.Event{Action: action, Agent: "dana-agent", Outcome: "success", Grant: g,
 		Invoker: identity.Static("dana@example.com"), Witness: control.CaptureWitness()}
 }
@@ -43,7 +59,7 @@ func TestGrantRevokeRoundTripAndRender(t *testing.T) {
 				t.Fatal(err)
 			}
 			g := d.Grant
-			if g == nil || g.Kind != "tool" || g.Resource != "drive" || len(g.Tools) != 2 || g.Mode != "read-only" || !g.Widened || d.Action != action {
+			if g == nil || g.Kind != "tool" || g.Resource != "drive" || len(g.Tools) != 2 || g.Mode != "read-only" || g.Widened != (action == "grant") || d.Action != action {
 				t.Fatalf("payload did not round-trip: %+v", g)
 			}
 			if strings.Contains(line, "config_hash") {
@@ -138,6 +154,113 @@ func TestUnknownActionRendersBareAction(t *testing.T) {
 	out := control.Render([]ledger.Record{{Raw: []byte(line)}}, ledger.Head{Count: 1}, nil)
 	if !strings.Contains(out, "future_op") {
 		t.Fatalf("unknown action must degrade to the bare action:\n%s", out)
+	}
+}
+
+func TestGrantShapeConsentInvariant(t *testing.T) {
+	cases := map[string]struct {
+		action string
+		mut    func(*control.GrantChange)
+	}{
+		"grant not widened":     {"grant", func(g *control.GrantChange) { g.Widened = false }},
+		"grant without digest":  {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = "" }},
+		"grant short digest":    {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = "abc" }},
+		"grant upper digest":    {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = strings.ToUpper(enrollDigest) }},
+		"revoke widened":        {"revoke", func(g *control.GrantChange) { g.Widened = true }},
+		"revoke carries digest": {"revoke", func(g *control.GrantChange) { g.AcceptSHA256 = enrollDigest }},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := grantEvent(c.action, toolChange())
+			g := *e.Grant
+			c.mut(&g)
+			e.Grant = &g
+			if _, err := control.Append(filepath.Join(t.TempDir(), "control.jsonl"), e); err == nil {
+				t.Fatal("must be rejected")
+			}
+		})
+	}
+	// a refusal may carry a payload without the digest or the widening flag.
+	e := grantEvent("grant", toolChange())
+	g := *e.Grant
+	g.Widened, g.AcceptSHA256 = false, ""
+	e.Grant, e.Outcome = &g, "refused"
+	e.Reason = &control.Reason{Code: control.CodeConsentDeclined, Message: "declined"}
+	if _, err := control.Append(filepath.Join(t.TempDir(), "control.jsonl"), e); err != nil {
+		t.Fatalf("a refusal is not held to the success invariant: %v", err)
+	}
+}
+
+func TestValidateGrantBounds(t *testing.T) {
+	if err := control.ValidateGrant(toolChange()); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", control.MaxEnrollRequestedLen+1)
+	for name, mut := range map[string]func(*control.GrantChange){
+		"resource": func(g *control.GrantChange) { g.Resource = strings.Repeat("r", 65) },
+		"tools":    func(g *control.GrantChange) { g.Tools = make([]string, control.MaxEnrollRequested+1) },
+		"entry":    func(g *control.GrantChange) { g.Tools = []string{long} },
+		"mode":     func(g *control.GrantChange) { g.Mode = long },
+		"kind":     func(g *control.GrantChange) { g.Kind = "x" },
+	} {
+		g := *toolChange()
+		mut(&g)
+		if err := control.ValidateGrant(&g); err == nil {
+			t.Errorf("%s: over-bound payload accepted", name)
+		}
+	}
+	// the reported field is deterministic
+	g := *toolChange()
+	g.Mode, g.From, g.To = long, long, long
+	for i := 0; i < 20; i++ {
+		if err := control.ValidateGrant(&g); err == nil || !strings.Contains(err.Error(), "mode is") {
+			t.Fatalf("want a stable mode error, got %v", err)
+		}
+	}
+}
+
+func TestRevokeRenderDistinguishesNarrowingFromRemoval(t *testing.T) {
+	cases := []struct {
+		name string
+		g    *control.GrantChange
+		want string
+		not  string
+	}{
+		{"narrowing", &control.GrantChange{Kind: "tool", Resource: "docs", Mode: "read-only"}, "docs narrowed to read-only for agent dana-agent", "revoked"},
+		{"whole grant removed", &control.GrantChange{Kind: "tool", Resource: "docs"}, "tools * on docs revoked from agent dana-agent", "narrowed"},
+		{"tools removed", &control.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"read"}}, "tools read on docs revoked from agent dana-agent", "narrowed"},
+		{"model cleared", &control.GrantChange{Kind: "model", From: "fast"}, "model fast -> (none) revoked from agent dana-agent", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "control.jsonl")
+			if _, err := control.Append(p, grantEvent("revoke", c.g)); err != nil {
+				t.Fatal(err)
+			}
+			out := renderOne(t, p)
+			if !strings.Contains(out, c.want) || (c.not != "" && strings.Contains(out, c.not)) {
+				t.Fatalf("render:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestRefusedGrantRendersItsOutcome(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "control.jsonl")
+	e := grantEvent("grant", toolChange())
+	e.Outcome = "refused"
+	e.Reason = &control.Reason{Code: control.CodeConsentDeclined, Message: "declined"}
+	if _, err := control.Append(p, e); err != nil {
+		t.Fatal(err)
+	}
+	if out := renderOne(t, p); !strings.Contains(out, "refused") || strings.Contains(out, "granted to agent") {
+		t.Fatalf("a refused grant must not read as done:\n%s", out)
+	}
+	// an action this binary does not know still shows a non-success outcome.
+	line := `{"v":"control/1","seq":1,"time":"2026-12-18T00:00:00Z","action":"future_op","outcome":"refused","invoker":{},"witness":{},"prev":""}`
+	out := control.Render([]ledger.Record{{Raw: []byte(line)}}, ledger.Head{Count: 1}, nil)
+	if !strings.Contains(out, "future_op refused") {
+		t.Fatalf("unknown action must carry its outcome:\n%s", out)
 	}
 }
 

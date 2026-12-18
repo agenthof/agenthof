@@ -156,6 +156,11 @@ func label(rec record) string {
 	case "grant", "revoke":
 		return grantLabel(rec)
 	default:
+		// An action this binary does not know: name it, and never let a
+		// refusal or error read as a completed action.
+		if rec.Outcome != "" && rec.Outcome != "success" {
+			return rec.Action + " " + rec.Outcome
+		}
 		return rec.Action
 	}
 }
@@ -175,6 +180,15 @@ func grantLabel(rec record) string {
 	var what string
 	switch g.Kind {
 	case "tool":
+		// A revoke carrying a mode and no tools is a mode narrowing: the agent
+		// still holds the grant, read-only. Whole-grant removal carries no mode.
+		if rec.Action == "revoke" && g.Mode == "read-only" && len(g.Tools) == 0 {
+			what := origin.Clean(g.Resource) + " narrowed to read-only"
+			if rec.Outcome == "success" {
+				return what + " for agent " + agent
+			}
+			return rec.Action + " " + what + " for agent " + agent + " " + rec.Outcome
+		}
 		tools := "*"
 		if len(g.Tools) > 0 {
 			cleaned := make([]string, len(g.Tools))
@@ -188,7 +202,15 @@ func grantLabel(rec record) string {
 			what += " (" + origin.Clean(g.Mode) + ")"
 		}
 	case "model", "embedding":
-		what = g.Kind + " " + origin.Clean(g.From) + " -> " + origin.Clean(g.To)
+		from := "(none)"
+		if g.From != "" {
+			from = origin.Clean(g.From)
+		}
+		to := "(none)"
+		if g.To != "" {
+			to = origin.Clean(g.To)
+		}
+		what = g.Kind + " " + from + " -> " + to
 	default:
 		what = origin.Clean(g.Kind)
 	}

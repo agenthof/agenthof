@@ -750,3 +750,21 @@ func TestRevokeToolRefusesToolsViaMergeKey(t *testing.T) {
 		t.Fatal("refused revoke modified the node")
 	}
 }
+
+func TestSetAgentModelReportsMergeSuppliedValueAsFrom(t *testing.T) {
+	for _, key := range []string{"model", "embedding_model"} {
+		n := parseAgent(t, "name: m\n<<: {"+key+": fast}\n")
+		ch, err := SetAgentModel(n, key == "embedding_model", "slow")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ch.From != "fast" || ch.To != "slow" || !ch.Widened {
+			t.Fatalf("%s: change must report the merged value as From: %+v", key, ch)
+		}
+		// re-setting the effective merged value is a no-op, not a spurious widen
+		n = parseAgent(t, "name: m\n<<: {"+key+": fast}\n")
+		if ch, err := SetAgentModel(n, key == "embedding_model", "fast"); err != nil || !ch.NoOp() {
+			t.Fatalf("%s: setting the merged value must be a no-op: %+v %v", key, ch, err)
+		}
+	}
+}

@@ -19,6 +19,7 @@ const grantGateway = `models:
 tools:
   docs: {kind: mcp, url: https://mcp.example.test/x, credential_source: static_env, token_env: T, read_only_tools: [search, read]}
   wiki: {kind: mcp, url: https://mcp.example.test/w, credential_source: static_env, token_env: T, read_only_tools: [find]}
+  bare: {kind: mcp, url: https://mcp.example.test/b, credential_source: static_env, token_env: T}
 `
 
 // grantEnv installs a configuration with an admin role holding grant and
@@ -287,7 +288,8 @@ func TestGrantInvalidRequestsWriteNothing(t *testing.T) {
 		"bad mode":         {"grant", "orch", "--tool", "wiki", "--mode", "rw"},
 		"no target":        {"grant", "orch"},
 		"two targets":      {"grant", "orch", "--tool", "wiki", "--model", "slow"},
-		"read-only default on a resource with none": {"grant", "orch", "--tool", "wiki", "--tools", "other"},
+		"tool outside the resource read_only_tools":             {"grant", "orch", "--tool", "wiki", "--tools", "other"},
+		"read-only grant on a resource with no read_only_tools": {"grant", "orch", "--tool", "bare", "--mode", "read-only"},
 	}
 	wantMsg := map[string]string{
 		"unknown agent":    "is not an agent",
@@ -296,7 +298,8 @@ func TestGrantInvalidRequestsWriteNothing(t *testing.T) {
 		"bad mode":         "--mode must be",
 		"no target":        "exactly one of",
 		"two targets":      "exactly one of",
-		"read-only default on a resource with none": "would not pass validation",
+		"tool outside the resource read_only_tools":             "would not pass validation",
+		"read-only grant on a resource with no read_only_tools": "would not pass validation",
 	}
 	for name, c := range cases {
 		code, out := runRegistry(t, cfg, ctl, c...)
@@ -328,7 +331,7 @@ func TestGrantDisclosesBeyondCardVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	if !strings.Contains(out, "beyond what card version 1.2.3 requested") {
+	if !strings.Contains(out, "may go beyond what card version 1.2.3 requested") {
 		t.Fatalf("no provenance disclosure:\n%s", out)
 	}
 }
@@ -502,5 +505,74 @@ func TestGrantRecheckUnderLockRefusesChangedInstalledConfig(t *testing.T) {
 	}
 	if e := lastControlEvent(t, ctl); e.Action == "grant" {
 		t.Fatalf("a grant record was written: %+v", e)
+	}
+}
+
+func TestRevokeModeNarrowingThatStrandsAWriteOnlyToolRefused(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search, publish], mode: read-write}\n")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs", "--mode", "read-only")
+	if code == 0 || !strings.Contains(out, "would not pass validation") {
+		t.Fatalf("want validation refusal, got %d: %s", code, out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("a refused narrowing wrote something")
+	}
+}
+
+func TestGrantRefusesEditThroughYAMLAnchor(t *testing.T) {
+	cases := map[string]struct {
+		agent string
+		args  []string
+	}{
+		"anchored mode aliased on another grant": {
+			"name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: &m read-only}\n  - {resource: wiki, tools: [find], mode: *m}\n",
+			[]string{"grant", "orch", "--tool", "docs", "--mode", "read-write"},
+		},
+		"anchored model aliased as embedding_model": {
+			"name: orch\nendpoint: http://localhost:9\nmodel: &x fast\nembedding_model: *x\n",
+			[]string{"grant", "orch", "--model", "slow"},
+		},
+		"anchored tools list aliased on another grant": {
+			"name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: &t [search], mode: read-only}\n  - {resource: wiki, tools: *t, mode: read-write}\n",
+			[]string{"grant", "orch", "--tool", "docs", "--tools", "read"},
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, ctl := grantEnv(t, "", c.agent)
+			ag := filepath.Join(cfg, "agents/orch.yaml")
+			beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+			code, out := runRegistry(t, cfg, ctl, c.args...)
+			if code == 0 || !strings.Contains(out, "YAML anchor") || strings.Contains(out, "accept-digest") {
+				t.Fatalf("want anchor refusal, got %d: %s", code, out)
+			}
+			if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+				t.Fatal("a refused edit wrote something")
+			}
+		})
+	}
+}
+
+func TestGrantRefusesOverCapPayloadBeforeWriting(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	long := strings.Repeat("t", control.MaxEnrollRequestedLen+1)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "docs", "--tools", long)
+	if code == 0 || strings.Contains(out, "accept-digest") {
+		t.Fatalf("an over-cap grant must be refused before disclosure: %d %s", code, out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("an over-cap grant wrote something")
+	}
+}
+
+func TestRevokeModeNarrowingRecordedAndDescribedAsNarrowing(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n")
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs", "--mode", "read-only")
+	if code != 0 || !strings.Contains(out, "narrows tool access") || strings.Contains(out, "revokes tool access") {
+		t.Fatalf("narrowing must not read as removal: %d %s", code, out)
 	}
 }

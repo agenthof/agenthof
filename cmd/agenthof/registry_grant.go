@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -359,6 +360,21 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			return p, false, refuse("the edited agent file does not parse: %v; nothing written", err)
 		}
 		p.def.SourceFile = cur.SourceFile
+		// The edit may change only the targeted field. A YAML anchor or merge
+		// can make one rewritten node also supply another field (an anchored
+		// value aliased elsewhere, a merged-in model); that second change
+		// would be neither disclosed nor recorded, so it is refused.
+		var was config.AgentDef
+		if err := yaml.Unmarshal(raw, &was); err != nil {
+			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
+		}
+		was.SourceFile = cur.SourceFile
+		if !onlyTargetChanged(was, p.def, req) {
+			return p, false, refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
+		}
+		if err := control.ValidateGrant(toControlGrant(p, "")); err != nil {
+			return p, false, refuse("%v; nothing written", err)
+		}
 		// Validate the proposed state with the registry's own checks, in
 		// memory: nothing is written unless it passes.
 		cand := workCfg
@@ -391,7 +407,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		_, _ = fmt.Fprintf(out, "registry grant: proposed widening for agent %q\n", origin.Clean(agent))
 		_, _ = fmt.Fprint(out, describeChange(p))
 		if prov := p.def.Provenance; prov != nil {
-			_, _ = fmt.Fprintf(out, "note: this agent was enrolled from card version %s; this widening goes beyond what card version %s requested\n",
+			_, _ = fmt.Fprintf(out, "note: this agent was enrolled from card version %s; this widening may go beyond what card version %s requested\n",
 				origin.Clean(prov.CardVersion), origin.Clean(prov.CardVersion))
 		}
 		_, _ = fmt.Fprint(out, dirNote)
@@ -477,6 +493,30 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	_, _ = fmt.Fprint(out, dirNote)
 	_, _ = fmt.Fprintf(out, "next: agenthof apply --config %s\n", *cfgDir)
 	return 0
+}
+
+// onlyTargetChanged reports whether before and after differ at most in the
+// field req targets: the model, the embedding model, or the grants on
+// req.resource. Everything else must be unchanged.
+func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
+	mask := func(a config.AgentDef) config.AgentDef {
+		switch req.kind {
+		case "model":
+			a.Model = ""
+		case "embedding":
+			a.EmbeddingModel = ""
+		default:
+			var kept []config.ToolGrant
+			for _, g := range a.Tools {
+				if g.Resource != req.resource {
+					kept = append(kept, g)
+				}
+			}
+			a.Tools = kept
+		}
+		return a
+	}
+	return reflect.DeepEqual(mask(before), mask(after))
 }
 
 // ifModeSet is the narrowing mode a revoke asks for: empty unless --mode was
@@ -588,6 +628,9 @@ func describeChange(p grantProposal) string {
 		if c.Widened {
 			return fmt.Sprintf("tool access on %q:\n  before: %s\n  after:  %s\n",
 				origin.Clean(c.Resource), fmtGrants(grantsFor(p.before, c.Resource)), fmtGrants(grantsFor(p.def.Tools, c.Resource)))
+		}
+		if c.Mode == "read-only" && len(c.Tools) == 0 {
+			return fmt.Sprintf("change narrows tool access: resource %q stays granted, now read-only\n", origin.Clean(c.Resource))
 		}
 		tools := "all tools (\"*\")"
 		if len(c.Tools) > 0 {

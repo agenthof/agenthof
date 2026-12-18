@@ -145,13 +145,20 @@ type Event struct {
 // here so this package need not import config. The agent is the record's own
 // Agent field.
 type GrantChange struct {
-	Kind     string   `json:"kind"`               // "tool" | "model" | "embedding"
-	Resource string   `json:"resource,omitempty"` // tool kind only
-	Tools    []string `json:"tools,omitempty"`    // tool kind only; empty means all ("*")
-	Mode     string   `json:"mode,omitempty"`     // tool kind only
-	From     string   `json:"from,omitempty"`     // scalar kinds: previous value
-	To       string   `json:"to,omitempty"`       // scalar kinds: new value
-	Widened  bool     `json:"widened,omitempty"`  // the change added reach
+	Kind     string `json:"kind"`               // "tool" | "model" | "embedding"
+	Resource string `json:"resource,omitempty"` // tool kind only
+	// Tools: tool kind only. On a grant, empty means all ("*"). On a revoke,
+	// the tools taken away; empty means the whole grant was removed, unless
+	// Mode is set (see Mode).
+	Tools []string `json:"tools,omitempty"`
+	// Mode: tool kind only. On a revoke, a mode with no tools means the grant
+	// was NARROWED to that mode and the agent still holds it (a tool removal
+	// or whole-grant removal carries no mode). Renderers must not read it as
+	// access removed.
+	Mode    string `json:"mode,omitempty"`
+	From    string `json:"from,omitempty"`    // scalar kinds: previous value
+	To      string `json:"to,omitempty"`      // scalar kinds: new value
+	Widened bool   `json:"widened,omitempty"` // the change added reach
 	// AcceptSHA256 is the lowercase hex digest of the post-edit agent file the
 	// operator consented to; set on a successful grant, empty on a revoke.
 	AcceptSHA256 string `json:"accept_sha256,omitempty"`

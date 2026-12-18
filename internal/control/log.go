@@ -206,25 +206,50 @@ func checkGrantShape(e Event) error {
 		}
 		return nil
 	}
+	if err := ValidateGrant(g); err != nil {
+		return fmt.Errorf("control: %s: %w", e.Action, err)
+	}
+	// The consent invariant, encoded structurally: a successful grant is a
+	// widening that carries the digest the operator consented to; a
+	// successful revoke is a narrowing and carries none.
+	if e.Outcome == "success" {
+		switch {
+		case e.Action == "grant" && (!g.Widened || !grantDigestRE.MatchString(g.AcceptSHA256)):
+			return errors.New("control: a successful grant must be a widening carrying a 64-hex accept_sha256")
+		case e.Action == "revoke" && (g.Widened || g.AcceptSHA256 != ""):
+			return errors.New("control: a successful revoke must narrow and carry no accept_sha256")
+		}
+	}
+	return nil
+}
+
+var grantDigestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ValidateGrant applies Append's bounds for a grant or revoke payload, so a
+// caller can refuse an over-bound change before it writes anything.
+func ValidateGrant(g *GrantChange) error {
+	if g == nil {
+		return errors.New("no grant payload")
+	}
 	switch g.Kind {
 	case "tool", "model", "embedding":
 	default:
-		return fmt.Errorf("control: %s kind %q is not tool, model or embedding", e.Action, g.Kind)
+		return fmt.Errorf("kind %q is not tool, model or embedding", g.Kind)
 	}
 	if len(g.Resource) > maxEnrollMCPResourceLen {
-		return fmt.Errorf("control: %s resource must be at most %d bytes", e.Action, maxEnrollMCPResourceLen)
+		return fmt.Errorf("resource must be at most %d bytes", maxEnrollMCPResourceLen)
 	}
 	if len(g.Tools) > MaxEnrollRequested {
-		return fmt.Errorf("control: %s lists %d tools; the cap is %d", e.Action, len(g.Tools), MaxEnrollRequested)
+		return fmt.Errorf("lists %d tools; the cap is %d", len(g.Tools), MaxEnrollRequested)
 	}
 	for _, s := range g.Tools {
 		if len(s) > MaxEnrollRequestedLen {
-			return fmt.Errorf("control: a %s tool entry is %d bytes; the cap is %d", e.Action, len(s), MaxEnrollRequestedLen)
+			return fmt.Errorf("a tool entry is %d bytes; the cap is %d", len(s), MaxEnrollRequestedLen)
 		}
 	}
-	for name, s := range map[string]string{"mode": g.Mode, "from": g.From, "to": g.To, "accept_sha256": g.AcceptSHA256} {
-		if len(s) > MaxEnrollRequestedLen {
-			return fmt.Errorf("control: %s %s is %d bytes; the cap is %d", e.Action, name, len(s), MaxEnrollRequestedLen)
+	for _, f := range []struct{ name, val string }{{"mode", g.Mode}, {"from", g.From}, {"to", g.To}, {"accept_sha256", g.AcceptSHA256}} {
+		if len(f.val) > MaxEnrollRequestedLen {
+			return fmt.Errorf("%s is %d bytes; the cap is %d", f.name, len(f.val), MaxEnrollRequestedLen)
 		}
 	}
 	return nil

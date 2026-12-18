@@ -447,6 +447,11 @@ func SetAgentModel(agent *yaml.Node, embedding bool, model string) (GrantChange,
 	}
 	change := GrantChange{Agent: agentName(agent)}
 	cur := scalarValue(mapValue(agent, key))
+	if cur == "" {
+		// A merge key may supply the value the agent effectively holds today;
+		// an explicit key then overrides it, and From reports what it was.
+		cur = mergedValue(agent, key)
+	}
 	if model == "" {
 		if mergedHas(agent, key) {
 			return GrantChange{}, fmt.Errorf("%s is supplied through a YAML merge key (<<); remove it there by hand", key)
@@ -574,6 +579,19 @@ func mergedHas(m *yaml.Node, key string) bool {
 		}
 	}
 	return false
+}
+
+// mergedValue is the non-empty value a merge key supplies for key, or "".
+func mergedValue(m *yaml.Node, key string) string {
+	for _, src := range mergeSources(m) {
+		if v := scalarValue(mapValue(src, key)); v != "" {
+			return v
+		}
+		if v := mergedValue(src, key); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // refuseMergedTools refuses an edit when the agent has no direct tools: key

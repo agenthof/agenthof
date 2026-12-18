@@ -602,6 +602,9 @@ func rewriteAgentEndpoints(root, endpoint string) error {
 		if err != nil {
 			return err
 		}
+		if strings.Contains(string(b), "\nprovenance:") {
+			return nil // a spawn-only (enrolled) agent declares no endpoint
+		}
 		lines := strings.Split(string(b), "\n")
 		found := false
 		for i, line := range lines {
