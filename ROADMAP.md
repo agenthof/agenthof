@@ -245,6 +245,17 @@ The governed core is real and runnable today:
   inert. The pin is your vetted install path, not a measurement of the MCP's
   code. Remote MCP enrollment, a secret store beyond environment variables
   and launch attestation are later.
+- **Editing an agent's rights, one grant at a time** — `agenthof registry grant`
+  and `agenthof registry revoke` widen or narrow a single agent's tool grants,
+  chat model or embedding model in your working configuration, without
+  hand-editing YAML. A grant shows the effective before and after and the digest
+  of the edited file, and writes nothing until you re-run it accepting that
+  digest; a revoke narrows without a prompt. Each is authorized as its own
+  control operation, so a role can be allowed to narrow without being allowed to
+  widen, and each is recorded on the control ledger. Neither installs anything:
+  the change is law only once you run `agenthof apply`. An edit that a YAML
+  anchor or merge key would spread to a second field is refused rather than
+  guessed at.
 - **Routing a prompt to an installed agent** — `agenthof ask "…"` is an
   orchestrator that answers nothing itself: it establishes a governed run of
   its own, asks an installed classifier which of the operator's agents fits the

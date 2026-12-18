@@ -579,8 +579,8 @@ something it does not) is reported, written nowhere and recorded nowhere.
 ### What gets written
 
 Under the same writer lock `apply` takes, Agenthof edits the agent's file in
-the **working** configuration in place (other entries keep their layout; a
-removed grant takes the comment written above it with it). It then reloads and
+the **working** configuration in place (comments and key order are kept, the exact
+bytes are not; a removed grant takes the comment written above it with it). It then reloads and
 re-validates the written configuration, and only then records the event. Any
 failure before that reverts the edit.
 
@@ -638,7 +638,9 @@ Only what ships is a guarantee.
   request, not that it is in force.
 - **A crash can split the write from the record.** If the process dies after
   the file is edited but before the event is appended, the file is changed
-  with no record. The ledger is the limited, not-tamper-proof
+  with no record. And if the append reaches disk but returns an error, the
+  edit is reverted while a recorded success remains that describes a change
+  no longer in the file. The ledger is the limited, not-tamper-proof
   evidence described in [`concepts.md`](concepts.md), not a guarantee that no
   one else wrote the configuration.
 
