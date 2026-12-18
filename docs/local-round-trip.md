@@ -38,13 +38,20 @@ leaves behind. It is not a production deployment.
   ollama pull llama3.2:3b
   ```
 
-- **A checkout of the agents hub at `v0.1.7`.** The round trip enrolls the hub's
+- **A checkout of the agents hub at `v0.1.8`.** The round trip enrolls the hub's
   signed `router-chat` (the classifier) and `generic-chat` (the answerer), and
   under `--rag` the three signed rag agents:
 
   ```
-  git clone --branch v0.1.7 https://github.com/agenthof/hub.git
+  git clone --branch v0.1.8 https://github.com/agenthof/hub.git
   ```
+
+  On the podman tier you can pass `--pull` to **fetch** each agent's published
+  image from the registry (`ghcr.io/agenthof/<agent>@sha256:...`, the pull form
+  the `v0.1.8` cards pin) instead of building it from source. The confiner
+  admits the pulled image because its digest set contains the consented digest;
+  the engine itself never pulls (the tier runs `--pull=never`). Without `--pull`
+  the tier builds each image reproducibly, as before.
 
 ## Run it
 
@@ -129,9 +136,12 @@ In order:
    agent from the menu, the answerer runs as a governed child, and you get the
    answer and the receipt.
 6. **Stops** the processes and the LiteLLM container and removes the work
-   directory. On Linux the agent images it built stay in your local podman store
-   (remove them with `podman image rm localhost/generic-chat localhost/router-chat`,
-   and under `--rag` also `localhost/rag-gnotes-ingest localhost/rag-retrieve localhost/rag-research`).
+   directory. On Linux the agent images stay in your local podman store — built
+   as `localhost/<agent>` or, under `--pull`, fetched as
+   `ghcr.io/agenthof/<agent>`. Remove them with `podman image rm`, e.g.
+   `podman image rm localhost/generic-chat localhost/router-chat` (and under
+   `--rag` the three `localhost/rag-*`), or the `ghcr.io/agenthof/*` images if
+   you pulled them.
 
 Two options change the shape of a run:
 

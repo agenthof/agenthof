@@ -6,7 +6,7 @@
 # supervisor and LiteLLM up and prints a KEY=VALUE handoff.
 #
 # The hub is used at a published tag: HUB_DIR, if set to a checkout, is used as
-# is; otherwise the hub is cloned at HUB_TAG (default v0.1.7). On a Mac-hosted
+# is; otherwise the hub is cloned at HUB_TAG (default v0.1.8). On a Mac-hosted
 # Lima VM the real model runs on the Mac and is reached over host.lima.internal;
 # on a native Linux host Ollama is local and the runner's defaults apply.
 #
@@ -34,7 +34,7 @@ HUB_GO=go1.27.5   # the hub's pinned build toolchain
 PODMAN_PIN=4.9.3  # the hub's pinned image builder
 MODEL=llama3.2:3b
 EMBED_MODEL=nomic-embed-text   # the embedding route exercised under --rag (RAG=1)
-HUB_TAG="${HUB_TAG:-v0.1.7}"
+HUB_TAG="${HUB_TAG:-v0.1.8}"
 RAG="${RAG:-0}"                # RAG=1 drives the runner's --rag podman path (rag agents)
 
 if [ "$(uname)" != Linux ]; then

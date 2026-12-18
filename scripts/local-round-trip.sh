@@ -19,6 +19,10 @@
 #                                                  KEY=VALUE handoff lines on
 #                                                  stdout, then hold the
 #                                                  processes up until signalled
+#   --rag                                          add the grounded-RAG agents
+#   --pull                                         podman tier: pull agent images
+#                                                  from the registry by digest
+#                                                  instead of building them
 #   --keep                                         leave the work directory
 # Processes and the LiteLLM container are always stopped on exit; --keep only
 # preserves the work directory.
@@ -61,6 +65,7 @@ MODE=""
 PROMPT=""
 KEEP=0
 RAG=0
+PULL=0
 NOTES_DIR_ARG=""
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -72,17 +77,18 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--rag) RAG=1 ;;
+	--pull) PULL=1 ;;
 	--notes-dir)
 		[ $# -ge 2 ] || die "--notes-dir needs a directory"
 		NOTES_DIR_ARG="$2"
 		shift
 		;;
 	--keep) KEEP=1 ;;
-	*) die "unknown argument: $1 (usage: --ask \"<prompt>\" | --setup-only [--rag [--notes-dir DIR]] [--keep])" ;;
+	*) die "unknown argument: $1 (usage: --ask \"<prompt>\" | --setup-only [--rag [--notes-dir DIR]] [--pull] [--keep])" ;;
 	esac
 	shift
 done
-[ -n "$MODE" ] || die "usage: --ask \"<prompt>\" | --setup-only [--rag [--notes-dir DIR]] [--keep]"
+[ -n "$MODE" ] || die "usage: --ask \"<prompt>\" | --setup-only [--rag [--notes-dir DIR]] [--pull] [--keep]"
 [ "$RAG" = 1 ] || [ -z "$NOTES_DIR_ARG" ] || die "--notes-dir is only used with --rag"
 
 unset AGENTHOF_TOKEN || true
@@ -131,9 +137,12 @@ Linux)
 	TIER=podman
 	command -v podman >/dev/null 2>&1 || die "rootless podman is required on Linux (the podman tier)"
 	PV="$(podman version --format '{{.Client.Version}}' 2>/dev/null || true)"
-	[ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it"
+	# The exact-builder pin and build-image.sh matter only when BUILDING the
+	# agent images; --pull fetches prebuilt ones, so any podman that can pull
+	# and run them is fine.
+	[ "$PULL" = 1 ] || [ "$PV" = "$PODMAN_PIN" ] || die "the hub's pinned image digest reproduces only on podman $PODMAN_PIN (found ${PV:-none}); an Ubuntu 24.04-class host has it, or use --pull to fetch prebuilt images"
 	command -v podman-compose >/dev/null 2>&1 || die "podman-compose is required on Linux (runs LiteLLM)"
-	[ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later for the chat agents; v0.1.7 or later for the rag agents under --rag)"
+	[ "$PULL" = 1 ] || [ -f "$HUB_DIR/scripts/build-image.sh" ] || die "this hub checkout has no scripts/build-image.sh; the Linux podman tier needs a hub at a tag whose cards carry an image artifact (v0.1.3 or later for the chat agents; v0.1.7 or later for the rag agents under --rag), or use --pull"
 	if [ "$(uname -m)" != x86_64 ] && ! amd64_emulation_enabled; then
 		die "the agents are linux/amd64 images; this host is $(uname -m) with no enabled amd64 binfmt handler (install qemu-user-static, or enable Rosetta, to run them under emulation)"
 	fi
@@ -147,6 +156,11 @@ Linux)
 	die "unsupported host $OS (macOS Seatbelt or Linux podman)"
 	;;
 esac
+
+# --pull fetches each agent's published image from the registry instead of
+# building it; it is a podman-tier choice (the Seatbelt tier runs host binaries,
+# not images). It needs the cards to carry a registry (pull) form (hub v0.1.8+).
+[ "$PULL" = 0 ] || [ "$TIER" = podman ] || die "--pull is only for the Linux podman tier (the macOS Seatbelt tier builds host binaries, it does not pull images)"
 
 # --rag runs on both tiers. On Seatbelt the notes-dir containment is a load-bearing
 # deny_read rule (verified fail-closed below); on podman the compartment mounts only
@@ -191,9 +205,9 @@ CTL_DIR="$WORK/control"
 PROJECT="lrt-$(basename "$WORK" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
 PIDS=()
 COMPOSE_UP=0
-GC_IMAGE_REF=""   # set by the Linux build path; empty tokens are harmless to the Seatbelt template
+GC_IMAGE_REF=""   # set by the Linux podman tier (built or pulled); empty tokens are harmless to the Seatbelt template
 RC_IMAGE_REF=""
-RGI_IMAGE_REF=""  # set by the Linux --rag build path; empty tokens are harmless to templates that omit them
+RGI_IMAGE_REF=""  # set by the Linux --rag podman tier (built or pulled); empty tokens are harmless to templates that omit them
 RRT_IMAGE_REF=""
 RRS_IMAGE_REF=""
 DRIVE_SOCK=""     # set by --rag; empty tokens are harmless to the generic template
@@ -246,6 +260,13 @@ card_artifact() { # card_artifact AGENT: the OCI image ref the agent's card pins
 c=json.load(open(sys.argv[1]))
 e=[x for x in c["capabilities"]["extensions"] if x.get("uri")=="https://agenthof.dev/ext/agent/v1"][0]
 print(e["params"].get("artifact",""))' "$HUB_DIR/agents/$1/card.json"
+}
+card_registry() { # card_registry AGENT: the ghcr registry (pull) ref the card pins, or ""
+	python3 -c 'import json,sys
+c=json.load(open(sys.argv[1]))
+for x in c["capabilities"]["extensions"]:
+    if x.get("uri")=="https://agenthof.dev/ext/distribution/v1":
+        print(x.get("params",{}).get("registry","")); break' "$HUB_DIR/agents/$1/card.json"
 }
 fill() { # fill SRC DST: substitute the runner's per-run values for the @@TOKENS@@
 	sed -e "s|@@REFBOX_SOCKET_DIR@@|$SOCK_DIR|g" \
@@ -322,20 +343,40 @@ seatbelt)
 	done
 	;;
 podman)
-	# Each agent is an OCI image; its digest must reproduce the card's artifact.
+	# Each agent is an OCI image: with --pull it is fetched from the registry by
+	# the card's pinned digest; otherwise it is built and its digest must
+	# reproduce the card's artifact.
 	# refspawn runs --pull=never, so the refexec image must be present locally too.
 	podman image exists "$EXEC_IMAGE" >/dev/null 2>&1 || podman pull "$EXEC_IMAGE" >/dev/null 2>&1 || fail "could not obtain the refexec image $EXEC_IMAGE"
 	for a in $AGENTS; do
-		BUILT="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
-		WANT="$(card_artifact "$a")"
-		[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; the podman tier needs the agent's OCI image — rebuild the hub at a tag whose cards carry one (the rag agents need hub v0.1.7 or later)"
-		[ "$BUILT" = "$WANT" ] || fail "this podman $PODMAN_PIN build of $a produced $BUILT, not the card's pinned $WANT; the image does not reproduce"
+		if [ "$PULL" = 1 ]; then
+			# Pull the published image by digest (the operator-side fetch). The
+			# confiner verifies at launch that the pulled image's digest set
+			# contains the card's consented digest, so a wrong image is refused.
+			REF="$(card_registry "$a")" || fail "could not read $a's card"
+			[ -n "$REF" ] || fail "$a's card has no registry (pull) form; --pull needs a hub at v0.1.8 or later"
+			# Shape-check before the ref reaches `podman` and `sed` (fill): it must
+			# be this agent's own digest-pinned ghcr reference, nothing else.
+			case "$REF" in
+			ghcr.io/agenthof/"$a"@sha256:*) ;;
+			*) fail "$a's card names an unexpected registry ref: $REF" ;;
+			esac
+			if ! podman pull "$REF" >"$WORK/pull-$a.err" 2>&1; then
+				tail -n 3 "$WORK/pull-$a.err" >&2 2>/dev/null || true
+				fail "could not pull $a image $REF (if it is 'unauthorized', the ghcr package is private: make it public at github.com/orgs/agenthof/packages)"
+			fi
+		else
+			REF="$("$HUB_DIR/scripts/build-image.sh" "$a")" || fail "the hub image build of $a failed (needs podman $PODMAN_PIN on linux/amd64)"
+			WANT="$(card_artifact "$a")"
+			[ -n "$WANT" ] || fail "$a's card has no artifact (image) form; the podman tier needs the agent's OCI image; rebuild the hub at a tag whose cards carry one (the rag agents need hub v0.1.7 or later)"
+			[ "$REF" = "$WANT" ] || fail "this podman $PODMAN_PIN build of $a produced $REF, not the card's pinned $WANT; the image does not reproduce"
+		fi
 		case "$a" in
-		generic-chat) GC_IMAGE_REF="$BUILT" ;;
-		router-chat) RC_IMAGE_REF="$BUILT" ;;
-		rag-gnotes-ingest) RGI_IMAGE_REF="$BUILT" ;;
-		rag-retrieve) RRT_IMAGE_REF="$BUILT" ;;
-		rag-research) RRS_IMAGE_REF="$BUILT" ;;
+		generic-chat) GC_IMAGE_REF="$REF" ;;
+		router-chat) RC_IMAGE_REF="$REF" ;;
+		rag-gnotes-ingest) RGI_IMAGE_REF="$REF" ;;
+		rag-retrieve) RRT_IMAGE_REF="$REF" ;;
+		rag-research) RRS_IMAGE_REF="$REF" ;;
 		esac
 	done
 	;;
