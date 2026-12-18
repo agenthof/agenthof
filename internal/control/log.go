@@ -57,8 +57,10 @@ type record struct {
 	Enroll *Enroll `json:"enroll,omitempty"`
 	// EnrollMCP is the payload of an action "enroll_mcp" record.
 	EnrollMCP *EnrollMCP `json:"enroll_mcp,omitempty"`
-	Prev      string     `json:"prev"`
-	LogID     string     `json:"log_id,omitempty"`
+	// Grant is the payload of an action "grant" or "revoke" record.
+	Grant *GrantChange `json:"grant,omitempty"`
+	Prev  string       `json:"prev"`
+	LogID string       `json:"log_id,omitempty"`
 }
 
 // MaxAnchorProofLen bounds Anchor.Proof on a record: 8192 bytes of standard
@@ -180,6 +182,53 @@ const (
 	MaxEnrollCommand = 64
 	MaxEnrollArgLen  = 1024
 )
+
+// checkGrantShape is Append's structural permit for a grant or revoke record.
+// The payload is valid only on those actions; a success must carry it, a
+// refusal may, and if it does it is held to the same bounds. A grant or
+// revoke installs nothing and carries no config_hash. It judges only at
+// Append, never on read.
+func checkGrantShape(e Event) error {
+	isGrant := e.Action == "grant" || e.Action == "revoke"
+	if e.Grant != nil && !isGrant {
+		return fmt.Errorf("control: grant payload on a %q record", e.Action)
+	}
+	if !isGrant {
+		return nil
+	}
+	if e.ConfigHash != "" {
+		return fmt.Errorf("control: a %s installs nothing and carries no config_hash", e.Action)
+	}
+	g := e.Grant
+	if g == nil {
+		if e.Outcome == "success" {
+			return fmt.Errorf("control: a successful %s must say what it changed", e.Action)
+		}
+		return nil
+	}
+	switch g.Kind {
+	case "tool", "model", "embedding":
+	default:
+		return fmt.Errorf("control: %s kind %q is not tool, model or embedding", e.Action, g.Kind)
+	}
+	if len(g.Resource) > maxEnrollMCPResourceLen {
+		return fmt.Errorf("control: %s resource must be at most %d bytes", e.Action, maxEnrollMCPResourceLen)
+	}
+	if len(g.Tools) > MaxEnrollRequested {
+		return fmt.Errorf("control: %s lists %d tools; the cap is %d", e.Action, len(g.Tools), MaxEnrollRequested)
+	}
+	for _, s := range g.Tools {
+		if len(s) > MaxEnrollRequestedLen {
+			return fmt.Errorf("control: a %s tool entry is %d bytes; the cap is %d", e.Action, len(s), MaxEnrollRequestedLen)
+		}
+	}
+	for name, s := range map[string]string{"mode": g.Mode, "from": g.From, "to": g.To} {
+		if len(s) > MaxEnrollRequestedLen {
+			return fmt.Errorf("control: %s %s is %d bytes; the cap is %d", e.Action, name, len(s), MaxEnrollRequestedLen)
+		}
+	}
+	return nil
+}
 
 // maxEnrollMCPResourceLen bounds an enroll_mcp resource name. The CLI owns
 // the name grammar; this only bounds what a record can carry.
@@ -378,6 +427,9 @@ func Append(path string, e Event) (ledger.Head, error) {
 	if err := checkEnrollMCPShape(e); err != nil {
 		return ledger.Head{}, err
 	}
+	if err := checkGrantShape(e); err != nil {
+		return ledger.Head{}, err
+	}
 	if e.Outcome != "success" && e.Reason == nil {
 		return ledger.Head{}, fmt.Errorf("control: outcome %q requires a reason", e.Outcome)
 	}
@@ -432,6 +484,7 @@ func appendOn(c *ledger.Chain, view View, e Event) (ledger.Head, []byte, error) 
 		Seal:        e.Seal,
 		Enroll:      e.Enroll,
 		EnrollMCP:   e.EnrollMCP,
+		Grant:       e.Grant,
 		Prev:        c.Prev(),
 	}
 	if c.Base() == 0 && c.Count() == 0 {

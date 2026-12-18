@@ -132,6 +132,26 @@ type Event struct {
 	// structural permit; it installs nothing (no config_hash). Additive and
 	// omitempty (Article VI).
 	EnrollMCP *EnrollMCP `json:"enroll_mcp,omitempty"`
+	// Grant is the payload of an action "grant" or "revoke" record: the
+	// effective change to an agent's rights (the action says which
+	// direction). It authors config and audits; it installs nothing (no
+	// config_hash) and Installing never accepts it. Additive and omitempty
+	// (Article VI).
+	Grant *GrantChange `json:"grant,omitempty"`
+}
+
+// GrantChange is what a "grant" or "revoke" record says about the change it
+// made. It mirrors the config package's change description but is defined
+// here so this package need not import config. The agent is the record's own
+// Agent field.
+type GrantChange struct {
+	Kind     string   `json:"kind"`               // "tool" | "model" | "embedding"
+	Resource string   `json:"resource,omitempty"` // tool kind only
+	Tools    []string `json:"tools,omitempty"`    // tool kind only; empty means all ("*")
+	Mode     string   `json:"mode,omitempty"`     // tool kind only
+	From     string   `json:"from,omitempty"`     // scalar kinds: previous value
+	To       string   `json:"to,omitempty"`       // scalar kinds: new value
+	Widened  bool     `json:"widened,omitempty"`  // the change added reach
 }
 
 // EnrollMCP is what an "enroll_mcp" record says about a governed MCP
