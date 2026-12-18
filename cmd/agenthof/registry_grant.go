@@ -1,0 +1,544 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/agenthof/agenthof/internal/authz"
+	"github.com/agenthof/agenthof/internal/config"
+	"github.com/agenthof/agenthof/internal/control"
+	"github.com/agenthof/agenthof/internal/ledger"
+	"github.com/agenthof/agenthof/internal/origin"
+	"github.com/agenthof/agenthof/internal/registry"
+)
+
+// registryGrantAppend records the grant and revoke events; a variable so a
+// test can fail it.
+var registryGrantAppend = control.Append
+
+const msgGrantDeclined = "the accepted digest does not match the proposed agent file"
+
+// grantRequest is one parsed `registry grant|revoke` invocation. Exactly one
+// of the three kinds is requested, so each event is singly attributable.
+type grantRequest struct {
+	verb     string // "grant" | "revoke"
+	agent    string
+	kind     string // "tool" | "model" | "embedding"
+	resource string // tool kind
+	tools    []string
+	mode     string
+	modeSet  bool   // --mode was given explicitly
+	model    string // grant --model/--embedding value
+}
+
+// grantProposal is the one in-memory mutation of an agent file: the bytes it
+// would hold, what changed, and the digest of those bytes (the digest the
+// operator consents to).
+type grantProposal struct {
+	path     string
+	newBytes []byte
+	change   config.GrantChange
+	digest   string // lowercase hex sha256 of newBytes
+	def      config.AgentDef
+}
+
+// cmdRegistryGrant is `registry grant|revoke <agent> ...`: the verb is the
+// direction. grant only widens an agent's rights and always discloses the
+// widening and requires --accept sha256:<digest> of the post-edit agent file;
+// revoke only narrows and never prompts. It edits the working agent file in
+// place and ledgers the change; it installs nothing (apply is its own act).
+// All output, disclosures and refusals alike, goes to out, as for the other
+// registry subcommands.
+func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
+	agent := ""
+	if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
+		agent, argv = argv[0], argv[1:]
+	}
+	fs := flag.NewFlagSet("registry "+verb, flag.ContinueOnError)
+	tool := fs.String("tool", "", "tool resource to "+verb+" access to")
+	toolsFlag := fs.String("tools", "", "comma-separated tool names with --tool (default: all tools, \"*\")")
+	var modeHelp string
+	if verb == "grant" {
+		modeHelp = "with --tool: read-only (default on a new grant) or read-write"
+	} else {
+		modeHelp = "with --tool: narrow read-write grants to read-only (instead of --tools)"
+	}
+	mode := fs.String("mode", "", modeHelp)
+	var modelVal, embedVal *string
+	var modelClear, embedClear *bool
+	var accept *string
+	if verb == "grant" {
+		modelVal = fs.String("model", "", "set or change the agent's chat model")
+		embedVal = fs.String("embedding", "", "set or change the agent's embedding model")
+		accept = fs.String("accept", "", "consent: proceed only if the proposed agent file's digest is this sha256:<hex>, as disclosed by a run without --accept")
+	} else {
+		modelClear = fs.Bool("model", false, "clear the agent's chat model")
+		embedClear = fs.Bool("embedding", false, "clear the agent's embedding model")
+	}
+	cfgDir := fs.String("config", "./config", "working configuration directory edited in place")
+	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the installed configuration is read from installed/ beside it")
+	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
+	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
+	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
+	fs.SetOutput(out)
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+	if agent == "" && fs.NArg() == 1 {
+		agent = fs.Arg(0)
+	} else if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(out, "registry %s: unexpected argument %q\n", verb, origin.Clean(fs.Arg(0)))
+		return 2
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	usageLine := "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m>) [--accept sha256:<hex>]"
+	if verb == "revoke" {
+		usageLine = "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding)"
+	}
+	usage := func(format string, a ...any) int {
+		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)
+		return 2
+	}
+	req := grantRequest{verb: verb, agent: agent, mode: *mode, modeSet: set["mode"]}
+	targets := 0
+	for _, n := range []string{"tool", "model", "embedding"} {
+		if set[n] {
+			targets++
+		}
+	}
+	if agent == "" || targets != 1 {
+		return usage("name an agent and exactly one of --tool, --model, --embedding\n%s", usageLine)
+	}
+	switch {
+	case set["tool"]:
+		req.kind, req.resource = "tool", *tool
+		if req.resource == "" {
+			return usage("--tool needs a tool resource name\n%s", usageLine)
+		}
+		req.tools = splitList(*toolsFlag)
+		for _, t := range req.tools {
+			if t != "*" && !mcpToolNameRE.MatchString(t) {
+				return usage("--tools: %q is not a valid tool name (letters, digits and _ . : / - only)", origin.Clean(t))
+			}
+		}
+		if verb == "grant" {
+			if len(req.tools) == 0 {
+				req.tools = []string{"*"}
+			}
+			if !req.modeSet {
+				req.mode = "read-only"
+			}
+			if req.mode != "read-only" && req.mode != "read-write" {
+				return usage("--mode must be read-only or read-write")
+			}
+		} else {
+			if req.modeSet && req.mode == "read-write" {
+				return usage("revoke only narrows; to widen a grant to read-write use `registry grant %s --tool %s --mode read-write`", origin.Clean(agent), origin.Clean(req.resource))
+			}
+			if req.modeSet && req.mode != "read-only" {
+				return usage("--mode can only narrow to read-only")
+			}
+			if req.modeSet && len(req.tools) > 0 {
+				return usage("name --tools or --mode, not both")
+			}
+		}
+	default:
+		if set["tools"] || set["mode"] {
+			return usage("--tools and --mode go with --tool")
+		}
+		if set["embedding"] {
+			req.kind = "embedding"
+		} else {
+			req.kind = "model"
+		}
+		if verb == "grant" {
+			req.model = *modelVal
+			if req.kind == "embedding" {
+				req.model = *embedVal
+			}
+			if req.model == "" {
+				return usage("grant sets a model: give a model name; to clear it use `registry revoke %s --%s`", origin.Clean(agent), req.kind)
+			}
+		} else {
+			clear := *modelClear
+			if req.kind == "embedding" {
+				clear = *embedClear
+			}
+			if !clear {
+				return usage("revoke clears the model: use --%s without a value; to set one use `registry grant %s --%s <model>`", req.kind, origin.Clean(agent), req.kind)
+			}
+		}
+	}
+	var acceptDigest string
+	if verb == "grant" && *accept != "" {
+		d, ok := parseAccept(*accept)
+		if !ok {
+			return usage("--accept must be sha256:<64 lowercase hex digits>")
+		}
+		acceptDigest = d
+	}
+
+	inv, assertedAs, refused, usageErr, verifyErr := resolveInvoker(*as, *groups, *token)
+	if usageErr {
+		_, _ = fmt.Fprintf(out, "registry %s: AGENTHOF_OIDC_ISSUER must be set in the environment to authenticate --token\n", verb)
+		return 2
+	}
+	if !controlLedgerWritable("registry "+verb, *controlLog, out) {
+		return 1
+	}
+	refuse := func(format string, a ...any) int {
+		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)
+		return 1
+	}
+	record := func(outcome string, reason *control.Reason, p *control.GrantChange, code int) int {
+		head, err := registryGrantAppend(*controlLog, control.Event{
+			Action:     verb,
+			Agent:      agent,
+			Outcome:    outcome,
+			Reason:     reason,
+			Invoker:    inv,
+			AssertedAs: assertedAs,
+			Witness:    control.CaptureWitness(),
+			Grant:      p,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintln(out, err)
+			return 1
+		}
+		_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
+		return code
+	}
+	if refused {
+		_, _ = fmt.Fprintf(out, "registry %s: token authentication failed: %v\n", verb, verifyErr)
+		return record("refused", &control.Reason{Code: control.CodeTokenVerificationFailed, Message: "token verification failed"}, nil, 1)
+	}
+
+	store := installedStore(*controlLog)
+	unlock, lockErr := ledger.LockFileShared(installedLock(*controlLog))
+	if lockErr != nil {
+		if errors.Is(lockErr, ledger.ErrLockHeld) {
+			return refuse("%s", msgLockBusy)
+		}
+		_, _ = fmt.Fprintln(out, lockErr)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, nil, 1)
+	}
+	instCfg, hash, installed, instErrs, refusal := func() (config.Config, string, bool, []error, *verifyRefusal) {
+		defer unlock()
+		cfg, h, ok, errs := config.LoadInstalled(store)
+		if len(errs) > 0 || !ok {
+			return cfg, h, ok, errs, nil
+		}
+		_, _, rf := vouchInstalled(*controlLog, h)
+		return cfg, h, ok, nil, rf
+	}()
+	if len(instErrs) > 0 {
+		for _, e := range instErrs {
+			_, _ = fmt.Fprintln(out, e)
+		}
+		_, _ = fmt.Fprint(out, installedHatch("registry "+verb, verb, store))
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErrs[0])}, nil, 1)
+	}
+	if !installed {
+		_, _ = fmt.Fprintf(out, "registry %s: %s\n", verb, msgNothingInstalled)
+		_, _ = fmt.Fprintf(out, "%s under %s; run: agenthof apply --config <dir> --control-log %s\n", msgNoConfigInstalled, store, *controlLog)
+		return record("refused", &control.Reason{Code: control.CodeNotAuthorized, Message: msgNothingInstalled}, nil, 1)
+	}
+	if refusal != nil {
+		switch {
+		case refusal.Transient():
+			return refuse("%s", msgLockBusy)
+		case refusal.Kind != verifyNotOnRecord:
+			return refuse("%s", refusal.Error())
+		}
+		_, _ = fmt.Fprintf(out, "registry %s: %s\n", verb, refusal.Error())
+		return record("refused", vouchRefused(refusal), nil, 1)
+	}
+	// The verb is the op: grant needs the grant op, revoke the revoke op, so a
+	// role may be allowed to narrow without being allowed to widen.
+	if !authz.ControlAllows(instCfg.Roles, inv, verb) {
+		reason := control.NotAuthorized(verb)
+		_, _ = fmt.Fprintf(out, "registry %s: %s\n", verb, reason.Message)
+		return record("refused", reason, nil, 1)
+	}
+
+	// propose loads the working configuration afresh and makes the one
+	// in-memory mutation: the node mutator edits the agent file's yaml.Node,
+	// and everything after (the direction check, the consent digest, the
+	// validation candidate) is derived from the bytes that node serializes to.
+	// It is run once to decide and again under the lock before writing.
+	propose := func() (p grantProposal, noop bool, code int) {
+		workCfg, loadErrs := config.LoadDir(*cfgDir)
+		if len(loadErrs) > 0 {
+			for _, e := range loadErrs {
+				_, _ = fmt.Fprintln(out, origin.Clean(e.Error()))
+			}
+			return p, false, refuse("the configuration in %s does not load; fix it before editing", *cfgDir)
+		}
+		idx := slices.IndexFunc(workCfg.Agents, func(a config.AgentDef) bool { return a.Name == agent })
+		if idx < 0 {
+			return p, false, refuse("%q is not an agent in %s; nothing written", origin.Clean(agent), *cfgDir)
+		}
+		cur := workCfg.Agents[idx]
+		p.path = filepath.Join(*cfgDir, filepath.FromSlash(cur.SourceFile))
+		raw, err := os.ReadFile(p.path)
+		if err != nil {
+			return p, false, refuse("%v; nothing written", err)
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
+		}
+		if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+			return p, false, refuse("%s: top level is not a mapping; nothing written", cur.SourceFile)
+		}
+		root := doc.Content[0]
+		switch {
+		case req.kind == "tool" && verb == "grant":
+			p.change, err = config.GrantTool(root, req.resource, req.tools, req.mode)
+		case req.kind == "tool":
+			p.change, err = config.RevokeTool(root, req.resource, req.tools, ifModeSet(req))
+		default:
+			model := req.model // "" under revoke: clear
+			if verb == "grant" && !validModel(instCfg, model) {
+				return p, false, refuse("model %q is not defined in the installed configuration; nothing written", origin.Clean(model))
+			}
+			p.change, err = config.SetAgentModel(root, req.kind == "embedding", model)
+		}
+		if err != nil {
+			return p, false, refuse("%v; nothing written", err)
+		}
+		if p.change.NoOp() {
+			// A grant that names a narrower mode than the agent holds changes
+			// nothing, but it is the wrong verb, not an already-held grant.
+			if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
+				for _, g := range cur.Tools {
+					if g.Resource == req.resource && g.Mode == "read-write" {
+						return p, false, refuse("grant only widens; %q holds %q read-write, to narrow it use `registry revoke %s --tool %s --mode read-only`; nothing written",
+							origin.Clean(agent), origin.Clean(req.resource), origin.Clean(agent), origin.Clean(req.resource))
+					}
+				}
+			}
+			return p, true, 0
+		}
+		if p.change.Widened != (verb == "grant") {
+			return p, false, refuse("that request would %s the agent's rights: use `registry %s` for it; nothing written",
+				map[bool]string{true: "widen", false: "narrow"}[p.change.Widened], map[bool]string{true: "grant", false: "revoke"}[p.change.Widened])
+		}
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if err := enc.Encode(&doc); err != nil {
+			return p, false, refuse("%v; nothing written", err)
+		}
+		if err := enc.Close(); err != nil {
+			return p, false, refuse("%v; nothing written", err)
+		}
+		p.newBytes = buf.Bytes()
+		sum := sha256.Sum256(p.newBytes)
+		p.digest = hex.EncodeToString(sum[:])
+		if err := yaml.Unmarshal(p.newBytes, &p.def); err != nil {
+			return p, false, refuse("the edited agent file does not parse: %v; nothing written", err)
+		}
+		p.def.SourceFile = cur.SourceFile
+		// Validate the proposed state with the registry's own checks, in
+		// memory: nothing is written unless it passes.
+		cand := workCfg
+		cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
+		cand.Agents[idx] = p.def
+		if _, verrs := registry.Build(cand); len(verrs) > 0 {
+			for _, e := range verrs {
+				_, _ = fmt.Fprintln(out, origin.Clean(e.Error()))
+			}
+			return p, false, refuse("the edited agent would not pass validation in %s; nothing was written", *cfgDir)
+		}
+		return p, false, 0
+	}
+	p, noop, code := propose()
+	if code != 0 {
+		return code
+	}
+	if noop {
+		return nothingTo(out, verb, req)
+	}
+	payload := toControlGrant(p.change)
+
+	// A pending edit elsewhere in the directory is installed by apply too.
+	var dirNote string
+	if cur, err := config.HashDir(*cfgDir); err == nil && cur != hash {
+		dirNote = fmt.Sprintf("note: the configuration in %s differs from the installed configuration; apply installs the WHOLE directory, including those other edits, and may re-enable an agent the kill switch disabled\n", *cfgDir)
+	}
+
+	if verb == "grant" {
+		_, _ = fmt.Fprintf(out, "registry grant: proposed widening for agent %q\n", origin.Clean(agent))
+		_, _ = fmt.Fprint(out, describeChange(p.change))
+		if prov := p.def.Provenance; prov != nil {
+			_, _ = fmt.Fprintf(out, "note: this agent was enrolled from card version %s; this widening goes beyond what card version %s requested\n",
+				origin.Clean(prov.CardVersion), origin.Clean(prov.CardVersion))
+		}
+		_, _ = fmt.Fprint(out, dirNote)
+		_, _ = fmt.Fprintf(out, "accept-digest: sha256:%s\n", p.digest)
+		if acceptDigest == "" {
+			_, _ = fmt.Fprintf(out, "nothing written. To grant this, run again with: --accept sha256:%s\n(the digest binds the edited agent file, not the --config directory; check that too)\n", p.digest)
+			return 0
+		}
+		if err := checkAccept("sha256:"+acceptDigest, p.digest); err != nil {
+			_, _ = fmt.Fprintf(out, "registry grant: %s; nothing written\n", msgGrantDeclined)
+			return record("refused", &control.Reason{Code: control.CodeConsentDeclined, Message: msgGrantDeclined}, payload, 1)
+		}
+	}
+
+	// Write, under the installed-configuration lock, and only if the installed
+	// configuration is still the one this decision was made against.
+	wunlock, lockErr := ledger.LockFile(installedLock(*controlLog))
+	if lockErr != nil {
+		if errors.Is(lockErr, ledger.ErrLockHeld) {
+			return refuse("%s", msgLockBusy)
+		}
+		return refuse("%v", lockErr)
+	}
+	defer wunlock()
+	if cur, ok, err := config.InstalledHash(store); err != nil || !ok || cur != hash {
+		return refuse("the installed configuration changed while editing; nothing written; run again")
+	}
+	// Judge the write against the files as they are now.
+	p2, noop, code := propose()
+	if code != 0 {
+		return code
+	}
+	if noop {
+		return nothingTo(out, verb, req)
+	}
+	if verb == "grant" && p2.digest != p.digest {
+		return refuse("the agent file or configuration changed since the digest was disclosed; nothing written; run again")
+	}
+	p, payload = p2, toControlGrant(p2.change)
+
+	snap, err := snapshot(p.path)
+	if err != nil {
+		return refuse("%v; nothing written", err)
+	}
+	fail := func(cause string, a ...any) int {
+		msg := fmt.Sprintf(cause, a...)
+		if err := snap.restore(); err != nil {
+			return refuse("%s; the edit could NOT be reverted: check %s by hand", msg, p.path)
+		}
+		return refuse("%s; the edit was reverted", msg)
+	}
+	if err := config.WriteFileAtomic(p.path, p.newBytes); err != nil {
+		return fail("%v", err)
+	}
+	// Confirm the written state validates before ledgering it, so a recorded
+	// success always describes a validated, written configuration.
+	wroteCfg, reloadErrs := config.LoadDir(*cfgDir)
+	if len(reloadErrs) > 0 {
+		return fail("the written configuration does not load: %s", origin.Clean(reloadErrs[0].Error()))
+	}
+	if _, verrs := registry.Build(wroteCfg); len(verrs) > 0 {
+		return fail("the written configuration does not validate: %s", origin.Clean(verrs[0].Error()))
+	}
+	head, err := registryGrantAppend(*controlLog, control.Event{
+		Action:     verb,
+		Agent:      agent,
+		Outcome:    "success",
+		Invoker:    inv,
+		AssertedAs: assertedAs,
+		Witness:    control.CaptureWitness(),
+		Grant:      payload,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintln(out, err)
+		return fail("the change could not be recorded")
+	}
+	_, _ = fmt.Fprintf(out, "%s: agent %q, 1 file edited under %s\n", verb, origin.Clean(agent), *cfgDir)
+	_, _ = fmt.Fprint(out, describeChange(p.change))
+	_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
+	_, _ = fmt.Fprint(out, dirNote)
+	_, _ = fmt.Fprintf(out, "next: agenthof apply --config %s\n", *cfgDir)
+	return 0
+}
+
+// ifModeSet is the narrowing mode a revoke asks for: empty unless --mode was
+// given, so a bare revoke removes the whole grant.
+func ifModeSet(r grantRequest) string {
+	if r.modeSet {
+		return r.mode
+	}
+	return ""
+}
+
+// validModel reports whether the installed configuration defines model. There
+// is no model catalog in the registry package, so this is the check (stricter
+// than apply, deliberately): an agent is never pointed at a model the
+// installed gateway does not route.
+func validModel(inst config.Config, model string) bool {
+	_, ok := inst.Gateway.Models[model]
+	return ok
+}
+
+// nothingTo reports an idempotent request that changes nothing: an
+// already-held grant or a revoke of something not held. Nothing is written or
+// recorded, and it is success.
+func nothingTo(out io.Writer, verb string, r grantRequest) int {
+	what := r.kind
+	if r.kind == "tool" {
+		what = fmt.Sprintf("tool %q", origin.Clean(r.resource))
+	}
+	held := "the agent already holds this"
+	if verb == "revoke" {
+		held = "the agent does not hold this"
+	}
+	_, _ = fmt.Fprintf(out, "registry %s: nothing to %s for agent %q (%s: %s); nothing written\n", verb, verb, origin.Clean(r.agent), what, held)
+	return 0
+}
+
+// describeChange is the plain-language statement of a change, as disclosed
+// before a grant and echoed after either verb.
+func describeChange(c config.GrantChange) string {
+	show := func(s string) string {
+		if s == "" {
+			return "(none)"
+		}
+		return fmt.Sprintf("%q", origin.Clean(s))
+	}
+	verb := "revokes"
+	if c.Widened {
+		verb = "adds"
+	}
+	switch c.Kind {
+	case "tool":
+		tools := "all tools (\"*\")"
+		if len(c.Tools) > 0 {
+			tools = strings.Join(c.Tools, ", ")
+		}
+		mode := c.Mode
+		if mode == "" {
+			mode = "(unchanged)"
+		}
+		return fmt.Sprintf("change %s tool access: resource %q, tools: %s, mode: %s\n", verb, origin.Clean(c.Resource), tools, mode)
+	default:
+		return fmt.Sprintf("change: %s %s: %s -> %s\n", c.Kind, "model", show(c.From), show(c.To))
+	}
+}
+
+// toControlGrant translates the config package's change into the control
+// package's event payload field by field; the two types are deliberately
+// independent.
+func toControlGrant(c config.GrantChange) *control.GrantChange {
+	return &control.GrantChange{
+		Kind: c.Kind, Resource: c.Resource, Tools: c.Tools, Mode: c.Mode,
+		From: c.From, To: c.To, Widened: c.Widened,
+	}
+}

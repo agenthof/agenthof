@@ -385,11 +385,14 @@ func cmdApply(args []string, out io.Writer) int {
 
 func cmdRegistry(args []string, out io.Writer) int {
 	if len(args) < 1 {
-		_, _ = fmt.Fprintln(out, "registry needs a subcommand: list, enable, disable")
+		_, _ = fmt.Fprintln(out, "registry needs a subcommand: list, enable, disable, grant, revoke")
 		return 2
 	}
 	sub := args[0]
 	rest := args[1:]
+	if sub == "grant" || sub == "revoke" {
+		return cmdRegistryGrant(sub, rest, out)
+	}
 	var target string
 	if sub == "enable" || sub == "disable" {
 		if len(rest) < 1 {

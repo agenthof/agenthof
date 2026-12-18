@@ -706,3 +706,9 @@ func removeItems(seq *yaml.Node, items []*yaml.Node) {
 	}
 	seq.Content = kept
 }
+
+// WriteFileAtomic writes data to path via a temp file in the same directory,
+// synced and renamed into place. An existing file keeps its mode; a new one
+// is 0644. For callers that edit a configuration file from bytes they have
+// already prepared and checked.
+func WriteFileAtomic(path string, data []byte) error { return writeFileAtomic(path, data) }

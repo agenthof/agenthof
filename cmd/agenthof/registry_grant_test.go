@@ -1,0 +1,376 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/agenthof/agenthof/internal/control"
+	"github.com/agenthof/agenthof/internal/ledger"
+)
+
+const grantGateway = `models:
+  fast: {endpoint: https://example.test/v1, model: m, api_key_env: K}
+  slow: {endpoint: https://example.test/v1, model: m2, api_key_env: K}
+tools:
+  docs: {kind: mcp, url: https://mcp.example.test/x, credential_source: static_env, token_env: T, read_only_tools: [search, read]}
+  wiki: {kind: mcp, url: https://mcp.example.test/w, credential_source: static_env, token_env: T, read_only_tools: [find]}
+`
+
+// grantEnv installs a configuration with an admin role holding grant and
+// revoke, and returns the working dir (which the commands edit) and the
+// control log.
+func grantEnv(t *testing.T, role string, agentYAML string) (cfgDir, controlLog string) {
+	t.Helper()
+	t.Setenv("AGENTHOF_TOKEN", "")
+	if role == "" {
+		role = "control: [apply, grant, revoke]"
+	}
+	if agentYAML == "" {
+		agentYAML = "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+	}
+	cfgDir = t.TempDir()
+	writeTree(t, cfgDir, map[string]string{
+		"agents/orch.yaml":    agentYAML,
+		"workflows/main.yaml": "name: main\nsteps:\n  - {name: s, agent: orch}\n",
+		"roles/admin.yaml":    "name: admin\nworkflows: [main]\nallowed_groups: [ops]\n" + role + "\n",
+		"gateway.yaml":        grantGateway,
+	})
+	controlLog = filepath.Join(t.TempDir(), "control.jsonl")
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", cfgDir, "--control-log", controlLog, "--as", "ops-user", "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	return cfgDir, controlLog
+}
+
+func runRegistry(t *testing.T, cfgDir, controlLog string, argv ...string) (int, string) {
+	t.Helper()
+	// verb, then the agent, lead; flags follow.
+	args := append([]string{}, argv[:2]...)
+	args = append(args, "--config", cfgDir, "--control-log", controlLog, "--as", "ops-user", "--groups", "ops")
+	args = append(args, argv[2:]...)
+	var out bytes.Buffer
+	code := cmdRegistry(args, &out)
+	return code, out.String()
+}
+
+func fileDigest(t *testing.T, p string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(readFile(t, p)))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func digestLine(t *testing.T, out string) string {
+	t.Helper()
+	for _, l := range strings.Split(out, "\n") {
+		if d, ok := strings.CutPrefix(l, "accept-digest: "); ok {
+			return strings.TrimSpace(d)
+		}
+	}
+	t.Fatalf("no accept-digest in:\n%s", out)
+	return ""
+}
+
+func TestGrantDisclosesAndWritesNothingWithoutAccept(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for _, want := range []string{"wiki", "read-only", "accept-digest: sha256:", "nothing written"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("disclosure missing %q:\n%s", want, out)
+		}
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("disclosure wrote config or ledger")
+	}
+}
+
+func TestGrantAcceptWritesAndRecords(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--tools", "find")
+	d := digestLine(t, out)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--tools", "find", "--accept", d)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if !strings.Contains(out, "control head: seq=") {
+		t.Errorf("no control head:\n%s", out)
+	}
+	if got := fileDigest(t, ag); got != d {
+		t.Errorf("accept digest %s is not the post-edit agent file digest %s", d, got)
+	}
+	if !strings.Contains(readFile(t, ag), "wiki") {
+		t.Fatalf("grant not written:\n%s", readFile(t, ag))
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "grant" || e.Outcome != "success" || e.Agent != "orch" || e.ConfigHash != "" {
+		t.Fatalf("bad event: %+v", e)
+	}
+	g := e.Grant
+	if g == nil || g.Kind != "tool" || g.Resource != "wiki" || !g.Widened || g.Mode != "read-only" || len(g.Tools) != 1 || g.Tools[0] != "find" {
+		t.Fatalf("bad grant payload: %+v", g)
+	}
+	// Same request again is now an idempotent no-op: no new event.
+	before := readFile(t, ctl)
+	code, out = runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--tools", "find")
+	if code != 0 || !strings.Contains(out, "nothing to grant") || readFile(t, ctl) != before {
+		t.Fatalf("not an idempotent no-op: %d %s", code, out)
+	}
+}
+
+func TestGrantMismatchedAcceptRefused(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	before := readFile(t, ag)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--accept", "sha256:"+strings.Repeat("0", 64))
+	if code == 0 || !strings.Contains(out, "does not match") {
+		t.Fatalf("want declined, got %d %s", code, out)
+	}
+	if readFile(t, ag) != before {
+		t.Fatal("agent changed")
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "grant" || e.Outcome != "refused" || e.Reason == nil || e.Reason.Code != control.CodeConsentDeclined {
+		t.Fatalf("bad event: %+v", e)
+	}
+}
+
+func TestGrantModeWideningAndDefaultsViaToolsList(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "docs", "--mode", "read-write")
+	d := digestLine(t, out)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "docs", "--mode", "read-write", "--accept", d)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if !strings.Contains(readFile(t, ag), "read-write") {
+		t.Fatalf("mode not widened:\n%s", readFile(t, ag))
+	}
+}
+
+func TestGrantAndRevokeModel(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--model", "slow")
+	if !strings.Contains(out, "slow") || !strings.Contains(out, "fast") {
+		t.Errorf("disclosure should show from/to:\n%s", out)
+	}
+	d := digestLine(t, out)
+	if code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--model", "slow", "--accept", d); code != 0 {
+		t.Fatalf("grant: %d %s", code, out)
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Grant == nil || e.Grant.Kind != "model" || e.Grant.From != "fast" || e.Grant.To != "slow" || !e.Grant.Widened {
+		t.Fatalf("bad payload: %+v", e.Grant)
+	}
+	// embedding: set then clear.
+	_, out = runRegistry(t, cfg, ctl, "grant", "orch", "--embedding", "fast")
+	d = digestLine(t, out)
+	if code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--embedding", "fast", "--accept", d); code != 0 {
+		t.Fatalf("grant embedding: %d %s", code, out)
+	}
+	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--embedding"); code != 0 {
+		t.Fatalf("revoke embedding: %d %s", code, out)
+	}
+	if strings.Contains(readFile(t, ag), "embedding_model") {
+		t.Fatalf("embedding not cleared:\n%s", readFile(t, ag))
+	}
+	e = lastControlEvent(t, ctl)
+	if e.Action != "revoke" || e.Grant == nil || e.Grant.Kind != "embedding" || e.Grant.Widened || e.Grant.From != "fast" {
+		t.Fatalf("bad revoke payload: %+v", e)
+	}
+}
+
+func TestRevokeNarrowsWithoutPrompt(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search, read], mode: read-write}\n  - {resource: wiki, tools: [find], mode: read-only}\n")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	// narrow the mode
+	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs", "--mode", "read-only"); code != 0 || !strings.Contains(out, "control head: seq=") {
+		t.Fatalf("narrow mode: %d %s", code, out)
+	}
+	if strings.Contains(readFile(t, ag), "read-write") {
+		t.Fatalf("mode not narrowed:\n%s", readFile(t, ag))
+	}
+	// drop one tool
+	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs", "--tools", "read"); code != 0 {
+		t.Fatalf("drop tool: %d %s", code, out)
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "revoke" || e.Outcome != "success" || e.Grant == nil || e.Grant.Widened || len(e.Grant.Tools) != 1 || e.Grant.Tools[0] != "read" {
+		t.Fatalf("bad event: %+v", e)
+	}
+	// remove the whole grant
+	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "wiki"); code != 0 {
+		t.Fatalf("remove grant: %d %s", code, out)
+	}
+	if strings.Contains(readFile(t, ag), "wiki") {
+		t.Fatalf("grant not removed:\n%s", readFile(t, ag))
+	}
+	// revoking an absent grant is a no-op, exit 0, no event.
+	before := readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "wiki")
+	if code != 0 || !strings.Contains(out, "nothing to revoke") || readFile(t, ctl) != before {
+		t.Fatalf("not an idempotent no-op: %d %s", code, out)
+	}
+}
+
+func TestDirectionMismatchRejected(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	cases := [][]string{
+		{"grant", "orch", "--tool", "docs", "--tools", "search", "--mode", "read-only"}, // would narrow
+		{"grant", "orch", "--model", ""},                                                // would clear
+		{"revoke", "orch", "--tool", "docs", "--mode", "read-write"},
+	}
+	for _, c := range cases {
+		code, out := runRegistry(t, cfg, ctl, c...)
+		if code == 0 || !strings.Contains(out, "use `registry ") {
+			t.Errorf("%v: want direction rejection, got %d %s", c, code, out)
+		}
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("a rejected direction wrote something")
+	}
+}
+
+func TestGrantOnlyRoleCannotRevokeAndViceVersa(t *testing.T) {
+	cfg, ctl := grantEnv(t, "control: [apply, grant]", "")
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs")
+	if code == 0 || !strings.Contains(out, "not authorized") {
+		t.Fatalf("revoke allowed by a grant-only role: %d %s", code, out)
+	}
+	if e := lastControlEvent(t, ctl); e.Action != "revoke" || e.Outcome != "refused" || e.Reason == nil || e.Reason.Code != control.CodeNotAuthorized {
+		t.Fatalf("bad event: %+v", e)
+	}
+	cfg, ctl = grantEnv(t, "control: [apply, revoke]", "")
+	code, out = runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	if code == 0 || !strings.Contains(out, "not authorized") || strings.Contains(out, "accept-digest") {
+		t.Fatalf("grant allowed by a revoke-only role: %d %s", code, out)
+	}
+	if e := lastControlEvent(t, ctl); e.Action != "grant" || e.Outcome != "refused" {
+		t.Fatalf("bad event: %+v", e)
+	}
+}
+
+func TestGrantRefusedWhenNothingInstalled(t *testing.T) {
+	cfg, _ := grantEnv(t, "", "")
+	fresh := filepath.Join(t.TempDir(), "control.jsonl")
+	code, out := runRegistry(t, cfg, fresh, "grant", "orch", "--tool", "wiki")
+	if code == 0 || !strings.Contains(out, msgNothingInstalled) {
+		t.Fatalf("want nothing-installed refusal: %d %s", code, out)
+	}
+	if e := lastControlEvent(t, fresh); e.Action != "grant" || e.Outcome != "refused" {
+		t.Fatalf("bad event: %+v", e)
+	}
+}
+
+func TestGrantInvalidRequestsWriteNothing(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	cases := map[string][]string{
+		"unknown agent":    {"grant", "ghost", "--tool", "wiki"},
+		"unknown resource": {"grant", "orch", "--tool", "nope"},
+		"unknown model":    {"grant", "orch", "--model", "huge"},
+		"bad mode":         {"grant", "orch", "--tool", "wiki", "--mode", "rw"},
+		"no target":        {"grant", "orch"},
+		"two targets":      {"grant", "orch", "--tool", "wiki", "--model", "slow"},
+		"read-only default on a resource with none": {"grant", "orch", "--tool", "wiki", "--tools", "other"},
+	}
+	wantMsg := map[string]string{
+		"unknown agent":    "is not an agent",
+		"unknown resource": "would not pass validation",
+		"unknown model":    "not defined in the installed configuration",
+		"bad mode":         "--mode must be",
+		"no target":        "exactly one of",
+		"two targets":      "exactly one of",
+		"read-only default on a resource with none": "would not pass validation",
+	}
+	for name, c := range cases {
+		code, out := runRegistry(t, cfg, ctl, c...)
+		if code == 0 || !strings.Contains(out, wantMsg[name]) {
+			t.Errorf("%s: want refusal %q, got %d: %s", name, wantMsg[name], code, out)
+		}
+	}
+	// the same with --accept of a plausible digest must still write nothing
+	for name, c := range cases {
+		code, _ := runRegistry(t, cfg, ctl, append(c, "--accept", "sha256:"+strings.Repeat("a", 64))...)
+		if code == 0 {
+			t.Errorf("%s with --accept: accepted", name)
+		}
+	}
+	if readFile(t, ag) != beforeAg {
+		t.Fatalf("agent changed:\n%s", readFile(t, ag))
+	}
+	// refusals of the request itself are not recorded; the ledger is as it was
+	// except for consent-declined records, of which there are none here.
+	if got := readFile(t, ctl); got != beforeLog {
+		t.Fatalf("invalid requests recorded:\n%s", got)
+	}
+}
+
+func TestGrantDisclosesBeyondCardVersion(t *testing.T) {
+	prov := "name: orch\nmodel: fast\nprovenance:\n  image: example.test/orch@sha256:" + strings.Repeat("a", 64) + "\n  card_sha256: " + strings.Repeat("b", 64) + "\n  card_version: 1.2.3\n"
+	cfg, ctl := grantEnv(t, "", prov)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if !strings.Contains(out, "beyond what card version 1.2.3 requested") {
+		t.Fatalf("no provenance disclosure:\n%s", out)
+	}
+}
+
+func TestGrantWarnsWhenConfigDiffersFromInstalled(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	if strings.Contains(out, "differs from the installed") {
+		t.Fatalf("spurious warning:\n%s", out)
+	}
+	writeTree(t, cfg, map[string]string{"workflows/main.yaml": "name: main\nsteps:\n  - {name: s2, agent: orch}\n"})
+	_, out = runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	if !strings.Contains(out, "differs from the installed") {
+		t.Fatalf("no warning:\n%s", out)
+	}
+}
+
+func TestGrantAppendFailureRevertsFile(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	before := readFile(t, ag)
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	d := digestLine(t, out)
+	old := registryGrantAppend
+	t.Cleanup(func() { registryGrantAppend = old })
+	registryGrantAppend = func(string, control.Event) (ledger.Head, error) { return ledger.Head{}, errors.New("boom") }
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--accept", d)
+	if code == 0 || readFile(t, ag) != before || !strings.Contains(out, "reverted") {
+		t.Fatalf("not reverted: %d %s", code, out)
+	}
+}
+
+func TestGrantRefusesWhenAgentFileChangedAfterConsent(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+	d := digestLine(t, out)
+	// The agent file changes after the operator read the disclosure.
+	writeTree(t, cfg, map[string]string{"agents/orch.yaml": "name: orch\nendpoint: http://localhost:9\nmodel: fast\ndescription: changed\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"})
+	changed := readFile(t, ag)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki", "--accept", d)
+	if code == 0 || readFile(t, ag) != changed {
+		t.Fatalf("consent applied to a different file: %d %s", code, out)
+	}
+}
