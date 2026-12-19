@@ -22,6 +22,8 @@ Examples marked "from `examples/config/`" are real files that pass `apply`
 not present in `examples/config/` — they exist to show a rule from
 `validate.go` that the shipped examples don't exercise.
 
+Config keys must be plain text: a key written as a YAML alias, a `!!binary` scalar, a complex key, or a `!!merge`-tagged key other than `<<` is rejected at load, and `!!binary` scalar values are rejected too. `<<` merge keys and anchors/aliases in value position are unaffected.
+
 ## Agents (`config/agents/*.yaml` → `AgentDef`)
 
 | Field | YAML key | Type | Required | Default |
