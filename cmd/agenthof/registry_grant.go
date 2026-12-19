@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -424,16 +423,11 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if danglingAlias(&doc) {
 			return p, false, refuse("that edit would remove a YAML anchor that an alias elsewhere in %s still points to; edit the file by hand; nothing written", origin.Clean(cur.SourceFile))
 		}
-		var buf bytes.Buffer
-		enc := yaml.NewEncoder(&buf)
-		enc.SetIndent(2)
-		if err := enc.Encode(&doc); err != nil {
+		encoded, err := config.EncodeConfigDoc(&doc)
+		if err != nil {
 			return p, false, refuse("%v; nothing written", err)
 		}
-		if err := enc.Close(); err != nil {
-			return p, false, refuse("%v; nothing written", err)
-		}
-		p.newBytes = buf.Bytes()
+		p.newBytes = encoded
 		sum := sha256.Sum256(p.newBytes)
 		p.digest = hex.EncodeToString(sum[:])
 		if err := yaml.Unmarshal(p.newBytes, &p.def); err != nil {
