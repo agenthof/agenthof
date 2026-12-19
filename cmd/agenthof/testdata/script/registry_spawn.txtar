@@ -1,0 +1,106 @@
+# agenthof registry grant / revoke --may-spawn end to end, hermetic: the
+# may_spawn list of an agent is edited in the working configuration. grant only
+# widens, discloses the target and the before/after lists, and writes nothing
+# until re-run with --accept sha256:<digest>; revoke only narrows and never
+# prompts. Unlike exec, an empty may_spawn is a valid "spawns nothing" state, so
+# the last target MAY be revoked. Installing is a separate act (apply).
+
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# grant: the disclose-only run writes and records nothing
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry grant orch --may-spawn reviewer/review --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'proposed widening for agent "orch"'
+stdout 'may_spawn target: reviewer/review'
+stdout 'before:'
+stdout 'after:'
+stdout 'nothing written'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+unchanged before cfg ctl/control.jsonl
+! grep 'reviewer' cfg/agents/orch.yaml
+
+# a digest the operator did not see is refused, nothing written
+! exec agenthof registry grant orch --may-spawn reviewer/review --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:0000000000000000000000000000000000000000000000000000000000000000
+stdout 'does not match'
+
+# the disclosed digest: written and recorded
+exec agenthof registry grant orch --may-spawn reviewer/review --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+stdout 'control head: seq='
+stdout 'next: agenthof apply'
+grep 'role: reviewer' cfg/agents/orch.yaml
+grep '"action":"grant"' ctl/control.jsonl
+grep '"spawn_role":"reviewer"' ctl/control.jsonl
+
+# the written configuration still applies
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# revoke narrows with no prompt
+exec agenthof registry revoke orch --may-spawn builder/build --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! stdout 'accept-digest'
+stdout 'control head: seq='
+grep '"action":"revoke"' ctl/control.jsonl
+! grep 'builder' cfg/agents/orch.yaml
+grep 'role: reviewer' cfg/agents/orch.yaml
+
+# revoking the last target is allowed and drops the may_spawn key
+exec agenthof registry revoke orch --may-spawn reviewer/review --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'control head: seq='
+! grep 'may_spawn' cfg/agents/orch.yaml
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# a target that does not resolve is refused by validation; nothing written
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant orch --may-spawn ghost/build --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'nothing (was|written)'
+unchanged -dir before cfg ctl/control.jsonl
+
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: https://example.test/v1, model: m, api_key_env: K}
+spawn:
+  max_depth: 2
+  max_parallel: 2
+  max_total_spawns: 4
+spawn_supervisor: unix:///nonexistent/refspawn.sock
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: route
+output: text
+endpoint: http://127.0.0.1:8080/
+may_spawn:
+  - {role: builder, workflow: build}
+-- cfg/agents/worker.yaml --
+name: worker
+model: fast
+instruction: do
+output: text
+endpoint: http://127.0.0.1:8080/
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/workflows/build.yaml --
+name: build
+steps:
+  - {name: s, agent: worker}
+-- cfg/workflows/review.yaml --
+name: review
+steps:
+  - {name: s, agent: worker}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [ops]
+control: [apply, grant, revoke]
+-- cfg/roles/builder.yaml --
+name: builder
+workflows: [build]
+allowed_groups: [ops]
+-- cfg/roles/reviewer.yaml --
+name: reviewer
+workflows: [review]
+allowed_groups: [ops]
