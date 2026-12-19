@@ -886,7 +886,7 @@ func TestCheckPlainKeysRejects(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected rejection of %q", in)
 			}
-			if !strings.Contains(err.Error(), "line ") || !(strings.Contains(err.Error(), "plain scalar") || strings.Contains(err.Error(), "binary scalars")) {
+			if !strings.Contains(err.Error(), "line ") || !strings.Contains(err.Error(), "plain scalar") && !strings.Contains(err.Error(), "binary scalars") {
 				t.Fatalf("error should be line-numbered and name the rule: %v", err)
 			}
 		})
