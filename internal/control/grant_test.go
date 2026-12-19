@@ -112,12 +112,15 @@ func TestGrantAcceptDigestRoundTrips(t *testing.T) {
 func TestGrantShapeRejects(t *testing.T) {
 	long := strings.Repeat("x", control.MaxEnrollRequestedLen+1)
 	cases := map[string]func(*control.Event){
-		"config_hash":  func(e *control.Event) { e.ConfigHash = enrollDigest },
-		"bad kind":     func(e *control.Event) { e.Grant.Kind = "other" },
-		"long tool":    func(e *control.Event) { e.Grant.Tools = []string{long} },
-		"too many":     func(e *control.Event) { e.Grant.Tools = make([]string, control.MaxEnrollRequested+1) },
-		"nil on win":   func(e *control.Event) { e.Grant = nil },
-		"wrong action": func(e *control.Event) { e.Action = "apply" },
+		"config_hash": func(e *control.Event) { e.ConfigHash = enrollDigest },
+		"bad kind":    func(e *control.Event) { e.Grant.Kind = "other" },
+		"long tool":   func(e *control.Event) { e.Grant.Tools = []string{long} },
+		"too many":    func(e *control.Event) { e.Grant.Tools = make([]string, control.MaxEnrollRequested+1) },
+		"nil on win":  func(e *control.Event) { e.Grant = nil },
+		// `enable` has no payload permit of its own, so this exercises
+		// checkGrantShape's "grant payload on a non-grant record" branch
+		// rather than another action's permit.
+		"wrong action": func(e *control.Event) { e.Action = "enable" },
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -133,6 +136,13 @@ func TestGrantShapeRejects(t *testing.T) {
 	_, err := control.Append(filepath.Join(t.TempDir(), "control.jsonl"), e)
 	if err == nil || !strings.Contains(err.Error(), "carries no config_hash") {
 		t.Fatalf("want config_hash error, got %v", err)
+	}
+	// A grant payload on a non-grant action is rejected by the grant permit.
+	e = grantEvent("grant", toolChange())
+	e.Action = "enable"
+	_, err = control.Append(filepath.Join(t.TempDir(), "control.jsonl"), e)
+	if err == nil || !strings.Contains(err.Error(), "grant payload on") {
+		t.Fatalf("want wrong-action payload error, got %v", err)
 	}
 }
 
@@ -161,13 +171,14 @@ func TestGrantShapeConsentInvariant(t *testing.T) {
 	cases := map[string]struct {
 		action string
 		mut    func(*control.GrantChange)
+		want   string
 	}{
-		"grant not widened":     {"grant", func(g *control.GrantChange) { g.Widened = false }},
-		"grant without digest":  {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = "" }},
-		"grant short digest":    {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = "abc" }},
-		"grant upper digest":    {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = strings.ToUpper(enrollDigest) }},
-		"revoke widened":        {"revoke", func(g *control.GrantChange) { g.Widened = true }},
-		"revoke carries digest": {"revoke", func(g *control.GrantChange) { g.AcceptSHA256 = enrollDigest }},
+		"grant not widened":     {"grant", func(g *control.GrantChange) { g.Widened = false }, "must be a widening"},
+		"grant without digest":  {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = "" }, "must be a widening"},
+		"grant short digest":    {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = "abc" }, "must be a widening"},
+		"grant upper digest":    {"grant", func(g *control.GrantChange) { g.AcceptSHA256 = strings.ToUpper(enrollDigest) }, "must be a widening"},
+		"revoke widened":        {"revoke", func(g *control.GrantChange) { g.Widened = true }, "must narrow"},
+		"revoke carries digest": {"revoke", func(g *control.GrantChange) { g.AcceptSHA256 = enrollDigest }, "must narrow"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -175,8 +186,9 @@ func TestGrantShapeConsentInvariant(t *testing.T) {
 			g := *e.Grant
 			c.mut(&g)
 			e.Grant = &g
-			if _, err := control.Append(filepath.Join(t.TempDir(), "control.jsonl"), e); err == nil {
-				t.Fatal("must be rejected")
+			_, err := control.Append(filepath.Join(t.TempDir(), "control.jsonl"), e)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want rejection containing %q, got %v", c.want, err)
 			}
 		})
 	}
