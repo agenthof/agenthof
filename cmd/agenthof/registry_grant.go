@@ -53,11 +53,11 @@ func (a *argList) Set(v string) error {
 }
 
 // grantRequest is one parsed `registry grant|revoke` invocation. Exactly one
-// of the four kinds is requested, so each event is singly attributable.
+// of the five kinds is requested, so each event is singly attributable.
 type grantRequest struct {
 	verb     string // "grant" | "revoke"
 	agent    string
-	kind     string // "tool" | "model" | "embedding" | "exec"
+	kind     string // "tool" | "model" | "embedding" | "exec" | "spawn"
 	resource string // tool kind
 	tools    []string
 	mode     string
@@ -217,6 +217,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		role, workflow, ok := strings.Cut(*maySpawn, "/")
 		if !ok || role == "" || workflow == "" || strings.Contains(workflow, "/") {
 			return usage("--may-spawn must be role/workflow (exactly one '/')\n%s", usageLine)
+		}
+		if !printableToken(role) || !printableToken(workflow) {
+			return usage("--may-spawn: role/workflow has a non-printable character")
 		}
 		req.spawnRole, req.spawnWorkflow = role, workflow
 	default:
@@ -614,8 +617,8 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 
 // onlyTargetChanged reports whether before and after differ at most in the
 // field req targets: the model, the embedding model, the exec allowlist (never
-// the rest of the exec block), or the grants on req.resource. Everything else
-// must be unchanged.
+// the rest of the exec block), the may_spawn list, or the grants on
+// req.resource. Everything else must be unchanged.
 func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 	mask := func(a config.AgentDef) config.AgentDef {
 		switch req.kind {
@@ -839,6 +842,21 @@ func sameGrants(a, b []config.ToolGrant) bool {
 	return reflect.DeepEqual(norm(a), norm(b))
 }
 
+// printableToken reports whether s is valid UTF-8 with only printable runes —
+// the same predicate origin.Clean applies, so what is validated is what is
+// shown and what is written (consent fidelity).
+func printableToken(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // checkExecArgv validates an --exec request before anything is read or
 // mutated, returning a usage message or "". The tokens are stored verbatim, so
 // they must be printable and within the ledger's argv bounds.
@@ -846,19 +864,7 @@ func checkExecArgv(exe string, args []string) string {
 	if exe == "" {
 		return "--exec needs an executable name"
 	}
-	printable := func(s string) bool {
-		if !utf8.ValidString(s) {
-			return false
-		}
-		for _, r := range s {
-			// The same predicate origin.Clean applies, so what is validated is
-			// what is shown and what is written.
-			if r == utf8.RuneError || !unicode.IsPrint(r) {
-				return false
-			}
-		}
-		return true
-	}
+	printable := printableToken
 	if !printable(exe) {
 		return "--exec: the executable has a non-printable character"
 	}

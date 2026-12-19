@@ -1511,8 +1511,11 @@ func TestRevokeSpawnNoMatchNoOp(t *testing.T) {
 func TestSpawnMutatorsRefuseMergeAndAlias(t *testing.T) {
 	cases := map[string]string{
 		"merge supplies may_spawn": "name: r\nx-base: &base {may_spawn: [{role: reviewer, workflow: review-pr}]}\n<<: *base\n",
+		"nested merge supplies":    "name: r\nx-a: &a {may_spawn: [{role: reviewer, workflow: review-pr}]}\nx-b: &b {<<: *a}\n<<: *b\n",
 		"aliased may_spawn":        "name: r\nx-m: &m [{role: reviewer, workflow: review-pr}]\nmay_spawn: *m\n",
+		"anchored may_spawn":       "name: r\nmay_spawn: &m\n  - {role: reviewer, workflow: review-pr}\n  - {role: summarizer, workflow: summarize}\n",
 		"aliased entry":            "name: r\nx-i: &i {role: reviewer, workflow: review-pr}\nmay_spawn:\n  - *i\n  - {role: summarizer, workflow: summarize}\n",
+		"anchored entry":           "name: r\nmay_spawn:\n  - &i {role: reviewer, workflow: review-pr}\n  - {role: summarizer, workflow: summarize}\n",
 		"merged entry":             "name: r\nx-i: &i {role: reviewer, workflow: review-pr}\nmay_spawn:\n  - <<: *i\n  - {role: summarizer, workflow: summarize}\n",
 		"alias-valued key":         "name: r\nx-k: &k may_spawn\n*k : [{role: reviewer, workflow: review-pr}]\n",
 	}
@@ -1531,5 +1534,28 @@ func TestSpawnMutatorsRefuseMergeAndAlias(t *testing.T) {
 		if renderAgent(t, n) != before {
 			t.Errorf("%s: node changed", name)
 		}
+	}
+}
+
+// The I2 hazard: a direct may_spawn key shadows a merge that also supplies
+// may_spawn. Revoking the only direct target would drop the key and expose the
+// merged list — a widening disguised as a revoke. It must refuse.
+func TestRevokeSpawnLastTargetRefusesWhenMergeSupplies(t *testing.T) {
+	src := "name: r\nx-a: &a {may_spawn: [{role: a, workflow: b}]}\n<<: *a\nmay_spawn:\n  - {role: c, workflow: d}\n"
+	n := parseAgent(t, src)
+	before := renderAgent(t, n)
+	if _, err := RevokeSpawn(n, "c", "d"); err == nil || !strings.Contains(err.Error(), "merge") || !strings.Contains(err.Error(), "by hand") {
+		t.Fatalf("merge-shadow last-target revoke must refuse: %v", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused revoke modified the node")
+	}
+}
+
+func TestRevokeSpawnNullIsNoOp(t *testing.T) {
+	n := parseAgent(t, "name: r\nmay_spawn:\n")
+	c, err := RevokeSpawn(n, "reviewer", "review-pr")
+	if err != nil || !c.NoOp() {
+		t.Fatalf("revoke on a null may_spawn must be a no-op: %+v %v", c, err)
 	}
 }

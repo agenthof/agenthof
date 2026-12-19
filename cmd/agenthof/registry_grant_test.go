@@ -1343,3 +1343,29 @@ func TestSpawnTargetUsageErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawnEditExactIsFullyChecked(t *testing.T) {
+	sp := func(ts ...config.SpawnTarget) config.AgentDef { return config.AgentDef{MaySpawn: ts} }
+	tgt := func(r, w string) config.SpawnTarget { return config.SpawnTarget{Role: r, Workflow: w} }
+	cases := []struct {
+		name          string
+		req           grantRequest
+		before, after config.AgentDef
+		ok            bool
+	}{
+		{"grant took", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(tgt("r", "w")), true},
+		{"grant did not", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(), false},
+		{"grant wrong target", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(tgt("x", "y")), false},
+		{"grant also added another", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(tgt("r", "w"), tgt("x", "y")), false},
+		{"grant appends after existing", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("x", "y")), sp(tgt("x", "y"), tgt("r", "w")), true},
+		{"revoke took", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w")), sp(), true},
+		{"revoke left behind", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w")), sp(tgt("r", "w")), false},
+		{"revoke also removed sibling", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w"), tgt("x", "y")), sp(), false},
+		{"revoke keeps sibling", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w"), tgt("x", "y")), sp(tgt("x", "y")), true},
+	}
+	for _, c := range cases {
+		if got := spawnEditExact(c.before, c.after, c.req); got != c.ok {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.ok)
+		}
+	}
+}
