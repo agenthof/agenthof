@@ -578,12 +578,30 @@ func CheckPlainKeys(data []byte) error {
 	if err := dec.Decode(&rest); !errors.Is(err, io.EOF) {
 		return errors.New("more than one YAML document; a configuration file holds exactly one")
 	}
-	return checkPlainKeyNode(&doc)
+	return checkPlainKeyNode(&doc, true)
 }
 
-// checkPlainKeyNode is the key/binary/null-element node walk behind
-// CheckPlainKeys (its only caller), run after the one-document check.
-func checkPlainKeyNode(n *yaml.Node) error {
+// checkDecodeKeys is the read-time subset of CheckPlainKeys: it rejects only
+// the constructs that change how a file DECODES — a non-plain key and a binary
+// scalar — not the ones that are decode-consistent (null list elements, a
+// second document). An immutable, hash-verified installed snapshot is only
+// ever decoded, never node-edited or rewritten, and the decoder drops a null
+// element and reads only the first document exactly as at apply time; so those
+// two rules protect nothing there and would only lock out an upgraded install.
+// Key and binary divergence can still mislead how a trusted file (a role, for
+// authz) decodes, so those stay enforced on every read.
+func checkDecodeKeys(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	return checkPlainKeyNode(&doc, false)
+}
+
+// checkPlainKeyNode is the key/binary (and, when strict, null-element) node
+// walk. CheckPlainKeys calls it strict (admission and editing); checkDecodeKeys
+// calls it non-strict (reading an installed snapshot).
+func checkPlainKeyNode(n *yaml.Node, strict bool) error {
 	switch n.Kind {
 	case yaml.ScalarNode:
 		if n.ShortTag() == "!!binary" {
@@ -591,19 +609,22 @@ func checkPlainKeyNode(n *yaml.Node) error {
 		}
 	case yaml.DocumentNode:
 		for _, c := range n.Content {
-			if err := checkPlainKeyNode(c); err != nil {
+			if err := checkPlainKeyNode(c, strict); err != nil {
 				return err
 			}
 		}
 	case yaml.SequenceNode:
 		for _, c := range n.Content {
 			// A null element (resolving aliases to their target) is dropped by
-			// the decoder but kept as "" by the node view: reject it so a list
-			// cannot read differently through the two.
-			if r := resolve(c); r != nil && r.Kind == yaml.ScalarNode && r.ShortTag() == "!!null" {
-				return fmt.Errorf("line %d: a null list element is not allowed in configuration (it is dropped when decoded)", c.Line)
+			// the decoder but kept as "" by the node view: reject it, where the
+			// file may be edited, so a list cannot read differently through the
+			// two. On a read-only snapshot it is decode-consistent, so skipped.
+			if strict {
+				if r := resolve(c); r != nil && r.Kind == yaml.ScalarNode && r.ShortTag() == "!!null" {
+					return fmt.Errorf("line %d: a null list element is not allowed in configuration (it is dropped when decoded)", c.Line)
+				}
 			}
-			if err := checkPlainKeyNode(c); err != nil {
+			if err := checkPlainKeyNode(c, strict); err != nil {
 				return err
 			}
 		}
@@ -618,7 +639,7 @@ func checkPlainKeyNode(n *yaml.Node) error {
 			case k.ShortTag() == "!!merge" && k.Value != "<<":
 				return fmt.Errorf("line %d: key must be a plain scalar (a !!merge-tagged key must be \"<<\")", k.Line)
 			}
-			if err := checkPlainKeyNode(n.Content[i+1]); err != nil {
+			if err := checkPlainKeyNode(n.Content[i+1], strict); err != nil {
 				return err
 			}
 		}

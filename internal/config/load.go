@@ -49,7 +49,7 @@ func configFiles(root string) ([]string, error) {
 }
 
 func LoadDir(root string) (Config, []error) {
-	return loadFiles(root, func(string) bool { return true })
+	return loadFiles(root, func(string) bool { return true }, true)
 }
 
 // loadFiles is LoadDir over the subset of configFiles(root) that keep admits
@@ -57,8 +57,15 @@ func LoadDir(root string) (Config, []error) {
 // LoadDir keeps everything; InstalledRoles keeps roles/ only, so a snapshot
 // whose agent or gateway files no longer parse under this binary still
 // yields the roles authorization needs — after the bytes verified against the
-// pointer.
-func loadFiles(root string, keep func(rel string) bool) (Config, []error) {
+// pointer. strict is the admission rule (CheckPlainKeys: keys, binary, null
+// elements, one document); a non-strict installed-snapshot read enforces only
+// the key/binary decode rules (checkDecodeKeys), so a null element or a second
+// document in an already-verified snapshot does not lock out an upgrade.
+func loadFiles(root string, keep func(rel string) bool, strict bool) (Config, []error) {
+	check := checkDecodeKeys
+	if strict {
+		check = CheckPlainKeys
+	}
 	var cfg Config
 	var errs []error
 	files, err := configFiles(root)
@@ -74,7 +81,7 @@ func loadFiles(root string, keep func(rel string) bool) (Config, []error) {
 			errs = append(errs, fmt.Errorf("%s: %w", rel, err))
 			continue
 		}
-		if kerr := CheckPlainKeys(data); kerr != nil {
+		if kerr := check(data); kerr != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", rel, kerr))
 			continue
 		}

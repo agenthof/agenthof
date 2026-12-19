@@ -123,6 +123,39 @@ func TestInstalledRolesIgnoresAgentAndGatewayLoadFailures(t *testing.T) {
 	}
 }
 
+// Null list elements and a second YAML document are decode-consistent: the
+// decoder drops the null and reads only the first document, exactly as at
+// apply time. They threaten only node-editing and rewrite fidelity, not how
+// authz reads an immutable, hash-verified snapshot. So the admission path
+// (LoadDir) rejects them, but an installed-snapshot read tolerates them — an
+// upgrade must not lock out an install over a stray `-` or trailing `---`.
+// A divergent KEY still fails closed on the installed read (see the non-plain
+// -key test); only the null/multi-document rules are admission-only.
+func TestInstalledReadToleratesNullAndMultiDocButLoadDirRejects(t *testing.T) {
+	for name, roleFile := range map[string]string{
+		"null element":   "name: rnull\nallowed_groups: [~, ops]\ncontrol: [apply]\n",
+		"multi document": "name: rmulti\nallowed_groups: [ops]\ncontrol: [apply]\n---\nname: shadow\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := filepath.Join(t.TempDir(), "installed")
+			src := sampleConfig(t)
+			writeCfg(t, src, "roles/extra.yaml", roleFile)
+			// Admission is strict: the working directory must not load.
+			if _, errs := LoadDir(src); len(errs) == 0 {
+				t.Fatal("LoadDir (admission) must reject the file, or this test proves nothing")
+			}
+			installByHand(t, store, src)
+			roles, _, installed, err := InstalledRoles(store)
+			if err != nil || !installed {
+				t.Fatalf("installed read must tolerate it: installed=%v err=%v", installed, err)
+			}
+			if len(roles) != 3 {
+				t.Fatalf("the extra role must load on the installed read: %+v", roles)
+			}
+		})
+	}
+}
+
 func TestInstalledRolesFailsClosedOnUnparseableRoleFile(t *testing.T) {
 	store := filepath.Join(t.TempDir(), "installed")
 	src := sampleConfig(t)
