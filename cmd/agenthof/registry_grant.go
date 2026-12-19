@@ -601,8 +601,9 @@ func revokeHolds(gs []config.ToolGrant, tools []string, mode string) bool {
 
 // noopHeldNothing is the construct-agnostic check behind a reported no-op: the
 // decoded agent must genuinely have nothing to change for the request. If it
-// holds something the node view did not see, the no-op would be false.
-func noopHeldNothing(req grantRequest, before config.AgentDef) error {
+// holds something the node view did not see, the no-op would be false. It is a
+// variable so a test can prove propose() consults it.
+var noopHeldNothing = func(req grantRequest, before config.AgentDef) error {
 	switch req.kind {
 	case "model", "embedding":
 		cur := before.Model
@@ -628,8 +629,9 @@ func noopHeldNothing(req grantRequest, before config.AgentDef) error {
 }
 
 // editTookEffect asserts, on the decoded before and after states, that the
-// change the mutator claimed (ch) is what actually happened to the target.
-func editTookEffect(req grantRequest, ch config.GrantChange, before, after config.AgentDef) error {
+// change the mutator claimed (ch) is what actually happened to the target. It
+// is a variable so a test can prove propose() consults it.
+var editTookEffect = func(req grantRequest, ch config.GrantChange, before, after config.AgentDef) error {
 	switch ch.Kind {
 	case "model", "embedding":
 		b, a := before.Model, after.Model
