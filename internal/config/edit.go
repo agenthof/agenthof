@@ -29,6 +29,9 @@ func InsertToolResource(gatewayPath, id string, res ToolResource) error {
 		return err
 	}
 	return editYAML(gatewayPath, true, func(root *yaml.Node) error {
+		if err := refuseMergedTools(root); err != nil {
+			return fmt.Errorf("%s: %w", gatewayPath, err)
+		}
 		tools, err := childOfKind(root, "tools", yaml.MappingNode)
 		if err != nil {
 			return fmt.Errorf("%s: %w", gatewayPath, err)
@@ -53,6 +56,9 @@ func InsertGrant(agentPath string, grant ToolGrant) error {
 		return err
 	}
 	return editYAML(agentPath, false, func(root *yaml.Node) error {
+		if err := refuseMergedTools(root); err != nil {
+			return fmt.Errorf("%s: %w", agentPath, err)
+		}
 		tools, err := childOfKind(root, "tools", yaml.SequenceNode)
 		if err != nil {
 			return fmt.Errorf("%s: %w", agentPath, err)

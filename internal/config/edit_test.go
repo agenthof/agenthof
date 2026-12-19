@@ -1004,3 +1004,35 @@ func TestEditYAMLRefusesNonPlainKey(t *testing.T) {
 		t.Fatalf("file modified: %q", b)
 	}
 }
+
+// A tools: list supplied only through a merge key must be refused, not
+// shadowed by a new direct key that would hide the merged grants.
+func TestInsertGrantRefusesMergeSuppliedTools(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a1.yaml")
+	src := "base: &b\n  tools:\n    - {resource: drive, tools: [\"*\"], mode: read-only}\n<<: *b\nname: a1\n"
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := InsertGrant(p, ToolGrant{Resource: "memory", Tools: []string{"*"}, Mode: "read-write"})
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("err = %v, want a merge-key refusal", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != src {
+		t.Errorf("file changed on refusal:\n%s", b)
+	}
+}
+
+func TestInsertToolResourceRefusesMergeSuppliedTools(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "gateway.yaml")
+	src := "base: &b\n  tools:\n    docs: {kind: mcp, url: https://x.test/m}\n<<: *b\n"
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := InsertToolResource(p, "wiki", ToolResource{Kind: "mcp", URL: "https://y.test/m"})
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("err = %v, want a merge-key refusal", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != src {
+		t.Errorf("file changed on refusal:\n%s", b)
+	}
+}
