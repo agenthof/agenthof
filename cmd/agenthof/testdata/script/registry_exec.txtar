@@ -1,0 +1,177 @@
+# agenthof registry grant / revoke --exec end to end, hermetic (no network, no
+# real runtime): the exec allowlist of a fronted agent with a declared exec
+# runtime is edited in the working configuration. grant only widens, discloses
+# the entry and the before/after lists, and writes nothing until re-run with
+# --accept sha256:<digest>; revoke only narrows and never prompts. The last
+# remaining entry cannot be revoked (that would empty the allowlist; edit by
+# hand). The exec door is exercised against an in-process runtime stand-in:
+# it allows a granted command after apply and refuses it after a revoke and
+# apply.
+
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# before the grant, `git log` is not on the allowlist: the door refuses it
+! exec agenthof run se exec-demo --input 'exec-run:git log' --as ops-user --groups ops --config cfg --control-log ctl/control.jsonl --log-dir logs0 --artifact-dir art0
+stdout 'finished: failed'
+lastrun logs0
+exec agenthof audit $RUNID --log-dir logs0
+stdout 'exec git log refused'
+# the declared entry is allowed
+exec agenthof run se exec-demo --input 'exec-run:git status' --as ops-user --groups ops --config cfg --control-log ctl/control.jsonl --log-dir logs0b --artifact-dir art0b
+stdout 'finished: succeeded'
+
+# grant: the disclose-only run writes and records nothing
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry grant runner --exec git --exec-arg log --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'proposed widening for agent "runner": exec'
+stdout 'exec allowlist entry: "git" with arguments beginning \["log"\]'
+stdout 'before:'
+stdout 'after:'
+stdout 'nothing written'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+unchanged before cfg ctl/control.jsonl
+! grep 'log' cfg/agents/runner.yaml
+
+# a digest the operator did not see is refused, recorded, nothing written
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant runner --exec git --exec-arg log --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:0000000000000000000000000000000000000000000000000000000000000000
+stdout 'does not match'
+unchanged -dir before cfg ctl/control.jsonl
+
+# the disclosed digest: written and recorded; installing is a separate act
+exec agenthof registry grant runner --exec git --exec-arg log --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+stdout 'control head: seq='
+stdout 'next: agenthof apply'
+grep 'log' cfg/agents/runner.yaml
+grep '"action":"grant"' ctl/control.jsonl
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# the exec door now allows the granted command
+exec agenthof run se exec-demo --input 'exec-run:git log' --as ops-user --groups ops --config cfg --control-log ctl/control.jsonl --log-dir logs1 --artifact-dir art1
+stdout 'finished: succeeded'
+lastrun logs1
+exec agenthof audit $RUNID --log-dir logs1
+stdout 'exec git log'
+grep '"type":"exec"' logs1/${RUNID}.jsonl
+
+# a token containing a comma and a percent sign is written byte-exact and the
+# door allows exactly that argv
+exec agenthof registry grant runner --exec echo --exec-arg '--format=%H,%s' --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant runner --exec echo --exec-arg '--format=%H,%s' --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+grep 'format=%H,%s' cfg/agents/runner.yaml
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+exec agenthof run se exec-demo --input 'exec-run:echo --format=%H,%s' --as ops-user --groups ops --config cfg --control-log ctl/control.jsonl --log-dir logs1c --artifact-dir art1c
+stdout 'finished: succeeded'
+lastrun logs1c
+exec agenthof audit $RUNID --log-dir logs1c
+stdout 'exec echo --format=%H,%s'
+exec agenthof registry revoke runner --exec echo --exec-arg '--format=%H,%s' --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! grep 'echo' cfg/agents/runner.yaml
+
+# a second executable on the allowlist
+exec agenthof registry grant runner --exec ls --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout '"ls"'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant runner --exec ls --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+grep 'exe: ls' cfg/agents/runner.yaml
+
+# a grant that would not widen (already held) writes nothing
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry grant runner --exec ls --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+unchanged before cfg ctl/control.jsonl
+
+# revoke narrows with no prompt; the revoked command stops being allowed once
+# the change is applied
+exec agenthof registry revoke runner --exec git --exec-arg log --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! stdout 'accept-digest'
+stdout 'control head: seq='
+grep '"action":"revoke"' ctl/control.jsonl
+! grep 'log' cfg/agents/runner.yaml
+grep 'exe: ls' cfg/agents/runner.yaml
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! exec agenthof run se exec-demo --input 'exec-run:git log' --as ops-user --groups ops --config cfg --control-log ctl/control.jsonl --log-dir logs2 --artifact-dir art2
+stdout 'finished: failed'
+lastrun logs2
+exec agenthof audit $RUNID --log-dir logs2
+stdout 'exec git log refused'
+
+# revoking an entry that is not held is a no-op: nothing written or recorded
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry revoke runner --exec git --exec-arg log --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'nothing to revoke'
+unchanged before cfg ctl/control.jsonl
+
+# narrow down to a single entry, then the last one cannot be revoked
+exec agenthof registry revoke runner --exec git --exec-arg status --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry revoke runner --exec ls --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'last exec.allow entry'
+stdout 'edit by hand'
+unchanged before cfg ctl/control.jsonl
+grep 'exe: ls' cfg/agents/runner.yaml
+
+# an agent with no exec block is refused and pointed at the runtime
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant plain --exec git --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'declares no exec block'
+stdout 'exec.runtime'
+unchanged before cfg ctl/control.jsonl
+
+# a spawn-only (provenance) agent can never hold exec
+! exec agenthof registry grant prov --exec git --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'spawn-only'
+unchanged before cfg ctl/control.jsonl
+
+# the audit trail renders the exec entries and the ledger still verifies
+exec agenthof audit control --control-log ctl/control.jsonl
+stdout 'exec'
+stdout '"git" with arguments beginning \["log"\]'
+stdout 'control ledger integrity: verified'
+exec agenthof audit verify control --control-log ctl/control.jsonl
+
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- cfg/agents/runner.yaml --
+name: runner
+model: fast
+instruction: run a command
+output: out
+execution: fronted
+exec:
+  runtime: refexec
+  url: unix:///refexec-stub.sock
+  timeout: 5m
+  allow:
+    - exe: git
+      args_prefix: [status]
+-- cfg/agents/plain.yaml --
+name: plain
+model: fast
+instruction: no runtime
+output: out
+execution: fronted
+-- cfg/agents/prov.yaml --
+name: prov
+model: fast
+provenance:
+  image: example.test/prov@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  card_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  card_version: 1.2.3
+-- cfg/workflows/exec-demo.yaml --
+name: exec-demo
+steps:
+  - name: run
+    agent: runner
+-- cfg/roles/se.yaml --
+name: se
+workflows: [exec-demo]
+allowed_groups: ["*"]
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [exec-demo]
+allowed_groups: [ops]
+control: [apply, grant, revoke]

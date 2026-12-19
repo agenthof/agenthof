@@ -13,6 +13,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -34,17 +36,36 @@ var grantBeforeExclusiveLock func()
 
 const msgGrantDeclined = "the accepted digest does not match the proposed agent file"
 
+// argList is a repeatable string flag. Each occurrence is one token, kept
+// byte-exact: there is no comma splitting, so a token may hold a comma or a
+// space.
+type argList []string
+
+func (a *argList) String() string {
+	if a == nil {
+		return ""
+	}
+	return strings.Join(*a, " ")
+}
+
+func (a *argList) Set(v string) error {
+	*a = append(*a, v)
+	return nil
+}
+
 // grantRequest is one parsed `registry grant|revoke` invocation. Exactly one
-// of the three kinds is requested, so each event is singly attributable.
+// of the four kinds is requested, so each event is singly attributable.
 type grantRequest struct {
 	verb     string // "grant" | "revoke"
 	agent    string
-	kind     string // "tool" | "model" | "embedding"
+	kind     string // "tool" | "model" | "embedding" | "exec"
 	resource string // tool kind
 	tools    []string
 	mode     string
-	modeSet  bool   // --mode was given explicitly
-	model    string // grant --model/--embedding value
+	modeSet  bool     // --mode was given explicitly
+	model    string   // grant --model/--embedding value
+	execExe  string   // exec kind: the executable of the allowlist entry
+	execArgs []string // exec kind: its args_prefix (empty = any arguments)
 }
 
 // grantProposal is the one in-memory mutation of an agent file: the bytes it
@@ -57,6 +78,8 @@ type grantProposal struct {
 	digest   string // lowercase hex sha256 of newBytes
 	def      config.AgentDef
 	before   []config.ToolGrant // the agent's grants before the edit
+	// beforeExec is the agent's exec allowlist before the edit.
+	beforeExec []config.ExecEntry
 }
 
 // cmdRegistryGrant is `registry grant|revoke <agent> ...`: the verb is the
@@ -92,6 +115,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		modelClear = fs.Bool("model", false, "clear the agent's chat model")
 		embedClear = fs.Bool("embedding", false, "clear the agent's embedding model")
 	}
+	execExe := fs.String("exec", "", "exec allowlist entry to "+verb+": the executable (with --exec-arg for its leading arguments)")
+	var execArgs argList
+	fs.Var(&execArgs, "exec-arg", "with --exec: one leading argument of the entry; repeat for several (each is taken verbatim, no comma splitting)")
 	cfgDir := fs.String("config", "./config", "working configuration directory edited in place")
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the installed configuration is read from installed/ beside it")
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
@@ -110,9 +136,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
-	usageLine := "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m>) [--accept sha256:<hex>]"
+	usageLine := "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m> | --exec <exe> [--exec-arg <token>]...) [--accept sha256:<hex>]"
 	if verb == "revoke" {
-		usageLine = "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding)"
+		usageLine = "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding | --exec <exe> [--exec-arg <token>]...)"
 	}
 	usage := func(format string, a ...any) int {
 		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)
@@ -120,13 +146,16 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	}
 	req := grantRequest{verb: verb, agent: agent, mode: *mode, modeSet: set["mode"]}
 	targets := 0
-	for _, n := range []string{"tool", "model", "embedding"} {
+	for _, n := range []string{"tool", "model", "embedding", "exec"} {
 		if set[n] {
 			targets++
 		}
 	}
 	if agent == "" || targets != 1 {
-		return usage("name an agent and exactly one of --tool, --model, --embedding\n%s", usageLine)
+		return usage("name an agent and exactly one of --tool, --model, --embedding, --exec\n%s", usageLine)
+	}
+	if set["exec-arg"] && !set["exec"] {
+		return usage("--exec-arg goes with --exec\n%s", usageLine)
 	}
 	switch {
 	case set["tool"]:
@@ -160,6 +189,20 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			if req.modeSet && len(req.tools) > 0 {
 				return usage("name --tools or --mode, not both")
 			}
+		}
+	case set["exec"]:
+		if set["tools"] || set["mode"] {
+			return usage("--tools and --mode go with --tool")
+		}
+		req.kind, req.execExe = "exec", *execExe
+		if len(execArgs) > 0 {
+			req.execArgs = []string(execArgs)
+		}
+		if msg := checkExecArgv(req.execExe, req.execArgs); msg != "" {
+			return usage("%s\n%s", msg, usageLine)
+		}
+		if strings.ContainsFunc(req.execExe, unicode.IsSpace) {
+			_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
 		}
 	default:
 		if set["tools"] || set["mode"] {
@@ -299,6 +342,11 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		}
 		cur := workCfg.Agents[idx]
 		p.path = filepath.Join(*cfgDir, filepath.FromSlash(cur.SourceFile))
+		// A spawn-only (enrolled) agent can never hold exec: refuse up front,
+		// before any mutation, with the reason.
+		if req.kind == "exec" && cur.SpawnOnly() {
+			return p, false, refuse("%q is a spawn-only agent (enrolled with provenance) and can never hold exec; nothing written", origin.Clean(agent))
+		}
 		// An explicit read-only on a grant the agent already holds read-write
 		// is a narrowing, whatever else the request adds: wrong verb.
 		if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
@@ -331,6 +379,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		}
 		was.SourceFile = cur.SourceFile
 		p.before = was.Tools
+		p.beforeExec = was.Exec.Allow
 		if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 			return p, false, refuse("%s: top level is not a mapping; nothing written", cur.SourceFile)
 		}
@@ -340,12 +389,18 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			p.change, err = config.GrantTool(root, req.resource, req.tools, req.mode)
 		case req.kind == "tool":
 			p.change, err = config.RevokeTool(root, req.resource, req.tools, ifModeSet(req))
-		default:
+		case req.kind == "exec" && verb == "grant":
+			p.change, err = config.GrantExec(root, req.execExe, req.execArgs)
+		case req.kind == "exec":
+			p.change, err = config.RevokeExec(root, req.execExe, req.execArgs)
+		case req.kind == "model" || req.kind == "embedding":
 			model := req.model // "" under revoke: clear
 			if verb == "grant" && !validModel(instCfg, model) {
 				return p, false, refuse("model %q is not defined in the installed configuration; nothing written", origin.Clean(model))
 			}
 			p.change, err = config.SetAgentModel(root, req.kind == "embedding", model)
+		default:
+			return p, false, refuse("internal error: unknown change kind %q; nothing written", req.kind)
 		}
 		if err != nil {
 			return p, false, refuse("%v; nothing written", err)
@@ -392,7 +447,14 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if !onlyTargetChanged(was, p.def, req) {
 			return p, false, refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
 		}
-		if err := editTookEffect(req, p.change, was, p.def); err != nil {
+		if req.kind == "exec" {
+			// exec has its own post-check (the decoded allowlist is the before
+			// set plus/minus exactly the one entry, the rest of the block
+			// unchanged); the general net below does not model the exec kind.
+			if !execEditExact(was, p.def, req) {
+				return p, false, refuse("the edit changed the exec block beyond the one entry; edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
+			}
+		} else if err := editTookEffect(req, p.change, was, p.def); err != nil {
 			return p, false, refuse("the edit did not take effect as claimed (%v); edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
 		}
 		if err := control.ValidateGrant(toControlGrant(p, "")); err != nil {
@@ -416,7 +478,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		return code
 	}
 	if noop {
-		return nothingTo(out, verb, req)
+		return nothingTo(out, verb, req, p.beforeExec)
 	}
 	var payload *control.GrantChange
 
@@ -427,7 +489,11 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	}
 
 	if verb == "grant" {
-		_, _ = fmt.Fprintf(out, "registry grant: proposed widening for agent %q\n", origin.Clean(agent))
+		kindNote := ""
+		if req.kind == "exec" {
+			kindNote = ": exec"
+		}
+		_, _ = fmt.Fprintf(out, "registry grant: proposed widening for agent %q%s\n", origin.Clean(agent), kindNote)
 		_, _ = fmt.Fprint(out, describeChange(p))
 		if prov := p.def.Provenance; prov != nil {
 			_, _ = fmt.Fprintf(out, "note: this agent was enrolled from card version %s; this widening may go beyond what card version %s requested\n",
@@ -467,7 +533,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		return code
 	}
 	if noop {
-		return nothingTo(out, verb, req)
+		return nothingTo(out, verb, req, p.beforeExec)
 	}
 	if verb == "grant" && p2.digest != p.digest {
 		return refuse("the agent file or configuration changed since the digest was disclosed; nothing written; run again")
@@ -523,8 +589,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 }
 
 // onlyTargetChanged reports whether before and after differ at most in the
-// field req targets: the model, the embedding model, or the grants on
-// req.resource. Everything else must be unchanged.
+// field req targets: the model, the embedding model, the exec allowlist (never
+// the rest of the exec block), or the grants on req.resource. Everything else
+// must be unchanged.
 func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 	mask := func(a config.AgentDef) config.AgentDef {
 		switch req.kind {
@@ -532,7 +599,10 @@ func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 			a.Model = ""
 		case "embedding":
 			a.EmbeddingModel = ""
-		default:
+		case "exec":
+			// Only the allowlist: runtime, url and timeout stay compared.
+			a.Exec.Allow = nil
+		default: // "tool"
 			var kept []config.ToolGrant
 			for _, g := range a.Tools {
 				if g.Resource != req.resource {
@@ -613,6 +683,21 @@ var noopHeldNothing = func(req grantRequest, before config.AgentDef) error {
 		}
 		if cur != req.model {
 			return fmt.Errorf("the agent's %s is %q, which could not be read plainly", req.kind, cur)
+		}
+	case "exec":
+		if req.verb == "revoke" {
+			// A revoke removes the exact entry; a no-op means none matches
+			// exactly (coverage by a broader entry is still a no-op, not a miss).
+			for _, e := range before.Exec.Allow {
+				if e.Exe == req.execExe && slices.Equal(e.ArgsPrefix, req.execArgs) {
+					return errors.New("the agent holds this exec entry but it could not be read plainly")
+				}
+			}
+			return nil
+		}
+		// A grant is a no-op only when the entry is already covered.
+		if !config.ExecAllowCovers(before.Exec.Allow, req.execExe, req.execArgs) {
+			return errors.New("the agent does not hold this exec entry yet it was reported as held")
 		}
 	default:
 		gs := grantsFor(before.Tools, req.resource)
@@ -716,6 +801,73 @@ func sameGrants(a, b []config.ToolGrant) bool {
 	return reflect.DeepEqual(norm(a), norm(b))
 }
 
+// checkExecArgv validates an --exec request before anything is read or
+// mutated, returning a usage message or "". The tokens are stored verbatim, so
+// they must be printable and within the ledger's argv bounds.
+func checkExecArgv(exe string, args []string) string {
+	if exe == "" {
+		return "--exec needs an executable name"
+	}
+	printable := func(s string) bool {
+		if !utf8.ValidString(s) {
+			return false
+		}
+		for _, r := range s {
+			// The same predicate origin.Clean applies, so what is validated is
+			// what is shown and what is written.
+			if r == utf8.RuneError || !unicode.IsPrint(r) {
+				return false
+			}
+		}
+		return true
+	}
+	if !printable(exe) {
+		return "--exec: the executable has a non-printable character"
+	}
+	if len(exe) > control.MaxEnrollArgLen {
+		return fmt.Sprintf("--exec: the executable is %d bytes; the cap is %d", len(exe), control.MaxEnrollArgLen)
+	}
+	if len(args) > control.MaxEnrollCommand {
+		return fmt.Sprintf("--exec-arg: %d arguments; the cap is %d", len(args), control.MaxEnrollCommand)
+	}
+	for _, a := range args {
+		if !printable(a) {
+			return "--exec-arg: an argument has a non-printable character"
+		}
+		if len(a) > control.MaxEnrollArgLen {
+			return fmt.Sprintf("--exec-arg: an argument is %d bytes; the cap is %d", len(a), control.MaxEnrollArgLen)
+		}
+	}
+	return ""
+}
+
+// execEditExact is the semantic check on an exec edit, over the DECODED
+// result: the edited allowlist must equal the original plus (grant) or minus
+// (revoke) exactly the one requested entry, and the rest of the exec block
+// (runtime, url, timeout) must be unchanged. It backs up the structural
+// checks, which a YAML anchor or merge could otherwise defeat.
+func execEditExact(was, now config.AgentDef, req grantRequest) bool {
+	if was.Exec.Runtime != now.Exec.Runtime || was.Exec.URL != now.Exec.URL || was.Exec.Timeout != now.Exec.Timeout {
+		return false
+	}
+	same := func(e config.ExecEntry) bool {
+		return e.Exe == req.execExe && slices.Equal(e.ArgsPrefix, req.execArgs)
+	}
+	var want []config.ExecEntry
+	if req.verb == "grant" {
+		want = append(append(want, was.Exec.Allow...), config.ExecEntry{Exe: req.execExe, ArgsPrefix: req.execArgs})
+	} else {
+		for _, e := range was.Exec.Allow {
+			if !same(e) {
+				want = append(want, e)
+			}
+		}
+	}
+	return slices.EqualFunc(want, now.Exec.Allow, func(a, b config.ExecEntry) bool {
+		return a.Exe == b.Exe && slices.Equal(a.ArgsPrefix, b.ArgsPrefix)
+	})
+}
+
 // danglingAlias reports whether any alias in the tree points at a node that is
 // no longer structurally reachable — the state an edit leaves when it removes
 // an anchor-bearing node an alias elsewhere still references. The match is by
@@ -774,15 +926,28 @@ func validModel(inst config.Config, model string) bool {
 
 // nothingTo reports an idempotent request that changes nothing: an
 // already-held grant or a revoke of something not held. Nothing is written or
-// recorded, and it is success.
-func nothingTo(out io.Writer, verb string, r grantRequest) int {
+// recorded, and it is success. A revoke of an exec entry that no entry equals
+// still says so when a broader entry covers the command, since the agent can
+// run it regardless.
+func nothingTo(out io.Writer, verb string, r grantRequest, beforeExec []config.ExecEntry) int {
 	what := r.kind
-	if r.kind == "tool" {
-		what = fmt.Sprintf("tool %q", origin.Clean(r.resource))
-	}
 	held := "the agent already holds this"
 	if verb == "revoke" {
 		held = "the agent does not hold this"
+	}
+	switch r.kind {
+	case "tool":
+		what = fmt.Sprintf("tool %q", origin.Clean(r.resource))
+	case "exec":
+		what = fmt.Sprintf("exec %s", fmtExecEntry(config.ExecEntry{Exe: r.execExe, ArgsPrefix: r.execArgs}))
+		if verb == "grant" {
+			held = "an existing allowlist entry already covers this command"
+		} else {
+			held = "no allowlist entry is exactly this"
+			if config.ExecAllowCovers(beforeExec, r.execExe, r.execArgs) {
+				held += "; another allowlist entry still covers that command, so the agent can still run it"
+			}
+		}
 	}
 	_, _ = fmt.Fprintf(out, "registry %s: nothing to %s for agent %q (%s: %s); nothing written\n", verb, verb, origin.Clean(r.agent), what, held)
 	return 0
@@ -850,6 +1015,33 @@ func effectiveGrant(gs []config.ToolGrant) (tools []string, mode string) {
 	return tools, mode
 }
 
+// fmtExecEntry renders one allowlist entry in plain words. Tokens are quoted
+// with %q and deliberately not passed through origin.Clean: Clean truncates and
+// drops runes, and the operator consents to the bytes that are written, so the
+// shown token must equal the written one (%q escapes anything unprintable).
+func fmtExecEntry(e config.ExecEntry) string {
+	if len(e.ArgsPrefix) == 0 {
+		return fmt.Sprintf("%q with any arguments", e.Exe)
+	}
+	q := make([]string, len(e.ArgsPrefix))
+	for i, a := range e.ArgsPrefix {
+		q[i] = fmt.Sprintf("%q", a)
+	}
+	return fmt.Sprintf("%q with arguments beginning [%s]", e.Exe, strings.Join(q, " "))
+}
+
+// fmtExecAllow renders an allowlist, one entry per line.
+func fmtExecAllow(es []config.ExecEntry) string {
+	if len(es) == 0 {
+		return "    none\n"
+	}
+	var b strings.Builder
+	for _, e := range es {
+		b.WriteString("    " + fmtExecEntry(e) + "\n")
+	}
+	return b.String()
+}
+
 // describeChange is the plain-language statement of a change, as disclosed
 // before a grant and echoed after either verb. A grant states what the agent
 // will actually hold afterwards, from the edited file, not what was asked.
@@ -879,8 +1071,21 @@ func describeChange(p grantProposal) string {
 			mode = "(unchanged)"
 		}
 		return fmt.Sprintf("change revokes tool access: resource %q, tools: %s, mode: %s\n", origin.Clean(c.Resource), tools, mode)
-	default:
+	case "exec":
+		entry := fmtExecEntry(config.ExecEntry{Exe: c.Exe, ArgsPrefix: c.Args})
+		lists := fmt.Sprintf("  before:\n%s  after:\n%s", fmtExecAllow(p.beforeExec), fmtExecAllow(p.def.Exec.Allow))
+		if c.Widened {
+			return fmt.Sprintf("exec allowlist entry: %s\n  this lets the agent have its declared exec runtime run that command on its own initiative; the runtime, not Agenthof, runs and confines it, and allowlisting an executable trusts that program's full capability surface\n%s", entry, lists)
+		}
+		note := ""
+		if config.ExecAllowCovers(p.def.Exec.Allow, c.Exe, c.Args) {
+			note = "  note: another allowlist entry still covers that command, so the agent can still run it\n"
+		}
+		return fmt.Sprintf("change revokes exec allowlist entry: %s\n%s%s", entry, note, lists)
+	case "model", "embedding":
 		return fmt.Sprintf("change: %s %s: %s -> %s\n", c.Kind, "model", show(c.From), show(c.To))
+	default:
+		return fmt.Sprintf("change: %s\n", origin.Clean(c.Kind))
 	}
 }
 
@@ -893,6 +1098,7 @@ func toControlGrant(p grantProposal, acceptHex string) *control.GrantChange {
 	g := &control.GrantChange{
 		Kind: c.Kind, Resource: c.Resource, Tools: c.Tools, Mode: c.Mode,
 		From: c.From, To: c.To, Widened: c.Widened,
+		Exe: c.Exe, Args: c.Args,
 	}
 	if c.Kind == "tool" && c.Widened {
 		g.Tools, g.Mode = effectiveGrant(grantsFor(p.def.Tools, c.Resource))
