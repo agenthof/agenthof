@@ -145,7 +145,7 @@ type Event struct {
 // here so this package need not import config. The agent is the record's own
 // Agent field.
 type GrantChange struct {
-	Kind     string `json:"kind"`               // "tool" | "model" | "embedding" | "exec"
+	Kind     string `json:"kind"`               // "tool" | "model" | "embedding" | "exec" | "spawn"
 	Resource string `json:"resource,omitempty"` // tool kind only
 	// Tools: tool kind only. On a grant, empty means all ("*"). On a revoke,
 	// the tools taken away; empty means the whole grant was removed, unless
@@ -167,6 +167,10 @@ type GrantChange struct {
 	// arguments.
 	Exe  string   `json:"exe,omitempty"`
 	Args []string `json:"args,omitempty"`
+	// SpawnRole and SpawnWorkflow: spawn kind only. One may_spawn target: the
+	// {role, workflow} child run the agent may start.
+	SpawnRole     string `json:"spawn_role,omitempty"`
+	SpawnWorkflow string `json:"spawn_workflow,omitempty"`
 }
 
 // EnrollMCP is what an "enroll_mcp" record says about a governed MCP

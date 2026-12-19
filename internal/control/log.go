@@ -237,8 +237,12 @@ func ValidateGrant(g *GrantChange) error {
 		if g.Exe == "" {
 			return errors.New("an exec change must name an exe")
 		}
+	case "spawn":
+		if g.SpawnRole == "" || g.SpawnWorkflow == "" {
+			return errors.New("a spawn change must name both a role and a workflow")
+		}
 	default:
-		return fmt.Errorf("kind %q is not tool, model, embedding or exec", g.Kind)
+		return fmt.Errorf("kind %q is not tool, model, embedding, exec or spawn", g.Kind)
 	}
 	// The argv bounds, not the tool-entry bound, so a long hand-written
 	// entry stays revocable.
@@ -264,7 +268,7 @@ func ValidateGrant(g *GrantChange) error {
 			return fmt.Errorf("a tool entry is %d bytes; the cap is %d", len(s), MaxEnrollRequestedLen)
 		}
 	}
-	for _, f := range []struct{ name, val string }{{"mode", g.Mode}, {"from", g.From}, {"to", g.To}, {"accept_sha256", g.AcceptSHA256}} {
+	for _, f := range []struct{ name, val string }{{"mode", g.Mode}, {"from", g.From}, {"to", g.To}, {"accept_sha256", g.AcceptSHA256}, {"spawn_role", g.SpawnRole}, {"spawn_workflow", g.SpawnWorkflow}} {
 		if len(f.val) > MaxEnrollRequestedLen {
 			return fmt.Errorf("%s is %d bytes; the cap is %d", f.name, len(f.val), MaxEnrollRequestedLen)
 		}
