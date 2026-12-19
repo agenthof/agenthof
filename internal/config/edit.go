@@ -256,9 +256,10 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 // GrantChange describes one effective mutation of an agent's rights, as
-// returned by GrantTool, RevokeTool and SetAgentModel. It carries no file path
-// and no front-end assumption, so the CLI, a control event and a disclosure
-// can all share it.
+// returned by the mutators (GrantTool/RevokeTool, SetAgentModel,
+// GrantExec/RevokeExec, GrantSpawn/RevokeSpawn). It carries no file path and no
+// front-end assumption, so the CLI, a control event and a disclosure can all
+// share it.
 //
 // A change that altered nothing (an already-held grant, a revoke of something
 // the agent does not hold) is the no-op value: Kind == "". Test it with NoOp;
@@ -270,7 +271,7 @@ func writeFileAtomic(path string, data []byte) error {
 // the scalar kinds "model" and "embedding" ("" means unset/cleared).
 type GrantChange struct {
 	Agent    string
-	Kind     string   // "tool" | "model" | "embedding" | "exec"; "" = no change
+	Kind     string   // "tool" | "model" | "embedding" | "exec" | "spawn"; "" = no change
 	Resource string   // tool kind only
 	Tools    []string // tool kind only; nil means ["*"]
 	Mode     string   // tool kind only; "read-only" | "read-write"
@@ -278,6 +279,9 @@ type GrantChange struct {
 	Widened  bool     // true if the change adds reach (grant) vs removes it (revoke)
 	Exe      string   // exec kind only: the allowlisted executable
 	Args     []string // exec kind only: its required leading-argument prefix
+	// spawn kind only: one may_spawn target.
+	SpawnRole     string
+	SpawnWorkflow string
 }
 
 // NoOp reports whether the change altered nothing.
@@ -1103,4 +1107,153 @@ func RevokeExec(agent *yaml.Node, exe string, argsPrefix []string) (GrantChange,
 	}
 	removeItems(seq, match)
 	return GrantChange{Agent: change.Agent, Kind: "exec", Exe: exe, Args: argsPrefix}, nil
+}
+
+// spawnTargets decodes the agent's may_spawn list (following aliases and merge
+// keys as the config decoder would), so a caller sees what apply would.
+func spawnTargets(agent *yaml.Node) ([]SpawnTarget, error) {
+	var a AgentDef
+	if err := agent.Decode(&a); err != nil {
+		return nil, fmt.Errorf("the agent does not parse: %w", err)
+	}
+	return a.MaySpawn, nil
+}
+
+// mergedSpawn reports whether a merge key (<<), recursively, supplies a
+// may_spawn list to the mapping.
+func mergedSpawn(agent *yaml.Node) bool {
+	for _, src := range mergeSources(agent) {
+		if mapValue(src, "may_spawn") != nil || mergedSpawn(src) {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseMergedSpawn refuses an edit when the agent's may_spawn list is reachable
+// only in a way the node view cannot edit faithfully: supplied through a merge
+// key, written as a YAML alias, carrying an anchor, or holding an alias/merge/
+// anchored entry. Mirrors refuseMergedExec for the root-level may_spawn list.
+func refuseMergedSpawn(agent *yaml.Node) error {
+	ms := mapValue(agent, "may_spawn")
+	if ms == nil {
+		if mergedSpawn(agent) {
+			return errors.New("may_spawn is supplied through a YAML merge key (<<); edit by hand")
+		}
+		// A may_spawn: key written as a YAML alias is invisible to the node view
+		// but live to the decoder.
+		cur, err := spawnTargets(agent)
+		if err != nil {
+			return err
+		}
+		if len(cur) > 0 {
+			return errors.New(`"may_spawn" is defined through a YAML alias key; edit by hand`)
+		}
+		return nil
+	}
+	if ms.Kind == yaml.AliasNode {
+		return errors.New(`"may_spawn" is a YAML alias; edit by hand`)
+	}
+	if ms.Anchor != "" {
+		return errors.New(`"may_spawn" carries a YAML anchor (&` + ms.Anchor + `) that may be aliased elsewhere; edit by hand`)
+	}
+	for _, item := range ms.Content {
+		if item.Kind == yaml.AliasNode || hasMerge(item) {
+			return errors.New("a may_spawn entry is a YAML alias or uses a merge key (<<); edit by hand")
+		}
+		if item.Anchor != "" {
+			return errors.New("a may_spawn entry carries a YAML anchor (&" + item.Anchor + ") that may be aliased elsewhere; edit by hand")
+		}
+	}
+	return nil
+}
+
+// GrantSpawn adds the {role, workflow} target to the agent's may_spawn list: a
+// widening. A target already present is the no-op change. role and workflow are
+// both required. The node is left untouched on error or no-op.
+func GrantSpawn(agent *yaml.Node, role, workflow string) (GrantChange, error) {
+	if role == "" || workflow == "" {
+		return GrantChange{}, errors.New("grant: a spawn target needs both a role and a workflow")
+	}
+	if err := refuseMergedSpawn(agent); err != nil {
+		return GrantChange{}, err
+	}
+	cur, err := spawnTargets(agent)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	change := GrantChange{Agent: agentName(agent)}
+	for _, t := range cur {
+		if t.Role == role && t.Workflow == workflow {
+			return change, nil // already held
+		}
+	}
+	entry, err := toNode(SpawnTarget{Role: role, Workflow: workflow})
+	if err != nil {
+		return GrantChange{}, err
+	}
+	seq, err := childOfKind(agent, "may_spawn", yaml.SequenceNode)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	seq.Content = append(seq.Content, entry)
+	return GrantChange{Agent: change.Agent, Kind: "spawn", SpawnRole: role, SpawnWorkflow: workflow, Widened: true}, nil
+}
+
+// RevokeSpawn removes the {role, workflow} target from the agent's may_spawn
+// list: a narrowing. A target the agent does not hold is the no-op change.
+// Unlike exec, the last entry MAY be revoked — an empty may_spawn is the valid
+// default-deny state — and the emptied key is removed. The node is left
+// untouched on error or no-op.
+func RevokeSpawn(agent *yaml.Node, role, workflow string) (GrantChange, error) {
+	if role == "" || workflow == "" {
+		return GrantChange{}, errors.New("revoke: a spawn target needs both a role and a workflow")
+	}
+	if err := refuseMergedSpawn(agent); err != nil {
+		return GrantChange{}, err
+	}
+	cur, err := spawnTargets(agent)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	change := GrantChange{Agent: agentName(agent)}
+	seq := mapValue(agent, "may_spawn")
+	if seq == nil || (seq.Kind == yaml.ScalarNode && seq.Tag == "!!null") {
+		return change, nil // absent or null: nothing held (the valid default-deny state)
+	}
+	if seq.Kind != yaml.SequenceNode {
+		return GrantChange{}, errors.New("revoke: may_spawn is not a list; edit by hand")
+	}
+	// Match structurally on the node items, so the removed node is the one that
+	// decodes to the requested target. Any item that is not a plain mapping is
+	// unreadable to the node view the decoder would still read.
+	var match []*yaml.Node
+	for _, item := range seq.Content {
+		var tgt SpawnTarget
+		if item.Kind != yaml.MappingNode || item.Decode(&tgt) != nil {
+			return GrantChange{}, errors.New("revoke: a may_spawn entry is not a plain mapping; edit by hand")
+		}
+		if tgt.Role == role && tgt.Workflow == workflow {
+			match = append(match, item)
+		}
+	}
+	if len(seq.Content) != len(cur) {
+		return GrantChange{}, errors.New("revoke: may_spawn could not be read plainly; edit by hand")
+	}
+	if len(match) == 0 {
+		return change, nil
+	}
+	if len(match) == len(seq.Content) {
+		// The last target(s): removing them empties may_spawn, which is a valid
+		// "spawns nothing" state. Drop the key rather than leave may_spawn: [].
+		// But if a merge key also supplies may_spawn, deleting the direct key
+		// would expose the merged list — a widening disguised as a revoke.
+		if mergedSpawn(agent) {
+			return GrantChange{}, errors.New("revoke: a YAML merge key (<<) also supplies may_spawn; removing the direct key would expose it; edit by hand")
+		}
+		deleteKey(agent, "may_spawn")
+	} else {
+		removeItems(seq, match)
+	}
+	return GrantChange{Agent: change.Agent, Kind: "spawn", SpawnRole: role, SpawnWorkflow: workflow}, nil
 }

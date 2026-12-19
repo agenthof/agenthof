@@ -222,6 +222,8 @@ func grantLabel(rec record) string {
 			}
 			what += " with arguments beginning [" + strings.Join(quoted, " ") + "]"
 		}
+	case "spawn":
+		what = "may_spawn " + origin.Clean(g.SpawnRole) + "/" + origin.Clean(g.SpawnWorkflow)
 	default:
 		what = origin.Clean(g.Kind)
 	}

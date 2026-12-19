@@ -523,10 +523,11 @@ The two verbs are not interchangeable, and neither can be talked into doing
 the other's job.
 
 - **`grant` only widens.** A new tool grant, more tools on an existing grant,
-  a read-only grant raised to read-write, or a chat or embedding model route
-  set or changed.
+  a read-only grant raised to read-write, a chat or embedding model route
+  set or changed, a new exec allowlist entry, or a new `may_spawn` target.
 - **`revoke` only narrows.** Dropping a grant, removing named tools from one,
-  lowering read-write to read-only, or clearing a model or embedding route.
+  lowering read-write to read-only, clearing a model or embedding route,
+  removing an exec allowlist entry, or removing a `may_spawn` target.
 
 A request that would go the wrong way is refused with a pointer to the right
 verb, and nothing is written. Authorization follows the verb: a role lists
@@ -541,14 +542,16 @@ refused first and the refusal recorded.
 ```
 agenthof registry grant  <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write]
                                   | --model <m> | --embedding <m>
-                                  | --exec <exe> [--exec-arg <token>]...) [--accept sha256:<digest>]
+                                  | --exec <exe> [--exec-arg <token>]...
+                                  | --may-spawn role/workflow) [--accept sha256:<digest>]
 agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only]
                                   | --model | --embedding
-                                  | --exec <exe> [--exec-arg <token>]...)
+                                  | --exec <exe> [--exec-arg <token>]...
+                                  | --may-spawn role/workflow)
 ```
 
-Exactly one of a tool grant, the chat model, the embedding model, or an exec
-allowlist entry is changed per invocation, so each recorded event is about one thing. A tool
+Exactly one of a tool grant, the chat model, the embedding model, an exec
+allowlist entry, or a `may_spawn` target is changed per invocation, so each recorded event is about one thing. A tool
 grant with no `--tools` covers every tool on the resource, and a new grant
 defaults to read-only. A model named in a `grant` must already be defined in
 the installed configuration: an agent is never pointed at a route the
@@ -572,6 +575,16 @@ allowlist is edited: a `grant` on an agent that declares no exec runtime is
 refused (configure `exec.runtime`, `url` and `timeout` by hand first), and
 revoking the last remaining entry is refused, since dropping the whole exec
 block is a configuration change to make by hand.
+
+**`may_spawn` targets.** `--may-spawn role/workflow` adds (`grant`) or removes
+(`revoke`) one `{role, workflow}` target — a child run the agent may start
+through the spawn door. A `grant` names a target that must resolve: the role
+and workflow must exist and the role must own the workflow, in a configuration
+whose gateway sets the spawn caps and supervisor, or validation refuses it.
+Unlike exec, the last `may_spawn` target **may** be revoked — an empty
+`may_spawn` is the valid "spawns nothing" default-deny state — and the emptied
+key is removed. A target already present is a no-op `grant`; a target the agent
+does not hold is a no-op `revoke`.
 
 ### Consent: `grant` always, `revoke` never
 
@@ -644,12 +657,13 @@ calls are ledgered like any other ([`lifecycle.md`](lifecycle.md)).
 
 Only what ships is a guarantee.
 
-- **Today:** the native `registry grant` and `registry revoke` commands; the
-  per-verb authorization; disclosure and digest-bound consent for `grant`;
-  the in-place, validated, reverted-on-failure edit; the record.
+- **Today:** the native `registry grant` and `registry revoke` commands,
+  covering tool grants, the chat and embedding models, exec allowlist entries
+  and `may_spawn` targets; the per-verb authorization; disclosure and
+  digest-bound consent for `grant`; the in-place, validated,
+  reverted-on-failure edit; the record.
 - **Reserved, not shipped:** the same edits over `serve`'s HTTP door, so a
-  client reaches them without file access; and edits to an agent's `may_spawn`
-  targets, which these verbs do not touch.
+  client reaches them without file access.
 
 ### Limits, stated plainly
 

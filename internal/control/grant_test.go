@@ -358,3 +358,61 @@ func TestExecGrantShapeConsentInvariant(t *testing.T) {
 		t.Errorf("valid exec revoke refused: %v", err)
 	}
 }
+
+func spawnChange() *control.GrantChange {
+	return &control.GrantChange{Kind: "spawn", SpawnRole: "reviewer", SpawnWorkflow: "review-pr", Widened: true, AcceptSHA256: enrollDigest}
+}
+
+func TestValidateGrantSpawnBounds(t *testing.T) {
+	if err := control.ValidateGrant(spawnChange()); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*control.GrantChange){
+		"empty role":     func(g *control.GrantChange) { g.SpawnRole = "" },
+		"empty workflow": func(g *control.GrantChange) { g.SpawnWorkflow = "" },
+		"long role":      func(g *control.GrantChange) { g.SpawnRole = strings.Repeat("r", control.MaxEnrollRequestedLen+1) },
+		"long workflow":  func(g *control.GrantChange) { g.SpawnWorkflow = strings.Repeat("w", control.MaxEnrollRequestedLen+1) },
+	} {
+		g := *spawnChange()
+		mut(&g)
+		if err := control.ValidateGrant(&g); err == nil {
+			t.Errorf("%s: invalid spawn payload accepted", name)
+		}
+	}
+}
+
+func TestSpawnRenderGrantAndRevoke(t *testing.T) {
+	render := func(action string, g *control.GrantChange) string {
+		p := filepath.Join(t.TempDir(), "control.jsonl")
+		if _, err := control.Append(p, grantEvent(action, g)); err != nil {
+			t.Fatal(err)
+		}
+		return renderOne(t, p)
+	}
+	out := render("grant", &control.GrantChange{Kind: "spawn", SpawnRole: "reviewer", SpawnWorkflow: "review-pr"})
+	for _, w := range []string{"may_spawn", "reviewer/review-pr", "granted to agent dana-agent"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("render missing %q:\n%s", w, out)
+		}
+	}
+	if out := render("revoke", &control.GrantChange{Kind: "spawn", SpawnRole: "reviewer", SpawnWorkflow: "review-pr"}); !strings.Contains(out, "revoked from agent dana-agent") {
+		t.Errorf("revoke render:\n%s", out)
+	}
+}
+
+func TestSpawnGrantShapeConsentInvariant(t *testing.T) {
+	p := func() string { return filepath.Join(t.TempDir(), "control.jsonl") }
+	mk := func(action string, g control.GrantChange) control.Event {
+		return control.Event{Action: action, Agent: "dana-agent", Outcome: "success", Grant: &g,
+			Invoker: identity.Static("dana@example.com"), Witness: control.CaptureWitness()}
+	}
+	if _, err := control.Append(p(), mk("grant", control.GrantChange{Kind: "spawn", SpawnRole: "reviewer", SpawnWorkflow: "review-pr"})); err == nil {
+		t.Error("spawn grant without widened+digest accepted")
+	}
+	if _, err := control.Append(p(), mk("grant", *spawnChange())); err != nil {
+		t.Errorf("valid spawn grant refused: %v", err)
+	}
+	if _, err := control.Append(p(), mk("revoke", control.GrantChange{Kind: "spawn", SpawnRole: "reviewer", SpawnWorkflow: "review-pr"})); err != nil {
+		t.Errorf("valid spawn revoke refused: %v", err)
+	}
+}

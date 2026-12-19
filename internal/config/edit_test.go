@@ -1431,3 +1431,131 @@ func TestInsertGrantRefusesFileWithoutName(t *testing.T) {
 		t.Errorf("a refused grant wrote a nameless agent:\n%s", b)
 	}
 }
+
+const spawnAgentSrc = `name: router
+model: chat-small
+may_spawn:
+  - {role: reviewer, workflow: review-pr}
+  # the summarizer entry
+  - role: summarizer
+    workflow: summarize
+`
+
+func spawnList(t *testing.T, n *yaml.Node) []SpawnTarget {
+	t.Helper()
+	return decodeAgent(t, n).MaySpawn
+}
+
+func TestGrantSpawnAddsTarget(t *testing.T) {
+	n := parseAgent(t, spawnAgentSrc)
+	c, err := GrantSpawn(n, "builder", "build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Kind != "spawn" || c.SpawnRole != "builder" || c.SpawnWorkflow != "build" || !c.Widened || c.Agent != "router" {
+		t.Fatalf("change = %+v", c)
+	}
+	ms := spawnList(t, n)
+	if len(ms) != 3 || ms[2].Role != "builder" || ms[2].Workflow != "build" {
+		t.Fatalf("may_spawn = %+v", ms)
+	}
+	if !strings.Contains(renderAgent(t, n), "# the summarizer entry") {
+		t.Fatalf("neighbour comment lost:\n%s", renderAgent(t, n))
+	}
+}
+
+func TestGrantSpawnAlreadyPresentIsNoOp(t *testing.T) {
+	n := parseAgent(t, spawnAgentSrc)
+	c, err := GrantSpawn(n, "reviewer", "review-pr")
+	if err != nil || !c.NoOp() {
+		t.Fatalf("expected no-op, got %+v err=%v", c, err)
+	}
+}
+
+func TestRevokeSpawnRemovesTarget(t *testing.T) {
+	n := parseAgent(t, spawnAgentSrc)
+	c, err := RevokeSpawn(n, "reviewer", "review-pr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Kind != "spawn" || c.SpawnRole != "reviewer" || c.Widened {
+		t.Fatalf("change = %+v", c)
+	}
+	ms := spawnList(t, n)
+	if len(ms) != 1 || ms[0].Role != "summarizer" {
+		t.Fatalf("may_spawn = %+v", ms)
+	}
+}
+
+func TestRevokeSpawnLastTargetAllowedDropsKey(t *testing.T) {
+	n := parseAgent(t, "name: router\nmodel: chat-small\nmay_spawn:\n  - {role: reviewer, workflow: review-pr}\n")
+	if _, err := RevokeSpawn(n, "reviewer", "review-pr"); err != nil {
+		t.Fatalf("last-entry revoke must be allowed for may_spawn: %v", err)
+	}
+	if ms := spawnList(t, n); len(ms) != 0 {
+		t.Fatalf("may_spawn should be empty: %+v", ms)
+	}
+	if strings.Contains(renderAgent(t, n), "may_spawn") {
+		t.Fatalf("emptied may_spawn key should be removed:\n%s", renderAgent(t, n))
+	}
+}
+
+func TestRevokeSpawnNoMatchNoOp(t *testing.T) {
+	n := parseAgent(t, spawnAgentSrc)
+	c, err := RevokeSpawn(n, "reviewer", "other")
+	if err != nil || !c.NoOp() {
+		t.Fatalf("expected no-op for an unheld target, got %+v err=%v", c, err)
+	}
+}
+
+func TestSpawnMutatorsRefuseMergeAndAlias(t *testing.T) {
+	cases := map[string]string{
+		"merge supplies may_spawn": "name: r\nx-base: &base {may_spawn: [{role: reviewer, workflow: review-pr}]}\n<<: *base\n",
+		"nested merge supplies":    "name: r\nx-a: &a {may_spawn: [{role: reviewer, workflow: review-pr}]}\nx-b: &b {<<: *a}\n<<: *b\n",
+		"aliased may_spawn":        "name: r\nx-m: &m [{role: reviewer, workflow: review-pr}]\nmay_spawn: *m\n",
+		"anchored may_spawn":       "name: r\nmay_spawn: &m\n  - {role: reviewer, workflow: review-pr}\n  - {role: summarizer, workflow: summarize}\n",
+		"aliased entry":            "name: r\nx-i: &i {role: reviewer, workflow: review-pr}\nmay_spawn:\n  - *i\n  - {role: summarizer, workflow: summarize}\n",
+		"anchored entry":           "name: r\nmay_spawn:\n  - &i {role: reviewer, workflow: review-pr}\n  - {role: summarizer, workflow: summarize}\n",
+		"merged entry":             "name: r\nx-i: &i {role: reviewer, workflow: review-pr}\nmay_spawn:\n  - <<: *i\n  - {role: summarizer, workflow: summarize}\n",
+		"alias-valued key":         "name: r\nx-k: &k may_spawn\n*k : [{role: reviewer, workflow: review-pr}]\n",
+	}
+	for name, src := range cases {
+		n := parseAgent(t, src)
+		before := renderAgent(t, n)
+		for _, e := range []error{
+			func() error { _, err := GrantSpawn(n, "builder", "build"); return err }(),
+			func() error { _, err := RevokeSpawn(n, "reviewer", "review-pr"); return err }(),
+			func() error { _, err := RevokeSpawn(n, "summarizer", "summarize"); return err }(),
+		} {
+			if e == nil || (!strings.Contains(e.Error(), "alias") && !strings.Contains(e.Error(), "merge")) || !strings.Contains(e.Error(), "by hand") {
+				t.Errorf("%s: err = %v", name, e)
+			}
+		}
+		if renderAgent(t, n) != before {
+			t.Errorf("%s: node changed", name)
+		}
+	}
+}
+
+// The I2 hazard: a direct may_spawn key shadows a merge that also supplies
+// may_spawn. Revoking the only direct target would drop the key and expose the
+// merged list — a widening disguised as a revoke. It must refuse.
+func TestRevokeSpawnLastTargetRefusesWhenMergeSupplies(t *testing.T) {
+	src := "name: r\nx-a: &a {may_spawn: [{role: a, workflow: b}]}\n<<: *a\nmay_spawn:\n  - {role: c, workflow: d}\n"
+	n := parseAgent(t, src)
+	before := renderAgent(t, n)
+	if _, err := RevokeSpawn(n, "c", "d"); err == nil || !strings.Contains(err.Error(), "merge") || !strings.Contains(err.Error(), "by hand") {
+		t.Fatalf("merge-shadow last-target revoke must refuse: %v", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused revoke modified the node")
+	}
+}
+
+func TestRevokeSpawnNullIsNoOp(t *testing.T) {
+	n := parseAgent(t, "name: r\nmay_spawn:\n")
+	c, err := RevokeSpawn(n, "reviewer", "review-pr")
+	if err != nil || !c.NoOp() {
+		t.Fatalf("revoke on a null may_spawn must be a no-op: %+v %v", c, err)
+	}
+}

@@ -53,11 +53,11 @@ func (a *argList) Set(v string) error {
 }
 
 // grantRequest is one parsed `registry grant|revoke` invocation. Exactly one
-// of the four kinds is requested, so each event is singly attributable.
+// of the five kinds is requested, so each event is singly attributable.
 type grantRequest struct {
 	verb     string // "grant" | "revoke"
 	agent    string
-	kind     string // "tool" | "model" | "embedding" | "exec"
+	kind     string // "tool" | "model" | "embedding" | "exec" | "spawn"
 	resource string // tool kind
 	tools    []string
 	mode     string
@@ -65,6 +65,9 @@ type grantRequest struct {
 	model    string   // grant --model/--embedding value
 	execExe  string   // exec kind: the executable of the allowlist entry
 	execArgs []string // exec kind: its args_prefix (empty = any arguments)
+
+	spawnRole     string // spawn kind: the may_spawn target's role
+	spawnWorkflow string // spawn kind: the may_spawn target's workflow
 }
 
 // grantProposal is the one in-memory mutation of an agent file: the bytes it
@@ -79,6 +82,8 @@ type grantProposal struct {
 	before   []config.ToolGrant // the agent's grants before the edit
 	// beforeExec is the agent's exec allowlist before the edit.
 	beforeExec []config.ExecEntry
+	// beforeSpawn is the agent's may_spawn list before the edit.
+	beforeSpawn []config.SpawnTarget
 }
 
 // cmdRegistryGrant is `registry grant|revoke <agent> ...`: the verb is the
@@ -117,6 +122,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	execExe := fs.String("exec", "", "exec allowlist entry to "+verb+": the executable (with --exec-arg for its leading arguments)")
 	var execArgs argList
 	fs.Var(&execArgs, "exec-arg", "with --exec: one leading argument of the entry; repeat for several (each is taken verbatim, no comma splitting)")
+	maySpawn := fs.String("may-spawn", "", "may_spawn target to "+verb+", written role/workflow (the child run the agent may start)")
 	cfgDir := fs.String("config", "./config", "working configuration directory edited in place")
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the installed configuration is read from installed/ beside it")
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
@@ -135,9 +141,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
-	usageLine := "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m> | --exec <exe> [--exec-arg <token>]...) [--accept sha256:<hex>]"
+	usageLine := "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m> | --exec <exe> [--exec-arg <token>]... | --may-spawn role/workflow) [--accept sha256:<hex>]"
 	if verb == "revoke" {
-		usageLine = "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding | --exec <exe> [--exec-arg <token>]...)"
+		usageLine = "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding | --exec <exe> [--exec-arg <token>]... | --may-spawn role/workflow)"
 	}
 	usage := func(format string, a ...any) int {
 		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)
@@ -145,13 +151,13 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	}
 	req := grantRequest{verb: verb, agent: agent, mode: *mode, modeSet: set["mode"]}
 	targets := 0
-	for _, n := range []string{"tool", "model", "embedding", "exec"} {
+	for _, n := range []string{"tool", "model", "embedding", "exec", "may-spawn"} {
 		if set[n] {
 			targets++
 		}
 	}
 	if agent == "" || targets != 1 {
-		return usage("name an agent and exactly one of --tool, --model, --embedding, --exec\n%s", usageLine)
+		return usage("name an agent and exactly one of --tool, --model, --embedding, --exec, --may-spawn\n%s", usageLine)
 	}
 	if set["exec-arg"] && !set["exec"] {
 		return usage("--exec-arg goes with --exec\n%s", usageLine)
@@ -203,6 +209,19 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if strings.ContainsFunc(req.execExe, unicode.IsSpace) {
 			_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
 		}
+	case set["may-spawn"]:
+		if set["tools"] || set["mode"] {
+			return usage("--tools and --mode go with --tool")
+		}
+		req.kind = "spawn"
+		role, workflow, ok := strings.Cut(*maySpawn, "/")
+		if !ok || role == "" || workflow == "" || strings.Contains(workflow, "/") {
+			return usage("--may-spawn must be role/workflow (exactly one '/')\n%s", usageLine)
+		}
+		if !printableToken(role) || !printableToken(workflow) {
+			return usage("--may-spawn: role/workflow has a non-printable character")
+		}
+		req.spawnRole, req.spawnWorkflow = role, workflow
 	default:
 		if set["tools"] || set["mode"] {
 			return usage("--tools and --mode go with --tool")
@@ -379,6 +398,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		was.SourceFile = cur.SourceFile
 		p.before = was.Tools
 		p.beforeExec = was.Exec.Allow
+		p.beforeSpawn = was.MaySpawn
 		if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 			return p, false, refuse("%s: top level is not a mapping; nothing written", cur.SourceFile)
 		}
@@ -392,6 +412,10 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			p.change, err = config.GrantExec(root, req.execExe, req.execArgs)
 		case req.kind == "exec":
 			p.change, err = config.RevokeExec(root, req.execExe, req.execArgs)
+		case req.kind == "spawn" && verb == "grant":
+			p.change, err = config.GrantSpawn(root, req.spawnRole, req.spawnWorkflow)
+		case req.kind == "spawn":
+			p.change, err = config.RevokeSpawn(root, req.spawnRole, req.spawnWorkflow)
 		case req.kind == "model" || req.kind == "embedding":
 			model := req.model // "" under revoke: clear
 			if verb == "grant" && !validModel(instCfg, model) {
@@ -441,15 +465,24 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if !onlyTargetChanged(was, p.def, req) {
 			return p, false, refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
 		}
-		if req.kind == "exec" {
+		switch req.kind {
+		case "exec":
 			// exec has its own post-check (the decoded allowlist is the before
 			// set plus/minus exactly the one entry, the rest of the block
 			// unchanged); the general net below does not model the exec kind.
 			if !execEditExact(was, p.def, req) {
 				return p, false, refuse("the edit changed the exec block beyond the one entry; edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
 			}
-		} else if err := editTookEffect(req, p.change, was, p.def); err != nil {
-			return p, false, refuse("the edit did not take effect as claimed (%v); edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
+		case "spawn":
+			// spawn's post-check: the decoded may_spawn list is the before set
+			// plus/minus exactly the one target.
+			if !spawnEditExact(was, p.def, req) {
+				return p, false, refuse("the edit changed may_spawn beyond the one target; edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
+			}
+		default:
+			if err := editTookEffect(req, p.change, was, p.def); err != nil {
+				return p, false, refuse("the edit did not take effect as claimed (%v); edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
+			}
 		}
 		if err := control.ValidateGrant(toControlGrant(p, "")); err != nil {
 			return p, false, refuse("%v; nothing written", err)
@@ -584,8 +617,8 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 
 // onlyTargetChanged reports whether before and after differ at most in the
 // field req targets: the model, the embedding model, the exec allowlist (never
-// the rest of the exec block), or the grants on req.resource. Everything else
-// must be unchanged.
+// the rest of the exec block), the may_spawn list, or the grants on
+// req.resource. Everything else must be unchanged.
 func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 	mask := func(a config.AgentDef) config.AgentDef {
 		switch req.kind {
@@ -596,6 +629,8 @@ func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 		case "exec":
 			// Only the allowlist: runtime, url and timeout stay compared.
 			a.Exec.Allow = nil
+		case "spawn":
+			a.MaySpawn = nil
 		default: // "tool"
 			var kept []config.ToolGrant
 			for _, g := range a.Tools {
@@ -692,6 +727,18 @@ var noopHeldNothing = func(req grantRequest, before config.AgentDef) error {
 		// A grant is a no-op only when the entry is already covered.
 		if !config.ExecAllowCovers(before.Exec.Allow, req.execExe, req.execArgs) {
 			return errors.New("the agent does not hold this exec entry yet it was reported as held")
+		}
+	case "spawn":
+		target := config.SpawnTarget{Role: req.spawnRole, Workflow: req.spawnWorkflow}
+		held := slices.Contains(before.MaySpawn, target)
+		if req.verb == "revoke" {
+			if held {
+				return errors.New("the agent holds this may_spawn target but it could not be read plainly")
+			}
+			return nil
+		}
+		if !held {
+			return errors.New("the agent does not hold this may_spawn target yet it was reported as held")
 		}
 	default:
 		gs := grantsFor(before.Tools, req.resource)
@@ -795,6 +842,21 @@ func sameGrants(a, b []config.ToolGrant) bool {
 	return reflect.DeepEqual(norm(a), norm(b))
 }
 
+// printableToken reports whether s is valid UTF-8 with only printable runes —
+// the same predicate origin.Clean applies, so what is validated is what is
+// shown and what is written (consent fidelity).
+func printableToken(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // checkExecArgv validates an --exec request before anything is read or
 // mutated, returning a usage message or "". The tokens are stored verbatim, so
 // they must be printable and within the ledger's argv bounds.
@@ -802,19 +864,7 @@ func checkExecArgv(exe string, args []string) string {
 	if exe == "" {
 		return "--exec needs an executable name"
 	}
-	printable := func(s string) bool {
-		if !utf8.ValidString(s) {
-			return false
-		}
-		for _, r := range s {
-			// The same predicate origin.Clean applies, so what is validated is
-			// what is shown and what is written.
-			if r == utf8.RuneError || !unicode.IsPrint(r) {
-				return false
-			}
-		}
-		return true
-	}
+	printable := printableToken
 	if !printable(exe) {
 		return "--exec: the executable has a non-printable character"
 	}
@@ -860,6 +910,25 @@ func execEditExact(was, now config.AgentDef, req grantRequest) bool {
 	return slices.EqualFunc(want, now.Exec.Allow, func(a, b config.ExecEntry) bool {
 		return a.Exe == b.Exe && slices.Equal(a.ArgsPrefix, b.ArgsPrefix)
 	})
+}
+
+// spawnEditExact is the semantic check on a may_spawn edit, over the DECODED
+// result: the edited list must equal the original plus (grant) or minus
+// (revoke) exactly the one requested target. It backs up the structural check,
+// which a YAML anchor or merge could otherwise defeat.
+func spawnEditExact(was, now config.AgentDef, req grantRequest) bool {
+	target := config.SpawnTarget{Role: req.spawnRole, Workflow: req.spawnWorkflow}
+	var want []config.SpawnTarget
+	if req.verb == "grant" {
+		want = append(append(want, was.MaySpawn...), target)
+	} else {
+		for _, t := range was.MaySpawn {
+			if t != target {
+				want = append(want, t)
+			}
+		}
+	}
+	return slices.Equal(want, now.MaySpawn)
 }
 
 // danglingAlias reports whether any alias in the tree points at a node that is
@@ -942,6 +1011,8 @@ func nothingTo(out io.Writer, verb string, r grantRequest, beforeExec []config.E
 				held += "; another allowlist entry still covers that command, so the agent can still run it"
 			}
 		}
+	case "spawn":
+		what = fmt.Sprintf("may_spawn %s/%s", origin.Clean(r.spawnRole), origin.Clean(r.spawnWorkflow))
 	}
 	_, _ = fmt.Fprintf(out, "registry %s: nothing to %s for agent %q (%s: %s); nothing written\n", verb, verb, origin.Clean(r.agent), what, held)
 	return 0
@@ -1076,11 +1147,30 @@ func describeChange(p grantProposal) string {
 			note = "  note: another allowlist entry still covers that command, so the agent can still run it\n"
 		}
 		return fmt.Sprintf("change revokes exec allowlist entry: %s\n%s%s", entry, note, lists)
+	case "spawn":
+		target := origin.Clean(c.SpawnRole) + "/" + origin.Clean(c.SpawnWorkflow)
+		lists := fmt.Sprintf("  before: %s\n  after:  %s\n", fmtMaySpawn(p.beforeSpawn), fmtMaySpawn(p.def.MaySpawn))
+		if c.Widened {
+			return fmt.Sprintf("may_spawn target: %s\n  this lets the agent start that child run (role/workflow) through the spawn door\n%s", target, lists)
+		}
+		return fmt.Sprintf("change revokes may_spawn target: %s\n%s", target, lists)
 	case "model", "embedding":
 		return fmt.Sprintf("change: %s %s: %s -> %s\n", c.Kind, "model", show(c.From), show(c.To))
 	default:
 		return fmt.Sprintf("change: %s\n", origin.Clean(c.Kind))
 	}
+}
+
+// fmtMaySpawn renders a may_spawn list as role/workflow targets, or "none".
+func fmtMaySpawn(ts []config.SpawnTarget) string {
+	if len(ts) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(ts))
+	for i, t := range ts {
+		parts[i] = origin.Clean(t.Role) + "/" + origin.Clean(t.Workflow)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // toControlGrant translates the change into the control package's event
@@ -1093,6 +1183,7 @@ func toControlGrant(p grantProposal, acceptHex string) *control.GrantChange {
 		Kind: c.Kind, Resource: c.Resource, Tools: c.Tools, Mode: c.Mode,
 		From: c.From, To: c.To, Widened: c.Widened,
 		Exe: c.Exe, Args: c.Args,
+		SpawnRole: c.SpawnRole, SpawnWorkflow: c.SpawnWorkflow,
 	}
 	if c.Kind == "tool" && c.Widened {
 		g.Tools, g.Mode = effectiveGrant(grantsFor(p.def.Tools, c.Resource))

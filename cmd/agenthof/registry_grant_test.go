@@ -675,6 +675,11 @@ func execAgent(exe string, args ...string) config.AgentDef {
 	return config.AgentDef{Exec: config.ExecConfig{Allow: []config.ExecEntry{{Exe: exe, ArgsPrefix: args}}}}
 }
 
+// spawnAgent is an AgentDef whose may_spawn holds one target.
+func spawnAgent(role, workflow string) config.AgentDef {
+	return config.AgentDef{MaySpawn: []config.SpawnTarget{{Role: role, Workflow: workflow}}}
+}
+
 // The post-condition and no-op cross-check are driven directly here for the
 // full range of claim/state disagreements. The load rule refuses every known
 // construct that could shift the node view against the decoder before the
@@ -746,6 +751,10 @@ func TestNoopHeldNothing(t *testing.T) {
 		{"exec grant not actually held", grantRequest{verb: "grant", kind: "exec", execExe: "ls"}, execAgent("git", "status"), false},
 		{"exec revoke none held", grantRequest{verb: "revoke", kind: "exec", execExe: "ls"}, execAgent("git", "status"), true},
 		{"exec revoke but decoded holds it", grantRequest{verb: "revoke", kind: "exec", execExe: "git", execArgs: []string{"status"}}, execAgent("git", "status"), false},
+		{"spawn grant already held", grantRequest{verb: "grant", kind: "spawn", spawnRole: "r", spawnWorkflow: "w"}, spawnAgent("r", "w"), true},
+		{"spawn grant not actually held", grantRequest{verb: "grant", kind: "spawn", spawnRole: "x", spawnWorkflow: "y"}, spawnAgent("r", "w"), false},
+		{"spawn revoke none held", grantRequest{verb: "revoke", kind: "spawn", spawnRole: "x", spawnWorkflow: "y"}, spawnAgent("r", "w"), true},
+		{"spawn revoke but decoded holds it", grantRequest{verb: "revoke", kind: "spawn", spawnRole: "r", spawnWorkflow: "w"}, spawnAgent("r", "w"), false},
 	}
 	for _, c := range cases {
 		err := noopHeldNothing(c.req, c.before)
@@ -1234,5 +1243,129 @@ func TestGrantExecAuthorizedByVerb(t *testing.T) {
 	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "ls")
 	if code == 0 || !strings.Contains(out, "not authorized") || strings.Contains(out, "accept-digest") {
 		t.Fatalf("grant allowed by a revoke-only role: %d %s", code, out)
+	}
+}
+
+// spawnEnv installs a spawn-capable config: a gateway with spawn caps and a
+// supervisor, an agent "orch" that may_spawns one target, and two resolvable
+// {role, workflow} pairs (builder/build already held, reviewer/review to add).
+func spawnEnv(t *testing.T) (cfgDir, controlLog string) {
+	t.Helper()
+	t.Setenv("AGENTHOF_TOKEN", "")
+	cfgDir = t.TempDir()
+	writeTree(t, cfgDir, map[string]string{
+		"agents/orch.yaml":      "name: orch\nmodel: fast\ninstruction: route\noutput: text\nendpoint: http://127.0.0.1:8080/\nmay_spawn:\n  - {role: builder, workflow: build}\n",
+		"agents/worker.yaml":    "name: worker\nmodel: fast\ninstruction: do\noutput: text\nendpoint: http://127.0.0.1:8080/\n",
+		"workflows/main.yaml":   "name: main\nsteps:\n  - {name: s, agent: orch}\n",
+		"workflows/build.yaml":  "name: build\nsteps:\n  - {name: s, agent: worker}\n",
+		"workflows/review.yaml": "name: review\nsteps:\n  - {name: s, agent: worker}\n",
+		"roles/admin.yaml":      "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, grant, revoke]\n",
+		"roles/builder.yaml":    "name: builder\nworkflows: [build]\nallowed_groups: [ops]\n",
+		"roles/reviewer.yaml":   "name: reviewer\nworkflows: [review]\nallowed_groups: [ops]\n",
+		"gateway.yaml":          "models:\n  fast: {endpoint: https://example.test/v1, model: m, api_key_env: K}\nspawn:\n  max_depth: 2\n  max_parallel: 2\n  max_total_spawns: 4\nspawn_supervisor: unix:///nonexistent/refspawn.sock\n",
+	})
+	controlLog = filepath.Join(t.TempDir(), "control.jsonl")
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", cfgDir, "--control-log", controlLog, "--as", "ops-user", "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	return cfgDir, controlLog
+}
+
+func TestGrantSpawnDisclosesAndRecords(t *testing.T) {
+	cfg, ctl := spawnEnv(t)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	before := readFile(t, ag)
+	// Disclosure writes nothing.
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--may-spawn", "reviewer/review")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for _, w := range []string{"may_spawn target: reviewer/review", "reviewer/review", "accept-digest: sha256:"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("disclosure missing %q:\n%s", w, out)
+		}
+	}
+	if readFile(t, ag) != before {
+		t.Fatal("disclosure wrote the file")
+	}
+	d := digestLine(t, out)
+	// Accept writes and records.
+	code, out = runRegistry(t, cfg, ctl, "grant", "orch", "--may-spawn", "reviewer/review", "--accept", d)
+	if code != 0 {
+		t.Fatalf("accept exit %d: %s", code, out)
+	}
+	var a config.AgentDef
+	if err := yaml.Unmarshal([]byte(readFile(t, ag)), &a); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.MaySpawn) != 2 || a.MaySpawn[1].Role != "reviewer" || a.MaySpawn[1].Workflow != "review" {
+		t.Fatalf("may_spawn = %+v", a.MaySpawn)
+	}
+	if !strings.Contains(readFile(t, ctl), `"spawn_role":"reviewer"`) {
+		t.Fatal("grant event not recorded with the spawn target")
+	}
+}
+
+func TestRevokeSpawnNoPromptAndRecordsIncludingLastEntry(t *testing.T) {
+	cfg, ctl := spawnEnv(t)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--may-spawn", "builder/build")
+	if code != 0 || strings.Contains(out, "accept-digest") {
+		t.Fatalf("revoke should not prompt: %d %s", code, out)
+	}
+	if !strings.Contains(out, "control head: seq=") {
+		t.Fatalf("revoke not recorded:\n%s", out)
+	}
+	var a config.AgentDef
+	if err := yaml.Unmarshal([]byte(readFile(t, ag)), &a); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.MaySpawn) != 0 {
+		t.Fatalf("last may_spawn target not removed: %+v", a.MaySpawn)
+	}
+	if strings.Contains(readFile(t, ag), "may_spawn") {
+		t.Fatalf("emptied may_spawn key should be gone:\n%s", readFile(t, ag))
+	}
+}
+
+func TestSpawnTargetUsageErrors(t *testing.T) {
+	cfg, ctl := spawnEnv(t)
+	for _, args := range [][]string{
+		{"grant", "orch", "--may-spawn", "reviewer"},            // no '/'
+		{"grant", "orch", "--may-spawn", "/review"},             // empty role
+		{"grant", "orch", "--may-spawn", "reviewer/"},           // empty workflow
+		{"grant", "orch", "--may-spawn", "a/b/c"},               // two '/'
+		{"grant", "orch", "--may-spawn", "r/w", "--model", "m"}, // two targets
+	} {
+		if code, out := runRegistry(t, cfg, ctl, args...); code != 2 {
+			t.Errorf("args %v: exit %d (want 2 usage):\n%s", args, code, out)
+		}
+	}
+}
+
+func TestSpawnEditExactIsFullyChecked(t *testing.T) {
+	sp := func(ts ...config.SpawnTarget) config.AgentDef { return config.AgentDef{MaySpawn: ts} }
+	tgt := func(r, w string) config.SpawnTarget { return config.SpawnTarget{Role: r, Workflow: w} }
+	cases := []struct {
+		name          string
+		req           grantRequest
+		before, after config.AgentDef
+		ok            bool
+	}{
+		{"grant took", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(tgt("r", "w")), true},
+		{"grant did not", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(), false},
+		{"grant wrong target", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(tgt("x", "y")), false},
+		{"grant also added another", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(), sp(tgt("r", "w"), tgt("x", "y")), false},
+		{"grant appends after existing", grantRequest{verb: "grant", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("x", "y")), sp(tgt("x", "y"), tgt("r", "w")), true},
+		{"revoke took", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w")), sp(), true},
+		{"revoke left behind", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w")), sp(tgt("r", "w")), false},
+		{"revoke also removed sibling", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w"), tgt("x", "y")), sp(), false},
+		{"revoke keeps sibling", grantRequest{verb: "revoke", spawnRole: "r", spawnWorkflow: "w"}, sp(tgt("r", "w"), tgt("x", "y")), sp(tgt("x", "y")), true},
+	}
+	for _, c := range cases {
+		if got := spawnEditExact(c.before, c.after, c.req); got != c.ok {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.ok)
+		}
 	}
 }
