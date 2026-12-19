@@ -324,6 +324,12 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if err := yaml.Unmarshal(raw, &doc); err != nil {
 			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
 		}
+		// The decoded before-state of the very bytes the mutator edits.
+		var was config.AgentDef
+		if err := yaml.Unmarshal(raw, &was); err != nil {
+			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
+		}
+		was.SourceFile = cur.SourceFile
 		if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 			return p, false, refuse("%s: top level is not a mapping; nothing written", cur.SourceFile)
 		}
@@ -346,7 +352,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if p.change.NoOp() {
 			// Before reporting "nothing to do", confirm the decoded agent
 			// genuinely holds nothing the node view missed.
-			if err := noopHeldNothing(req, cur); err != nil {
+			if err := noopHeldNothing(req, was); err != nil {
 				return p, false, refuse("%v; edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
 			}
 			return p, true, 0
@@ -382,11 +388,6 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		// can make one rewritten node also supply another field (an anchored
 		// value aliased elsewhere, a merged-in model); that second change
 		// would be neither disclosed nor recorded, so it is refused.
-		var was config.AgentDef
-		if err := yaml.Unmarshal(raw, &was); err != nil {
-			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
-		}
-		was.SourceFile = cur.SourceFile
 		if !onlyTargetChanged(was, p.def, req) {
 			return p, false, refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
 		}
@@ -549,8 +550,7 @@ func coversTool(g config.ToolGrant, tool string) bool {
 	return g.AllTools() || slices.Contains(g.Tools, tool)
 }
 
-// requestsAllTools reports whether a tool request names "*" (or, for a
-// revoke, names nothing, which removes the whole grant).
+// requestsAllTools reports whether a tool request names "*".
 func requestsAllTools(tools []string) bool { return slices.Contains(tools, "*") }
 
 // grantSatisfied reports whether the resource's decoded grants already hold
@@ -620,11 +620,7 @@ func noopHeldNothing(req grantRequest, before config.AgentDef) error {
 			}
 			return nil
 		}
-		mode := req.mode
-		if mode == "" {
-			mode = "read-only"
-		}
-		if !grantSatisfied(gs, req.tools, requestsAllTools(req.tools), mode) {
+		if !grantSatisfied(gs, req.tools, requestsAllTools(req.tools), req.mode) {
 			return errors.New("the agent does not hold this yet it was reported as held")
 		}
 	}
@@ -652,38 +648,68 @@ func editTookEffect(req grantRequest, ch config.GrantChange, before, after confi
 			return fmt.Errorf("the grants on %q are unchanged", ch.Resource)
 		}
 		if ch.Widened {
-			mode := ch.Mode
-			if mode == "" {
-				mode = "read-only"
-			}
 			tools := ch.Tools
 			all := len(tools) == 0
-			if !grantSatisfied(ag, tools, all, mode) {
+			if !grantSatisfied(ag, tools, all, ch.Mode) {
 				return fmt.Errorf("the grants on %q do not hold the requested grant", ch.Resource)
 			}
 			return nil
 		}
-		switch {
-		case ch.Mode == "read-only":
-			if len(ag) != len(bg) || slices.ContainsFunc(ag, func(g config.ToolGrant) bool { return g.Mode == "read-write" }) {
-				return fmt.Errorf("the grants on %q are not narrowed to read-only", ch.Resource)
-			}
-		case len(ch.Tools) == 0:
-			if len(ag) != 0 {
-				return fmt.Errorf("the grants on %q were not removed", ch.Resource)
-			}
-		default:
-			if revokeHolds(ag, ch.Tools, "") {
-				return fmt.Errorf("the grants on %q still hold a revoked tool", ch.Resource)
-			}
-			if !revokeHolds(bg, ch.Tools, "") {
-				return fmt.Errorf("the grants on %q did not hold the revoked tools", ch.Resource)
-			}
+		if want := expectedAfterRevoke(bg, req); !sameGrants(want, ag) {
+			return fmt.Errorf("the grants on %q are not what the request leaves", ch.Resource)
 		}
 	default:
 		return fmt.Errorf("unknown change kind %q", ch.Kind)
 	}
 	return nil
+}
+
+// expectedAfterRevoke is what a revoke request must leave on the resource,
+// computed from the decoded before-state alone: named tools removed from each
+// grant (an emptied grant dropped), read-write grants lowered to read-only, or
+// every grant removed.
+func expectedAfterRevoke(before []config.ToolGrant, req grantRequest) []config.ToolGrant {
+	mode := ifModeSet(req)
+	if mode == "" && (len(req.tools) == 0 || requestsAllTools(req.tools)) {
+		return nil
+	}
+	var out []config.ToolGrant
+	for _, g := range before {
+		if mode != "" {
+			if g.Mode == "read-write" {
+				g.Mode = "read-only"
+			}
+			out = append(out, g)
+			continue
+		}
+		var left []string
+		for _, t := range g.Tools {
+			if !slices.Contains(req.tools, t) {
+				left = append(left, t)
+			}
+		}
+		if len(g.Tools) > 0 && len(left) == 0 {
+			continue
+		}
+		g.Tools = left
+		out = append(out, g)
+	}
+	return out
+}
+
+// sameGrants compares grant lists, treating nil and empty tool lists alike.
+func sameGrants(a, b []config.ToolGrant) bool {
+	norm := func(gs []config.ToolGrant) []config.ToolGrant {
+		out := make([]config.ToolGrant, len(gs))
+		for i, g := range gs {
+			if len(g.Tools) == 0 {
+				g.Tools = nil
+			}
+			out[i] = g
+		}
+		return out
+	}
+	return reflect.DeepEqual(norm(a), norm(b))
 }
 
 // danglingAlias reports whether any alias in the tree points at a node that is

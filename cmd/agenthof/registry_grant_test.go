@@ -687,12 +687,18 @@ func TestEditTookEffectRefusesDisagreement(t *testing.T) {
 		{"model set wrong from", grantRequest{kind: "model"}, config.GrantChange{Kind: "model", From: "fast", To: "slow"}, agent("other"), agent("slow"), false},
 		{"embedding clear did not", grantRequest{kind: "embedding"}, config.GrantChange{Kind: "embedding", From: "e"}, config.AgentDef{EmbeddingModel: "e"}, config.AgentDef{EmbeddingModel: "e"}, false},
 		{"embedding set took", grantRequest{kind: "embedding"}, config.GrantChange{Kind: "embedding", To: "e", Widened: true}, config.AgentDef{}, config.AgentDef{EmbeddingModel: "e"}, true},
-		{"tool revoke whole took", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "docs"}, agent("", tg("docs", "read-only", "search")), agent(""), true},
-		{"tool revoke whole did not", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "docs"}, agent("", tg("docs", "read-only", "search")), agent("", tg("docs", "read-only", "search")), false},
-		{"tool revoke named took", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"read"}}, agent("", tg("docs", "read-only", "search", "read")), agent("", tg("docs", "read-only", "search")), true},
-		{"tool revoke named left behind", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"read"}}, agent("", tg("docs", "read-only", "search", "read")), agent("", tg("docs", "read-only", "search", "read")), false},
-		{"tool revoke narrow took", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "docs", Mode: "read-only"}, agent("", tg("docs", "read-write", "search")), agent("", tg("docs", "read-only", "search")), true},
-		{"tool revoke narrow did not", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "docs", Mode: "read-only"}, agent("", tg("docs", "read-write", "search")), agent("", tg("docs", "read-write", "search", "x")), false},
+		{"tool revoke whole took", grantRequest{kind: "tool", verb: "revoke", resource: "docs"}, config.GrantChange{Kind: "tool", Resource: "docs"}, agent("", tg("docs", "read-only", "search")), agent(""), true},
+		{"tool revoke whole did not", grantRequest{kind: "tool", verb: "revoke", resource: "docs"}, config.GrantChange{Kind: "tool", Resource: "docs"}, agent("", tg("docs", "read-only", "search")), agent("", tg("docs", "read-only", "search")), false},
+		{"tool revoke named took", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"read"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"read"}}, agent("", tg("docs", "read-only", "search", "read")), agent("", tg("docs", "read-only", "search")), true},
+		{"tool revoke named left behind", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"read"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"read"}}, agent("", tg("docs", "read-only", "search", "read")), agent("", tg("docs", "read-only", "search", "read")), false},
+		{"tool revoke narrow took", grantRequest{kind: "tool", verb: "revoke", resource: "docs", mode: "read-only", modeSet: true}, config.GrantChange{Kind: "tool", Resource: "docs", Mode: "read-only"}, agent("", tg("docs", "read-write", "search")), agent("", tg("docs", "read-only", "search")), true},
+		{"tool revoke narrow did not", grantRequest{kind: "tool", verb: "revoke", resource: "docs", mode: "read-only", modeSet: true}, config.GrantChange{Kind: "tool", Resource: "docs", Mode: "read-only"}, agent("", tg("docs", "read-write", "search")), agent("", tg("docs", "read-write", "search", "x")), false},
+		{"revoke a,b but node removed only a", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"a", "b"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"a"}}, agent("", tg("docs", "read-only", "a", "b")), agent("", tg("docs", "read-only", "b")), false},
+		{"revoke a,b took", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"a", "b"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"a", "b"}}, agent("", tg("docs", "read-only", "a", "b", "c")), agent("", tg("docs", "read-only", "c")), true},
+		{"revoke a also drops c", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"a"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"a"}}, agent("", tg("docs", "read-only", "a", "b", "c")), agent("", tg("docs", "read-only", "b")), false},
+		{"revoke emptied grant dropped", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"a"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"a"}}, agent("", tg("docs", "read-only", "a")), agent(""), true},
+		{"narrow also drops a tool", grantRequest{kind: "tool", verb: "revoke", resource: "docs", mode: "read-only", modeSet: true}, config.GrantChange{Kind: "tool", Resource: "docs", Mode: "read-only"}, agent("", tg("docs", "read-write", "a", "b")), agent("", tg("docs", "read-only", "a")), false},
+		{"named revoke also removes sibling grant", grantRequest{kind: "tool", verb: "revoke", resource: "docs", tools: []string{"a"}}, config.GrantChange{Kind: "tool", Resource: "docs", Tools: []string{"a"}}, agent("", tg("docs", "read-only", "a", "b"), tg("docs", "read-write", "c")), agent("", tg("docs", "read-only", "b")), false},
 		{"tool grant took", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "wiki", Tools: []string{"find"}, Mode: "read-only", Widened: true}, agent(""), agent("", tg("wiki", "read-only", "find")), true},
 		{"tool grant did not", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "wiki", Tools: []string{"find"}, Mode: "read-only", Widened: true}, agent(""), agent(""), false},
 		{"tool grant wrong tool", grantRequest{kind: "tool"}, config.GrantChange{Kind: "tool", Resource: "wiki", Tools: []string{"find"}, Mode: "read-only", Widened: true}, agent(""), agent("", tg("wiki", "read-only", "other")), false},
@@ -730,6 +736,44 @@ func TestNoopHeldNothing(t *testing.T) {
 		err := noopHeldNothing(c.req, c.before)
 		if (err == nil) != c.ok {
 			t.Errorf("%s: err=%v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+}
+
+// A decoy agent file is refused before any edit: exit 1, the file is
+// byte-identical, and the control ledger gains no event.
+func TestRevokeDecoyAgentFileRefusedRecordsNothing(t *testing.T) {
+	decoys := map[string]string{
+		"alias key":        "name: orch\nendpoint: http://localhost:9\nx: &k model\n*k : slow\nmodel: fast\nembedding_model: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n",
+		"binary key":       "name: orch\nendpoint: http://localhost:9\n!!binary bW9kZWw=: slow\nmodel: fast\nembedding_model: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n",
+		"non-<< merge key": "name: orch\nendpoint: http://localhost:9\n!!merge model: slow\nmodel: fast\nembedding_model: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n",
+	}
+	revokes := map[string][]string{
+		"tool":      {"--tool", "docs"},
+		"model":     {"--model"},
+		"embedding": {"--embedding"},
+	}
+	for dn, decoy := range decoys {
+		for rn, flags := range revokes {
+			t.Run(dn+"/"+rn, func(t *testing.T) {
+				cfg, ctl := grantEnv(t, "", "")
+				ag := filepath.Join(cfg, "agents/orch.yaml")
+				writeTree(t, cfg, map[string]string{"agents/orch.yaml": decoy})
+				beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+				code, out := runRegistry(t, cfg, ctl, append([]string{"revoke", "orch"}, flags...)...)
+				if code != 1 {
+					t.Fatalf("exit %d, want 1:\n%s", code, out)
+				}
+				if !strings.Contains(out, "does not load") {
+					t.Errorf("not refused by the load rule:\n%s", out)
+				}
+				if readFile(t, ag) != beforeAg {
+					t.Error("agent file changed")
+				}
+				if readFile(t, ctl) != beforeLog {
+					t.Error("control ledger gained an event")
+				}
+			})
 		}
 	}
 }
