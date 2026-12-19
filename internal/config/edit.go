@@ -63,6 +63,12 @@ func InsertGrant(agentPath string, grant ToolGrant) error {
 		return err
 	}
 	return editYAML(agentPath, false, func(root *yaml.Node) error {
+		// An agent file with no name is not a usable agent; appending a grant
+		// would write a nameless agent that only a later reload rejects. Refuse
+		// here with a clear message instead.
+		if scalarValue(mapValue(root, "name")) == "" {
+			return fmt.Errorf("%s: the agent file has no name; add one before granting", agentPath)
+		}
 		if err := refuseMergedTools(root); err != nil {
 			return fmt.Errorf("%s: %w", agentPath, err)
 		}
@@ -168,16 +174,45 @@ func editYAML(path string, create bool, mutate func(root *yaml.Node) error) erro
 	if err := mutate(doc.Content[0]); err != nil {
 		return err
 	}
+	out, err := EncodeConfigDoc(&doc)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, out)
+}
+
+// EncodeConfigDoc serializes a config document with the house indent, after
+// normalizing merge keys to their short `<<` spelling: yaml.v3 otherwise emits
+// a merge key as the long `!!merge <<:` form, cosmetic churn an edit should not
+// introduce. It is shared by editYAML and the registry grant/revoke writer so
+// both rewrite a merge-bearing file the same way.
+func EncodeConfigDoc(doc *yaml.Node) ([]byte, error) {
+	normalizeMergeKeys(doc)
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
-	if err := enc.Encode(&doc); err != nil {
-		return err
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
 	}
 	if err := enc.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	return writeFileAtomic(path, buf.Bytes())
+	return buf.Bytes(), nil
+}
+
+// normalizeMergeKeys clears the explicit !!merge tag on every merge key so the
+// encoder writes `<<` rather than `!!merge <<`. An empty tag still decodes as a
+// merge key (isMergeKey accepts it), so the meaning is unchanged.
+func normalizeMergeKeys(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	if isMergeKey(n) {
+		n.Tag = ""
+	}
+	for _, c := range n.Content {
+		normalizeMergeKeys(c)
+	}
 }
 
 // writeFileAtomic writes data to path via a temp file in the same directory,

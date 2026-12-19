@@ -1394,3 +1394,40 @@ func TestGrantExecBareEntryOmitsArgsPrefix(t *testing.T) {
 		t.Fatalf("empty args_prefix written:\n%s", out)
 	}
 }
+
+// A merge key in an unrelated part of an edited file keeps its short `<<`
+// spelling; the encoder's default long form (!!merge <<:) is cosmetic churn an
+// edit should not introduce.
+func TestEditYAMLKeepsShortMergeKey(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.yaml")
+	src := "base: &b {model: shared}\nname: m\nextra:\n  <<: *b\n  y: 2\n"
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := editYAML(p, false, func(root *yaml.Node) error { setScalar(root, "name", "m2"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := os.ReadFile(p)
+	if strings.Contains(string(out), "!!merge") {
+		t.Errorf("merge key re-encoded as the long form:\n%s", out)
+	}
+	if !strings.Contains(string(out), "<<: *b") {
+		t.Errorf("short merge key not preserved:\n%s", out)
+	}
+}
+
+// InsertGrant on a file with no agent name refuses with a clear message rather
+// than writing a nameless agent that only a later reload rejects.
+func TestInsertGrantRefusesFileWithoutName(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "e.yaml")
+	if err := os.WriteFile(p, []byte("# just a comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := InsertGrant(p, ToolGrant{Resource: "docs", Tools: []string{"*"}, Mode: "read-only"})
+	if err == nil || !strings.Contains(err.Error(), "name") {
+		t.Fatalf("want a name-related refusal, got %v", err)
+	}
+	if b, _ := os.ReadFile(p); strings.Contains(string(b), "tools") {
+		t.Errorf("a refused grant wrote a nameless agent:\n%s", b)
+	}
+}
