@@ -344,6 +344,13 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			return p, false, refuse("that request would %s the agent's rights: use `registry %s` for it; nothing written",
 				map[bool]string{true: "widen", false: "narrow"}[p.change.Widened], map[bool]string{true: "grant", false: "revoke"}[p.change.Widened])
 		}
+		// Clearing a field whose value node carries a YAML anchor that is
+		// aliased elsewhere in the file removes the anchor and leaves a dangling
+		// alias. That is caught here with a clear message, before the encode
+		// that would otherwise fail to re-parse with an opaque anchor error.
+		if danglingAlias(&doc) {
+			return p, false, refuse("that edit would remove a YAML anchor that an alias elsewhere in %s still points to; edit the file by hand; nothing written", origin.Clean(cur.SourceFile))
+		}
 		var buf bytes.Buffer
 		enc := yaml.NewEncoder(&buf)
 		enc.SetIndent(2)
@@ -449,7 +456,11 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	if verb == "grant" && p2.digest != p.digest {
 		return refuse("the agent file or configuration changed since the digest was disclosed; nothing written; run again")
 	}
-	p, payload = p2, toControlGrant(p2, acceptDigest)
+	// Record the digest sourced from the bytes about to be written. It equals
+	// the consented acceptDigest (checkAccept verified the match and the p2==p
+	// check above preserved it); sourcing it from p2 keeps the recorded digest
+	// tied to the written bytes rather than the input flag.
+	p, payload = p2, toControlGrant(p2, p2.digest)
 
 	snap, err := snapshot(p.path)
 	if err != nil {
@@ -517,6 +528,44 @@ func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 		return a
 	}
 	return reflect.DeepEqual(mask(before), mask(after))
+}
+
+// danglingAlias reports whether any alias in the tree points at a node that is
+// no longer structurally reachable — the state an edit leaves when it removes
+// an anchor-bearing node an alias elsewhere still references. The match is by
+// node identity, not anchor name: a parsed alias's Alias pointer still targets
+// the removed node even when another node reuses the same anchor name, so a
+// duplicate name cannot defeat the check (and a legitimate edit that keeps the
+// anchor node — grants reuse it via setScalar — resolves and is not flagged).
+func danglingAlias(n *yaml.Node) bool {
+	reachable := map[*yaml.Node]bool{}
+	var mark func(*yaml.Node)
+	mark = func(m *yaml.Node) {
+		if m == nil || reachable[m] {
+			return
+		}
+		reachable[m] = true
+		for _, c := range m.Content { // structural children only, never Alias targets
+			mark(c)
+		}
+	}
+	mark(n)
+	var walk func(*yaml.Node) bool
+	walk = func(m *yaml.Node) bool {
+		if m == nil {
+			return false
+		}
+		if m.Kind == yaml.AliasNode {
+			return m.Alias == nil || !reachable[m.Alias]
+		}
+		for _, c := range m.Content {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(n)
 }
 
 // ifModeSet is the narrowing mode a revoke asks for: empty unless --mode was
@@ -592,7 +641,10 @@ func fmtGrants(gs []config.ToolGrant) string {
 }
 
 // effectiveGrant folds a resource's resulting grants into the one reach they
-// confer: the union of their tools (nil means all) and the widest mode.
+// confer: the union of their tools (nil means all) and the widest mode. The
+// fold is deliberately conservative — it reports the broadest access any grant
+// confers — so the disclosure and ledger never understate the agent's reach
+// (config validation forbids most multi-grant shapes anyway).
 func effectiveGrant(gs []config.ToolGrant) (tools []string, mode string) {
 	for _, g := range gs {
 		if mode == "" || grantMode(g) == "read-write" {

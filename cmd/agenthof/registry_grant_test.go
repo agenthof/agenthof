@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/ledger"
+	"gopkg.in/yaml.v3"
 )
 
 const grantGateway = `models:
@@ -230,15 +232,20 @@ func TestDirectionMismatchRejected(t *testing.T) {
 	cfg, ctl := grantEnv(t, "", "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n")
 	ag := filepath.Join(cfg, "agents/orch.yaml")
 	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
-	cases := [][]string{
-		{"grant", "orch", "--tool", "docs", "--tools", "search", "--mode", "read-only"}, // would narrow
-		{"grant", "orch", "--model", ""},                                                // would clear
-		{"revoke", "orch", "--tool", "docs", "--mode", "read-write"},
+	// A change whose effect runs the wrong way is refused at exit 1; a flag that
+	// names the wrong direction is a usage error at exit 2 (the documented split).
+	cases := []struct {
+		argv []string
+		code int
+	}{
+		{[]string{"grant", "orch", "--tool", "docs", "--tools", "search", "--mode", "read-only"}, 1}, // narrows by effect
+		{[]string{"grant", "orch", "--model", ""}, 2},                                                // empty model flag
+		{[]string{"revoke", "orch", "--tool", "docs", "--mode", "read-write"}, 2},                    // wrong-direction flag
 	}
 	for _, c := range cases {
-		code, out := runRegistry(t, cfg, ctl, c...)
-		if code == 0 || !strings.Contains(out, "use `registry ") {
-			t.Errorf("%v: want direction rejection, got %d %s", c, code, out)
+		code, out := runRegistry(t, cfg, ctl, c.argv...)
+		if code != c.code || !strings.Contains(out, "use `registry ") {
+			t.Errorf("%v: want exit %d with a direction pointer, got %d %s", c.argv, c.code, code, out)
 		}
 	}
 	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
@@ -559,13 +566,91 @@ func TestGrantRefusesOverCapPayloadBeforeWriting(t *testing.T) {
 	cfg, ctl := grantEnv(t, "", "")
 	ag := filepath.Join(cfg, "agents/orch.yaml")
 	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
-	long := strings.Repeat("t", control.MaxEnrollRequestedLen+1)
-	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "docs", "--tools", long)
+	// More tools than the ledger allows, each a valid (short) name so the
+	// CLI's tool-name grammar passes and the ledger count cap is what refuses.
+	// read-write avoids the read-only-tools check, isolating the cap.
+	names := make([]string, control.MaxEnrollRequested+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("t%d", i)
+	}
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "docs", "--mode", "read-write", "--tools", strings.Join(names, ","))
 	if code == 0 || strings.Contains(out, "accept-digest") {
 		t.Fatalf("an over-cap grant must be refused before disclosure: %d %s", code, out)
 	}
+	// Assert the ledger count cap is what refused — not some other validation —
+	// so this exercises the pre-write ValidateGrant bound, not a name check.
+	if !strings.Contains(out, "the cap is") {
+		t.Fatalf("want the over-cap refusal message, got: %s", out)
+	}
 	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
 		t.Fatal("an over-cap grant wrote something")
+	}
+}
+
+func TestRevokeModelAnchoredAliasedRefusedWithAnchorMessage(t *testing.T) {
+	// `model: &m fast` is aliased by `instruction: *m` in the same file.
+	// Clearing the model deletes the anchor-bearing node, which would leave
+	// `*m` dangling; the edit must be refused with a specific anchor message
+	// (not the generic parse error), and nothing written or recorded.
+	agentYAML := "name: orch\nendpoint: http://localhost:9\nmodel: &m fast\ninstruction: *m\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+	cfg, ctl := grantEnv(t, "", agentYAML)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--model")
+	if code == 0 {
+		t.Fatalf("revoke of an anchored, aliased model must be refused: %d %s", code, out)
+	}
+	if code != 1 {
+		t.Fatalf("an anchor-stranding refusal is exit 1, got %d: %s", code, out)
+	}
+	if !strings.Contains(out, "still points to") || !strings.Contains(out, "by hand") {
+		t.Fatalf("want the specific alias-stranding refusal, got: %s", out)
+	}
+	if strings.Contains(out, "does not parse") {
+		t.Fatalf("want the anchor-specific message, not the generic parse error: %s", out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("a refused revoke wrote or recorded something")
+	}
+}
+
+// danglingAlias flags an alias whose target node is gone, by node identity, so
+// a reused anchor name cannot mask it; it never flags an intact anchor/alias.
+func TestDanglingAlias(t *testing.T) {
+	parse := func(src string) *yaml.Node {
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
+			t.Fatalf("parse %q: %v", src, err)
+		}
+		return &doc
+	}
+	removeKey := func(doc *yaml.Node, key string) {
+		m := doc.Content[0]
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == key {
+				m.Content = append(m.Content[:i], m.Content[i+2:]...)
+				return
+			}
+		}
+		t.Fatalf("key %q not found", key)
+	}
+	if danglingAlias(parse("a: 1\nb: 2\n")) {
+		t.Fatal("a doc with no aliases must not be flagged")
+	}
+	if danglingAlias(parse("a: &x 1\nb: *x\n")) {
+		t.Fatal("an intact anchor/alias must not be flagged")
+	}
+	d := parse("a: &x 1\nb: *x\n")
+	removeKey(d, "a")
+	if !danglingAlias(d) {
+		t.Fatal("removing the node an alias points to must be flagged")
+	}
+	// The alias binds to the first x; a later node reuses the name. Name-based
+	// detection would miss this once the first x is removed; identity must not.
+	d = parse("a: &x 1\nb: *x\nc: &x 2\n")
+	removeKey(d, "a")
+	if !danglingAlias(d) {
+		t.Fatal("a reused anchor name must not defeat the identity check")
 	}
 }
 
