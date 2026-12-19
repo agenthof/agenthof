@@ -668,9 +668,11 @@ func tg(resource, mode string, tools ...string) config.ToolGrant {
 }
 
 // The post-condition and no-op cross-check are driven directly here for the
-// full range of claim/state disagreements. The load rule refuses decoy keys
-// before the mutator runs, but ordinary files with null sequence elements
-// reach both helpers end to end; see TestNullElementToolsReachPostConditionNet.
+// full range of claim/state disagreements. The load rule refuses every known
+// construct that could shift the node view against the decoder before the
+// mutator runs (keys, binary and null-element scalars, multi-document files),
+// so the net is belt-and-suspenders; TestProposeConsultsPostConditionNet
+// proves propose() still consults it.
 func TestEditTookEffectRefusesDisagreement(t *testing.T) {
 	agent := func(model string, tools ...config.ToolGrant) config.AgentDef {
 		return config.AgentDef{Model: model, Tools: tools}
@@ -785,10 +787,12 @@ func TestRevokeDecoyAgentFileRefusedRecordsNothing(t *testing.T) {
 	}
 }
 
-// Null sequence elements pass the load rule but shift the node view of the
-// tools list against the decoded one; the post-condition net must refuse
-// these end to end, leaving the file and ledger untouched.
-func TestNullElementToolsReachPostConditionNet(t *testing.T) {
+// Null sequence elements shift the node view of a tools list against the
+// decoded one, and a second document is silently dropped on rewrite; both are
+// refused at load. The working file is a clean install overwritten with the
+// bad one, so propose()'s LoadDir rejects it: the command exits 1 naming the
+// rule, with the file and ledger untouched (never reaching the mutator).
+func TestDivergentWorkingFileRefusedAtLoad(t *testing.T) {
 	const head = "name: orch\nendpoint: http://localhost:9\nmodel: fast\n"
 	cases := []struct {
 		name  string
@@ -796,28 +800,79 @@ func TestNullElementToolsReachPostConditionNet(t *testing.T) {
 		args  []string
 		want  string
 	}{
-		{"revoke named on null-shifted wildcard", head + "tools:\n  - {resource: docs, tools: [~, \"*\"], mode: read-write}\n",
-			[]string{"revoke", "orch", "--tool", "docs", "--tools", "search"}, "could not be read plainly"},
-		{"revoke named on null-shifted list", head + "tools:\n  - {resource: docs, tools: [~, search, read], mode: read-write}\n",
-			[]string{"revoke", "orch", "--tool", "docs", "--tools", "search"}, "did not take effect"},
-		{"grant on null-shifted wildcard", head + "tools:\n  - {resource: docs, tools: [~, \"*\"], mode: read-only}\n",
-			[]string{"grant", "orch", "--tool", "docs"}, "did not take effect"},
+		{"null-shifted wildcard", head + "tools:\n  - {resource: docs, tools: [~, \"*\"], mode: read-write}\n",
+			[]string{"revoke", "orch", "--tool", "docs", "--tools", "search"}, "null list element"},
+		{"null-shifted list", head + "tools:\n  - {resource: docs, tools: [~, search, read], mode: read-write}\n",
+			[]string{"revoke", "orch", "--tool", "docs", "--tools", "search"}, "null list element"},
+		{"null grant element", head + "tools:\n  - ~\n  - {resource: docs, tools: [search], mode: read-only}\n",
+			[]string{"grant", "orch", "--tool", "docs"}, "null list element"},
+		{"multi-document file", head + "tools:\n  - {resource: docs, tools: [search], mode: read-only}\n---\nname: other\n",
+			[]string{"revoke", "orch", "--model"}, "one YAML document"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			cfg, ctl := grantEnv(t, "", c.agent)
+			cfg, ctl := grantEnv(t, "", "")
 			ag := filepath.Join(cfg, "agents/orch.yaml")
+			writeTree(t, cfg, map[string]string{"agents/orch.yaml": c.agent})
 			beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
 			code, out := runRegistry(t, cfg, ctl, c.args...)
 			if code != 1 {
 				t.Fatalf("exit %d, want 1:\n%s", code, out)
 			}
 			if !strings.Contains(out, c.want) {
-				t.Errorf("want %q:\n%s", c.want, out)
+				t.Errorf("want %q in output:\n%s", c.want, out)
 			}
 			if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
 				t.Error("a refused edit wrote something")
 			}
 		})
 	}
+}
+
+// With every divergent construct refused at load, the post-condition net can
+// no longer be reached by a crafted file. These seams prove propose() still
+// consults it: each forces its check to fail on an otherwise-valid edit and
+// asserts the command refuses and records nothing. Deleting either call site
+// makes the matching case go green on a write, so the test guards the wiring.
+func TestProposeConsultsPostConditionNet(t *testing.T) {
+	const agentYAML = "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+
+	t.Run("editTookEffect", func(t *testing.T) {
+		defer func(orig func(grantRequest, config.GrantChange, config.AgentDef, config.AgentDef) error) {
+			editTookEffect = orig
+		}(editTookEffect)
+		editTookEffect = func(grantRequest, config.GrantChange, config.AgentDef, config.AgentDef) error {
+			return errors.New("seam: forced post-condition failure")
+		}
+		cfg, ctl := grantEnv(t, "", agentYAML)
+		ag := filepath.Join(cfg, "agents/orch.yaml")
+		beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+		// A genuine widening whose post-condition is forced to fail inside the
+		// first propose(), before any disclosure or --accept.
+		code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--tool", "wiki")
+		if code != 1 || !strings.Contains(out, "did not take effect") {
+			t.Fatalf("exit %d, want 1 with the post-condition message:\n%s", code, out)
+		}
+		if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+			t.Error("a refused grant wrote something")
+		}
+	})
+
+	t.Run("noopHeldNothing", func(t *testing.T) {
+		defer func(orig func(grantRequest, config.AgentDef) error) { noopHeldNothing = orig }(noopHeldNothing)
+		noopHeldNothing = func(grantRequest, config.AgentDef) error {
+			return errors.New("seam: forced no-op cross-check failure")
+		}
+		cfg, ctl := grantEnv(t, "", agentYAML)
+		ag := filepath.Join(cfg, "agents/orch.yaml")
+		beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+		// Revoking a resource the agent does not hold is a genuine no-op.
+		code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "absent")
+		if code != 1 || !strings.Contains(out, "no-op cross-check failure") {
+			t.Fatalf("exit %d, want 1 with the no-op cross-check message:\n%s", code, out)
+		}
+		if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+			t.Error("a refused no-op wrote something")
+		}
+	})
 }

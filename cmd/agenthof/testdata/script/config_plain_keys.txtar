@@ -1,10 +1,14 @@
 # Config mapping keys must be plain text. A key written as a YAML alias, a
 # !!binary scalar, or another construct whose name differs from what a reader
-# sees is refused at load, so a decoy cannot disguise a field. A clean
+# sees is refused at load, so a decoy cannot disguise a field. A null list
+# element (dropped by the decoder, kept by the text) and a file with more than
+# one YAML document (later ones silently ignored) are refused too. A clean
 # configuration still applies and edits normally.
 
 cpdir cfg cfgalias
 cpdir cfg cfgbin
+cpdir cfg cfgnull
+cpdir cfg cfgmulti
 cpdir cfg cfgwork
 
 # a clean configuration applies, and a normal revoke edits it
@@ -26,6 +30,20 @@ cp decoy-binary.yaml cfgbin/agents/orch.yaml
 stdout 'plain scalar'
 grep '"outcome":"rejected"' ctlbin/control.jsonl
 ! grep '"outcome":"success"' ctlbin/control.jsonl
+
+# a null list element is refused at load
+cp decoy-null.yaml cfgnull/agents/orch.yaml
+! exec agenthof apply --config cfgnull --control-log ctlnull/control.jsonl --as ops-user --groups ops
+stdout 'null list element'
+grep '"outcome":"rejected"' ctlnull/control.jsonl
+! grep '"outcome":"success"' ctlnull/control.jsonl
+
+# a file with a second YAML document is refused at load
+cp decoy-multidoc.yaml cfgmulti/agents/orch.yaml
+! exec agenthof apply --config cfgmulti --control-log ctlmulti/control.jsonl --as ops-user --groups ops
+stdout 'one YAML document'
+grep '"outcome":"rejected"' ctlmulti/control.jsonl
+! grep '"outcome":"success"' ctlmulti/control.jsonl
 
 # an installed clean configuration, then a decoy appears in the working copy:
 # revoke refuses, the file is untouched, and nothing new is recorded
@@ -52,6 +70,23 @@ model: fast
 instruction: coordinate
 output: out
 execution: fronted
+-- decoy-null.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+tools:
+  - ~
+  - {resource: docs, tools: [search], mode: read-only}
+-- decoy-multidoc.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+---
+name: shadow
 -- cfg/gateway.yaml --
 models:
   fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}

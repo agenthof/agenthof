@@ -221,9 +221,11 @@ type rawGrant ToolGrant
 // its replacement rather than "has no tools".
 //
 // A null list element (`tools: [~]`) never reaches this method: yaml.v3
-// skips the Unmarshaler for a null node and drops the element from the
-// slice, so it grants nothing. registry.Validate separately rejects a grant
-// whose Resource is empty, which covers AgentDefs built in Go.
+// skips the Unmarshaler for a null node and drops the element from the slice,
+// so it grants nothing (and CheckPlainKeys now refuses such a file at load,
+// since the node view keeps the element the decoder drops). registry.Validate
+// separately rejects a grant whose Resource is empty, which covers AgentDefs
+// built in Go.
 func (g *ToolGrant) UnmarshalYAML(value *yaml.Node) error {
 	switch value.Kind {
 	case yaml.ScalarNode:

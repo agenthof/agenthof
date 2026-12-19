@@ -96,7 +96,7 @@ func InstalledRoles(store string) (roles []RoleDef, hash string, installed bool,
 	if verr := VerifyInstalled(store, hash); verr != nil {
 		return nil, hash, true, verr
 	}
-	cfg, errs := loadFiles(SnapshotDir(store, hash), func(rel string) bool { return path.Dir(rel) == "roles" })
+	cfg, errs := loadFiles(SnapshotDir(store, hash), func(rel string) bool { return path.Dir(rel) == "roles" }, false)
 	if len(errs) > 0 {
 		return nil, hash, true, fmt.Errorf("installed config %s: %w", hash, errs[0])
 	}
@@ -141,7 +141,7 @@ func LoadInstalled(store string) (cfg Config, hash string, installed bool, errs 
 	if verr := VerifyInstalled(store, hash); verr != nil {
 		return Config{}, hash, true, []error{verr}
 	}
-	cfg, loadErrs := loadFiles(SnapshotDir(store, hash), func(string) bool { return true })
+	cfg, loadErrs := loadFiles(SnapshotDir(store, hash), func(string) bool { return true }, false)
 	for _, e := range loadErrs {
 		errs = append(errs, fmt.Errorf("installed config %s: %w", hash, e))
 	}

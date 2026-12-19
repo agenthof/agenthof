@@ -98,6 +98,12 @@ func SetEnabled(configRoot, agentName string, enabled bool) error {
 			continue // unparseable files are apply's problem, not the kill switch's
 		}
 		if name, _ := m["name"].(string); name == agentName {
+			// The decode/re-encode below reads only the first document and drops
+			// null list elements, so refuse a file where that would quietly
+			// change the configuration — the same admission rule apply applies.
+			if err := config.CheckPlainKeys(data); err != nil {
+				return fmt.Errorf("%s: %w", p, err)
+			}
 			m["enabled"] = enabled
 			out, err := yaml.Marshal(m)
 			if err != nil {

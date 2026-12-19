@@ -74,6 +74,35 @@ func TestSetEnabledRewritesYAML(t *testing.T) {
 	}
 }
 
+// The kill switch rewrites the agent file through a decode/re-encode, which
+// would silently drop a second YAML document or a null list element. It must
+// refuse such a file (checking the same rule the admission path applies)
+// rather than rewrite it into a quietly different configuration.
+func TestSetEnabledRefusesLossyRewrite(t *testing.T) {
+	for name, body := range map[string]string{
+		"multi document": "name: planner\nmodel: fast\ninstruction: x\n---\nname: shadow\n",
+		"null element":   "name: planner\nmodel: fast\ninstruction: x\ntools:\n  - ~\n  - {resource: docs, tools: [search], mode: read-only}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "agents")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(dir, "planner.yaml")
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := SetEnabled(root, "planner", false); err == nil {
+				t.Fatal("want refusal, got nil")
+			}
+			if data, _ := os.ReadFile(p); string(data) != body {
+				t.Errorf("file was rewritten despite refusal:\n%s", data)
+			}
+		})
+	}
+}
+
 func TestSetEnabledAtomic(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "agents")
