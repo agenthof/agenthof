@@ -1,0 +1,72 @@
+# Config mapping keys must be plain text. A key written as a YAML alias, a
+# !!binary scalar, or another construct whose name differs from what a reader
+# sees is refused at load, so a decoy cannot disguise a field. A clean
+# configuration still applies and edits normally.
+
+cpdir cfg cfgalias
+cpdir cfg cfgbin
+cpdir cfg cfgwork
+
+# a clean configuration applies, and a normal revoke edits it
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+exec agenthof registry revoke orch --model --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! grep 'model: fast' cfg/agents/orch.yaml
+
+# an alias used as a key is refused at apply; nothing is installed
+cp decoy-alias.yaml cfgalias/agents/orch.yaml
+! exec agenthof apply --config cfgalias --control-log ctlalias/control.jsonl --as ops-user --groups ops
+stdout 'plain scalar'
+grep '"outcome":"rejected"' ctlalias/control.jsonl
+! grep '"outcome":"success"' ctlalias/control.jsonl
+
+# a !!binary key is refused the same way
+cp decoy-binary.yaml cfgbin/agents/orch.yaml
+! exec agenthof apply --config cfgbin --control-log ctlbin/control.jsonl --as ops-user --groups ops
+stdout 'plain scalar'
+grep '"outcome":"rejected"' ctlbin/control.jsonl
+! grep '"outcome":"success"' ctlbin/control.jsonl
+
+# an installed clean configuration, then a decoy appears in the working copy:
+# revoke refuses, the file is untouched, and nothing new is recorded
+exec agenthof apply --config cfgwork --control-log ctlwork/control.jsonl --as ops-user --groups ops
+cp decoy-alias.yaml cfgwork/agents/orch.yaml
+snapshot before cfgwork ctlwork/control.jsonl
+! exec agenthof registry revoke orch --model --config cfgwork --control-log ctlwork/control.jsonl --as ops-user --groups ops
+stdout 'plain scalar'
+unchanged -dir before cfgwork ctlwork/control.jsonl
+exec agenthof audit control --control-log ctlwork/control.jsonl
+! stdout 'revoked from agent orch'
+
+-- decoy-alias.yaml --
+name: orch
+x-q: &q model
+*q : fast
+instruction: coordinate
+output: out
+execution: fronted
+-- decoy-binary.yaml --
+name: orch
+model: fast
+!!binary bW9kZWw=: other
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [ops]
+control: [apply, grant, revoke]

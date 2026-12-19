@@ -84,3 +84,52 @@ func TestLoadAgentEmbeddingModel(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDirRejectsNonPlainKeyFile(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/good.yaml", "name: good\nmodel: fast\ninstruction: i\noutput: o\n")
+	writeCfg(t, root, "agents/decoy.yaml", "name: decoy\nx: &a y\n*a : model\nmodel: fast\ninstruction: i\noutput: o\n")
+	cfg, errs := LoadDir(root)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "agents/decoy.yaml") || !strings.Contains(errs[0].Error(), "plain scalar") {
+		t.Fatalf("errs: %v", errs)
+	}
+	if len(cfg.Agents) != 1 || cfg.Agents[0].Name != "good" {
+		t.Fatalf("rejected file must be absent, others kept: %+v", cfg.Agents)
+	}
+}
+
+func TestLoadDirCleanWithPlainNumericKeys(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/a.yaml", "name: a\nmodel: fast\ninstruction: i\noutput: o\n")
+	writeCfg(t, root, "gateway.yaml", "models:\n  1:\n    endpoint: https://example.test/v1\n    model: m1\n    api_key_env: KEY\n  true:\n    endpoint: https://example.test/v1\n    model: m2\n    api_key_env: KEY\n")
+	cfg, errs := LoadDir(root)
+	if len(errs) != 0 {
+		t.Fatalf("errs: %v", errs)
+	}
+	if _, ok := cfg.Gateway.Models["1"]; !ok {
+		t.Fatalf("numeric key not loaded: %+v", cfg.Gateway.Models)
+	}
+}
+
+func TestInstalledRolesFailsClosedOnNonPlainKeyRole(t *testing.T) {
+	store := filepath.Join(t.TempDir(), "installed")
+	src := sampleConfig(t)
+	writeCfg(t, src, "roles/decoy.yaml", "name: decoy\nx: &a y\n*a : workflows\n")
+	installByHand(t, store, src)
+	if _, _, _, err := InstalledRoles(store); err == nil || !strings.Contains(err.Error(), "roles/decoy.yaml") || !strings.Contains(err.Error(), "plain scalar") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestLoadDirRejectsBinaryValueFile(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/good.yaml", "name: good\nmodel: fast\ninstruction: i\noutput: o\n")
+	writeCfg(t, root, "agents/decoy.yaml", "name: decoy\nmodel: !!binary ZmFzdA==\ninstruction: i\noutput: o\n")
+	cfg, errs := LoadDir(root)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "agents/decoy.yaml") || !strings.Contains(errs[0].Error(), "binary scalars") {
+		t.Fatalf("errs: %v", errs)
+	}
+	if len(cfg.Agents) != 1 {
+		t.Fatalf("agents: %+v", cfg.Agents)
+	}
+}

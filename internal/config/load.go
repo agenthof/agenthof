@@ -74,6 +74,10 @@ func loadFiles(root string, keep func(rel string) bool) (Config, []error) {
 			errs = append(errs, fmt.Errorf("%s: %w", rel, err))
 			continue
 		}
+		if kerr := CheckPlainKeys(data); kerr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", rel, kerr))
+			continue
+		}
 		var parseErr error
 		switch path.Dir(rel) {
 		case "agents":
