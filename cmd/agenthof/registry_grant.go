@@ -314,6 +314,12 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if err != nil {
 			return p, false, refuse("%v; nothing written", err)
 		}
+		// The bytes just read must pass the same key rule the loader applies,
+		// so the node the mutator edits is one whose keys read the same way
+		// through the decoder and the node view.
+		if err := config.CheckPlainKeys(raw); err != nil {
+			return p, false, refuse("%s: %v; edit the file by hand; nothing written", cur.SourceFile, err)
+		}
 		var doc yaml.Node
 		if err := yaml.Unmarshal(raw, &doc); err != nil {
 			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
@@ -338,6 +344,11 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			return p, false, refuse("%v; nothing written", err)
 		}
 		if p.change.NoOp() {
+			// Before reporting "nothing to do", confirm the decoded agent
+			// genuinely holds nothing the node view missed.
+			if err := noopHeldNothing(req, cur); err != nil {
+				return p, false, refuse("%v; edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
+			}
 			return p, true, 0
 		}
 		if p.change.Widened != (verb == "grant") {
@@ -378,6 +389,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		was.SourceFile = cur.SourceFile
 		if !onlyTargetChanged(was, p.def, req) {
 			return p, false, refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
+		}
+		if err := editTookEffect(req, p.change, was, p.def); err != nil {
+			return p, false, refuse("the edit did not take effect as claimed (%v); edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
 		}
 		if err := control.ValidateGrant(toControlGrant(p, "")); err != nil {
 			return p, false, refuse("%v; nothing written", err)
@@ -528,6 +542,148 @@ func onlyTargetChanged(before, after config.AgentDef, req grantRequest) bool {
 		return a
 	}
 	return reflect.DeepEqual(mask(before), mask(after))
+}
+
+// coversTool reports whether g confers tool: a ["*"] grant covers any tool.
+func coversTool(g config.ToolGrant, tool string) bool {
+	return g.AllTools() || slices.Contains(g.Tools, tool)
+}
+
+// requestsAllTools reports whether a tool request names "*" (or, for a
+// revoke, names nothing, which removes the whole grant).
+func requestsAllTools(tools []string) bool { return slices.Contains(tools, "*") }
+
+// grantSatisfied reports whether the resource's decoded grants already hold
+// what a grant request asks: at least one grant, every grant covering the
+// requested tools (all of them for "*"), and read-write on every grant when
+// that mode is requested.
+func grantSatisfied(gs []config.ToolGrant, tools []string, all bool, mode string) bool {
+	if len(gs) == 0 {
+		return false
+	}
+	for _, g := range gs {
+		if all && !g.AllTools() {
+			return false
+		}
+		if !all {
+			for _, t := range tools {
+				if !coversTool(g, t) {
+					return false
+				}
+			}
+		}
+		if mode == "read-write" && g.Mode != "read-write" {
+			return false
+		}
+	}
+	return true
+}
+
+// revokeHolds reports whether the resource's decoded grants hold anything a
+// revoke request would take away: any grant (whole removal), any read-write
+// grant (narrow to read-only), or any of the named tools.
+func revokeHolds(gs []config.ToolGrant, tools []string, mode string) bool {
+	switch {
+	case mode == "" && (len(tools) == 0 || requestsAllTools(tools)):
+		return len(gs) > 0
+	case mode != "":
+		return slices.ContainsFunc(gs, func(g config.ToolGrant) bool { return g.Mode == "read-write" })
+	}
+	for _, g := range gs {
+		for _, t := range tools {
+			if coversTool(g, t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// noopHeldNothing is the construct-agnostic check behind a reported no-op: the
+// decoded agent must genuinely have nothing to change for the request. If it
+// holds something the node view did not see, the no-op would be false.
+func noopHeldNothing(req grantRequest, before config.AgentDef) error {
+	switch req.kind {
+	case "model", "embedding":
+		cur := before.Model
+		if req.kind == "embedding" {
+			cur = before.EmbeddingModel
+		}
+		if cur != req.model {
+			return fmt.Errorf("the agent's %s is %q, which could not be read plainly", req.kind, cur)
+		}
+	default:
+		gs := grantsFor(before.Tools, req.resource)
+		if req.verb == "revoke" {
+			if revokeHolds(gs, req.tools, ifModeSet(req)) {
+				return errors.New("the agent holds this but it could not be read plainly")
+			}
+			return nil
+		}
+		mode := req.mode
+		if mode == "" {
+			mode = "read-only"
+		}
+		if !grantSatisfied(gs, req.tools, requestsAllTools(req.tools), mode) {
+			return errors.New("the agent does not hold this yet it was reported as held")
+		}
+	}
+	return nil
+}
+
+// editTookEffect asserts, on the decoded before and after states, that the
+// change the mutator claimed (ch) is what actually happened to the target.
+func editTookEffect(req grantRequest, ch config.GrantChange, before, after config.AgentDef) error {
+	switch ch.Kind {
+	case "model", "embedding":
+		b, a := before.Model, after.Model
+		if ch.Kind == "embedding" {
+			b, a = before.EmbeddingModel, after.EmbeddingModel
+		}
+		if b != ch.From {
+			return fmt.Errorf("%s was %q, not %q", ch.Kind, b, ch.From)
+		}
+		if a != ch.To {
+			return fmt.Errorf("%s is %q, not %q", ch.Kind, a, ch.To)
+		}
+	case "tool":
+		bg, ag := grantsFor(before.Tools, ch.Resource), grantsFor(after.Tools, ch.Resource)
+		if reflect.DeepEqual(bg, ag) {
+			return fmt.Errorf("the grants on %q are unchanged", ch.Resource)
+		}
+		if ch.Widened {
+			mode := ch.Mode
+			if mode == "" {
+				mode = "read-only"
+			}
+			tools := ch.Tools
+			all := len(tools) == 0
+			if !grantSatisfied(ag, tools, all, mode) {
+				return fmt.Errorf("the grants on %q do not hold the requested grant", ch.Resource)
+			}
+			return nil
+		}
+		switch {
+		case ch.Mode == "read-only":
+			if len(ag) != len(bg) || slices.ContainsFunc(ag, func(g config.ToolGrant) bool { return g.Mode == "read-write" }) {
+				return fmt.Errorf("the grants on %q are not narrowed to read-only", ch.Resource)
+			}
+		case len(ch.Tools) == 0:
+			if len(ag) != 0 {
+				return fmt.Errorf("the grants on %q were not removed", ch.Resource)
+			}
+		default:
+			if revokeHolds(ag, ch.Tools, "") {
+				return fmt.Errorf("the grants on %q still hold a revoked tool", ch.Resource)
+			}
+			if !revokeHolds(bg, ch.Tools, "") {
+				return fmt.Errorf("the grants on %q did not hold the revoked tools", ch.Resource)
+			}
+		}
+	default:
+		return fmt.Errorf("unknown change kind %q", ch.Kind)
+	}
+	return nil
 }
 
 // danglingAlias reports whether any alias in the tree points at a node that is
