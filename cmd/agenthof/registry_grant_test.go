@@ -667,9 +667,10 @@ func tg(resource, mode string, tools ...string) config.ToolGrant {
 	return config.ToolGrant{Resource: resource, Tools: tools, Mode: mode}
 }
 
-// The post-condition and no-op cross-check are driven directly: the load rule
-// refuses decoy configs before the mutator runs, so only a unit-level
-// disagreement between the claim and the decoded state reaches them.
+// The post-condition and no-op cross-check are driven directly here for the
+// full range of claim/state disagreements. The load rule refuses decoy keys
+// before the mutator runs, but ordinary files with null sequence elements
+// reach both helpers end to end; see TestNullElementToolsReachPostConditionNet.
 func TestEditTookEffectRefusesDisagreement(t *testing.T) {
 	agent := func(model string, tools ...config.ToolGrant) config.AgentDef {
 		return config.AgentDef{Model: model, Tools: tools}
@@ -740,40 +741,83 @@ func TestNoopHeldNothing(t *testing.T) {
 	}
 }
 
-// A decoy agent file is refused before any edit: exit 1, the file is
-// byte-identical, and the control ledger gains no event.
+// A decoy agent file is refused by the plain-key rule before any edit: exit
+// 1, the rule's message, the file byte-identical, and no ledger event. Every
+// decoy is free of a duplicate key, so each one loads (and records a false
+// success) without the rule.
 func TestRevokeDecoyAgentFileRefusedRecordsNothing(t *testing.T) {
-	decoys := map[string]string{
-		"alias key":        "name: orch\nendpoint: http://localhost:9\nx: &k model\n*k : slow\nmodel: fast\nembedding_model: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n",
-		"binary key":       "name: orch\nendpoint: http://localhost:9\n!!binary bW9kZWw=: slow\nmodel: fast\nembedding_model: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n",
-		"non-<< merge key": "name: orch\nendpoint: http://localhost:9\n!!merge model: slow\nmodel: fast\nembedding_model: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n",
+	const head = "name: orch\nendpoint: http://localhost:9\n"
+	const tools = "tools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+	cases := []struct {
+		name  string
+		agent string
+		flags []string
+		want  string
+	}{
+		{"alias key/model", head + "description: &k model\n*k : fast\n" + tools, []string{"--model"}, "plain scalar"},
+		{"binary key/model", head + "!!binary bW9kZWw=: fast\n" + tools, []string{"--model"}, "binary scalars"},
+		{"merge key/model", head + "!!merge model: fast\n" + tools, []string{"--model"}, "plain scalar"},
+		{"alias key/embedding", head + "description: &k embedding_model\n*k : fast\n" + tools, []string{"--embedding"}, "plain scalar"},
+		{"binary key/embedding", head + "!!binary ZW1iZWRkaW5nX21vZGVs: fast\n" + tools, []string{"--embedding"}, "binary scalars"},
+		{"merge key/embedding", head + "!!merge embedding_model: fast\n" + tools, []string{"--embedding"}, "plain scalar"},
+		{"binary value/tool", head + "model: fast\ntools:\n  - {resource: !!binary ZG9jcw==, tools: [\"*\"], mode: read-write}\n", []string{"--tool", "docs"}, "binary scalars"},
 	}
-	revokes := map[string][]string{
-		"tool":      {"--tool", "docs"},
-		"model":     {"--model"},
-		"embedding": {"--embedding"},
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, ctl := grantEnv(t, "", "")
+			ag := filepath.Join(cfg, "agents/orch.yaml")
+			writeTree(t, cfg, map[string]string{"agents/orch.yaml": c.agent})
+			beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+			code, out := runRegistry(t, cfg, ctl, append([]string{"revoke", "orch"}, c.flags...)...)
+			if code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", code, out)
+			}
+			if !strings.Contains(out, c.want) {
+				t.Errorf("not refused by the plain-key rule (%q):\n%s", c.want, out)
+			}
+			if readFile(t, ag) != beforeAg {
+				t.Error("agent file changed")
+			}
+			if readFile(t, ctl) != beforeLog {
+				t.Error("control ledger gained an event")
+			}
+		})
 	}
-	for dn, decoy := range decoys {
-		for rn, flags := range revokes {
-			t.Run(dn+"/"+rn, func(t *testing.T) {
-				cfg, ctl := grantEnv(t, "", "")
-				ag := filepath.Join(cfg, "agents/orch.yaml")
-				writeTree(t, cfg, map[string]string{"agents/orch.yaml": decoy})
-				beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
-				code, out := runRegistry(t, cfg, ctl, append([]string{"revoke", "orch"}, flags...)...)
-				if code != 1 {
-					t.Fatalf("exit %d, want 1:\n%s", code, out)
-				}
-				if !strings.Contains(out, "does not load") {
-					t.Errorf("not refused by the load rule:\n%s", out)
-				}
-				if readFile(t, ag) != beforeAg {
-					t.Error("agent file changed")
-				}
-				if readFile(t, ctl) != beforeLog {
-					t.Error("control ledger gained an event")
-				}
-			})
-		}
+}
+
+// Null sequence elements pass the load rule but shift the node view of the
+// tools list against the decoded one; the post-condition net must refuse
+// these end to end, leaving the file and ledger untouched.
+func TestNullElementToolsReachPostConditionNet(t *testing.T) {
+	const head = "name: orch\nendpoint: http://localhost:9\nmodel: fast\n"
+	cases := []struct {
+		name  string
+		agent string
+		args  []string
+		want  string
+	}{
+		{"revoke named on null-shifted wildcard", head + "tools:\n  - {resource: docs, tools: [~, \"*\"], mode: read-write}\n",
+			[]string{"revoke", "orch", "--tool", "docs", "--tools", "search"}, "could not be read plainly"},
+		{"revoke named on null-shifted list", head + "tools:\n  - {resource: docs, tools: [~, search, read], mode: read-write}\n",
+			[]string{"revoke", "orch", "--tool", "docs", "--tools", "search"}, "did not take effect"},
+		{"grant on null-shifted wildcard", head + "tools:\n  - {resource: docs, tools: [~, \"*\"], mode: read-only}\n",
+			[]string{"grant", "orch", "--tool", "docs"}, "did not take effect"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, ctl := grantEnv(t, "", c.agent)
+			ag := filepath.Join(cfg, "agents/orch.yaml")
+			beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+			code, out := runRegistry(t, cfg, ctl, c.args...)
+			if code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", code, out)
+			}
+			if !strings.Contains(out, c.want) {
+				t.Errorf("want %q:\n%s", c.want, out)
+			}
+			if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+				t.Error("a refused edit wrote something")
+			}
+		})
 	}
 }

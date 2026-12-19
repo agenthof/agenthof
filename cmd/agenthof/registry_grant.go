@@ -299,7 +299,6 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		}
 		cur := workCfg.Agents[idx]
 		p.path = filepath.Join(*cfgDir, filepath.FromSlash(cur.SourceFile))
-		p.before = cur.Tools
 		// An explicit read-only on a grant the agent already holds read-write
 		// is a narrowing, whatever else the request adds: wrong verb.
 		if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
@@ -330,6 +329,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
 		}
 		was.SourceFile = cur.SourceFile
+		p.before = was.Tools
 		if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 			return p, false, refuse("%s: top level is not a mapping; nothing written", cur.SourceFile)
 		}
