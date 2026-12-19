@@ -859,3 +859,127 @@ func TestSetAgentModelReportsMergeSuppliedValueAsFrom(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckPlainKeysRejects(t *testing.T) {
+	for name, in := range map[string]string{
+		"alias key top":      "a: &a x\n*a : v\n",
+		"binary key":         "!!binary aGk=: v\n",
+		"merge-tagged key":   "!!merge model: v\n",
+		"complex key":        "? [a, b]\n: v\n",
+		"nested exec.allow":  "x: &a y\nexec:\n  allow:\n    - exe: ls\n      *a : v\n",
+		"nested complex":     "exec:\n  allow:\n    - ? [a]\n      : v\n",
+		"tool grant object":  "tools:\n  - resource: x\n    !!binary aGk=: v\n",
+		"gateway resource":   "tools:\n  drive:\n    kind: mcp\n    !!merge url: u\n",
+		"seq of mappings":    "steps:\n  - name: a\n  - !!binary aGk=: v\n",
+		"flow style":         "{resource: x, !!merge tools: [a]}\n",
+		"flow alias key":     "x: &k y\nz: {*k : v}\n",
+		"under merge value":  "base: &b {a: 1}\nz:\n  <<: *b\n  !!binary aGk=: v\n",
+		"in a sequence flow": "z: [{!!binary aGk=: v}]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckPlainKeys([]byte(in))
+			if err == nil {
+				t.Fatalf("expected rejection of %q", in)
+			}
+			if !strings.Contains(err.Error(), "line ") || !strings.Contains(err.Error(), "plain scalar") {
+				t.Fatalf("error should be line-numbered and name the rule: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckPlainKeysAccepts(t *testing.T) {
+	for name, in := range map[string]string{
+		"merge key":       "base: &b {a: 1}\nz:\n  <<: *b\n  c: 2\n",
+		"merge seq":       "a: &a {x: 1}\nb: &b {y: 2}\nz:\n  <<: [*a, *b]\n",
+		"anchored key":    "&k model: fast\n",
+		"value alias":     "a: &a {x: 1}\nb: *a\nc: [*a]\n",
+		"numeric key":     "m:\n  1: a\n  2: b\n",
+		"bool key":        "m:\n  true: a\n  false: b\n",
+		"date key":        "m:\n  2026-01-01: a\n",
+		"null key":        "m:\n  null: a\n",
+		"quoted merge":    "m:\n  \"<<\": a\n",
+		"empty":           "",
+		"scalar document": "x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := CheckPlainKeys([]byte(in)); err != nil {
+				t.Fatalf("unexpected rejection of %q: %v", in, err)
+			}
+		})
+	}
+}
+
+// TestCheckPlainKeysCommittedConfigs: backward compatibility as a test —
+// every committed example/deploy/fixture config file passes the rule.
+func TestCheckPlainKeysCommittedConfigs(t *testing.T) {
+	n := 0
+	for _, root := range []string{"../../examples", "../../deploy", "../../cmd", "../../internal"} {
+		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			if ext := filepath.Ext(p); ext != ".yaml" && ext != ".yml" {
+				return nil
+			}
+			data, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			n++
+			if cerr := CheckPlainKeys(data); cerr != nil {
+				// intentional negative fixtures are not committed configs
+				t.Errorf("%s: %v", p, cerr)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n < 10 {
+		t.Fatalf("walked only %d yaml files; the roots moved", n)
+	}
+}
+
+func TestIsMergeKey(t *testing.T) {
+	for _, c := range []struct {
+		n    yaml.Node
+		want bool
+	}{
+		{yaml.Node{Kind: yaml.ScalarNode, Tag: "!!merge", Value: "<<"}, true},
+		{yaml.Node{Kind: yaml.ScalarNode, Tag: "", Value: "<<"}, true},
+		{yaml.Node{Kind: yaml.ScalarNode, Tag: "!", Value: "<<"}, true},
+		{yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "<<"}, false},
+		{yaml.Node{Kind: yaml.ScalarNode, Tag: "!!merge", Value: "x"}, false},
+		{yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "x"}, false},
+	} {
+		if got := isMergeKey(&c.n); got != c.want {
+			t.Errorf("isMergeKey(%q,%q)=%v want %v", c.n.Tag, c.n.Value, got, c.want)
+		}
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte("a: &a {x: 1}\nz:\n  <<: *a\n  y: 2\n"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	z := mapValue(doc.Content[0], "z")
+	if !hasMerge(z) || len(mergeSources(z)) != 1 || mapValue(z, "<<") != nil {
+		t.Fatalf("<< must still be a merge key: hasMerge=%v sources=%d", hasMerge(z), len(mergeSources(z)))
+	}
+}
+
+func TestEditYAMLRefusesNonPlainKey(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "gateway.yaml")
+	orig := "models:\n  m1: &a {url: x}\n*a : v\n"
+	if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err := editYAML(p, false, func(*yaml.Node) error { called = true; return nil })
+	if err == nil || called || !strings.Contains(err.Error(), "plain scalar") {
+		t.Fatalf("err=%v called=%v", err, called)
+	}
+	if b, _ := os.ReadFile(p); string(b) != orig {
+		t.Fatalf("file modified: %q", b)
+	}
+}

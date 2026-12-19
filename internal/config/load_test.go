@@ -84,3 +84,34 @@ func TestLoadAgentEmbeddingModel(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDirRejectsNonPlainKeyFile(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/good.yaml", "name: good\nmodel: fast\ninstruction: i\noutput: o\n")
+	writeCfg(t, root, "agents/decoy.yaml", "name: decoy\nx: &a y\n*a : model\nmodel: fast\ninstruction: i\noutput: o\n")
+	cfg, errs := LoadDir(root)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "agents/decoy.yaml") || !strings.Contains(errs[0].Error(), "plain scalar") {
+		t.Fatalf("errs: %v", errs)
+	}
+	if len(cfg.Agents) != 1 || cfg.Agents[0].Name != "good" {
+		t.Fatalf("rejected file must be absent, others kept: %+v", cfg.Agents)
+	}
+}
+
+func TestLoadDirCleanWithPlainNumericKeys(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/a.yaml", "name: a\nmodel: fast\ninstruction: i\noutput: o\n")
+	if _, errs := LoadDir(root); len(errs) != 0 {
+		t.Fatalf("errs: %v", errs)
+	}
+}
+
+func TestInstalledRolesFailsClosedOnNonPlainKeyRole(t *testing.T) {
+	store := filepath.Join(t.TempDir(), "installed")
+	src := sampleConfig(t)
+	writeCfg(t, src, "roles/decoy.yaml", "name: decoy\nx: &a y\n*a : workflows\n")
+	installByHand(t, store, src)
+	if _, _, _, err := InstalledRoles(store); err == nil || !strings.Contains(err.Error(), "roles/decoy.yaml") {
+		t.Fatalf("err=%v", err)
+	}
+}

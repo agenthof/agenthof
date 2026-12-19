@@ -135,6 +135,9 @@ func editYAML(path string, create bool, mutate func(root *yaml.Node) error) erro
 		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
+		if err := checkPlainKeyNode(&doc); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
 	case errors.Is(err, os.ErrNotExist) && create:
 	default:
 		return err
@@ -517,6 +520,59 @@ func contains(s []string, v string) bool {
 
 func agentName(agent *yaml.Node) string { return scalarValue(mapValue(agent, "name")) }
 
+// isMergeKey reports whether a mapping key node is a YAML merge key ("<<").
+// It mirrors the yaml.v3 decoder's own test (a scalar "<<" whose tag is empty,
+// "!" or !!merge) so the editor and the decoder agree on which keys merge.
+func isMergeKey(n *yaml.Node) bool {
+	return n != nil && n.Kind == yaml.ScalarNode && n.Value == "<<" &&
+		(n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
+}
+
+// CheckPlainKeys rejects config YAML whose mapping keys the editors would
+// misread: every mapping key must be a plain scalar whose node text is the
+// name the decoder resolves. An alias key (its text is the anchor name), a
+// !!binary key (its text stays base64), a complex `? [..]` key, and a
+// !!merge-tagged key that is not "<<" all make the node text diverge from the
+// decoded key, so a mutator would edit the wrong node. Plain numeric, boolean
+// and date keys are accepted: they decode to their own text. Value-position
+// aliases are not followed. The error is line-numbered.
+func CheckPlainKeys(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	return checkPlainKeyNode(&doc)
+}
+
+// checkPlainKeyNode is the node walk behind CheckPlainKeys, for a caller that
+// already holds a parsed document.
+func checkPlainKeyNode(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, c := range n.Content {
+			if err := checkPlainKeyNode(c); err != nil {
+				return err
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			switch {
+			case k.Kind != yaml.ScalarNode:
+				return fmt.Errorf("line %d: key must be a plain scalar (an alias or complex key has no literal name)", k.Line)
+			case k.ShortTag() == "!!binary":
+				return fmt.Errorf("line %d: key must be a plain scalar (a !!binary key is not its own text)", k.Line)
+			case k.ShortTag() == "!!merge" && k.Value != "<<":
+				return fmt.Errorf("line %d: key must be a plain scalar (a !!merge-tagged key must be \"<<\")", k.Line)
+			}
+			if err := checkPlainKeyNode(n.Content[i+1]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // resolve follows alias nodes to their target.
 func resolve(n *yaml.Node) *yaml.Node {
 	for n != nil && n.Kind == yaml.AliasNode {
@@ -540,7 +596,7 @@ func mapValue(m *yaml.Node, key string) *yaml.Node {
 		return nil
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key && m.Content[i].Tag != "!!merge" {
+		if m.Content[i].Value == key && !isMergeKey(m.Content[i]) {
 			return m.Content[i+1]
 		}
 	}
@@ -554,7 +610,7 @@ func mergeSources(m *yaml.Node) []*yaml.Node {
 		return nil
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Tag != "!!merge" && m.Content[i].Value != "<<" {
+		if !isMergeKey(m.Content[i]) {
 			continue
 		}
 		v := resolve(m.Content[i+1])
@@ -579,7 +635,7 @@ func hasMerge(m *yaml.Node) bool {
 		return false
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Tag == "!!merge" || m.Content[i].Value == "<<" {
+		if isMergeKey(m.Content[i]) {
 			return true
 		}
 	}
@@ -703,7 +759,7 @@ func setSeq(m *yaml.Node, key string, values []string) {
 // deleteKey removes key and its value from mapping m.
 func deleteKey(m *yaml.Node, key string) {
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key && m.Content[i].Tag != "!!merge" {
+		if m.Content[i].Value == key && !isMergeKey(m.Content[i]) {
 			m.Content = append(m.Content[:i], m.Content[i+2:]...)
 			return
 		}
