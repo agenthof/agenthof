@@ -122,6 +122,50 @@ func TestInsertToolResourceDuplicate(t *testing.T) {
 	}
 }
 
+// A `<<` merge key inside the gateway tools mapping hides ids from the
+// direct-key exists-check, so a new resource could be added that shadows a
+// merged one; the insert is refused rather than guessed.
+func TestInsertToolResourceRefusesMergeInTools(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "gateway.yaml")
+	const src = "x-shared: &shared\n  foo: {kind: mcp, url: unix:///foo}\ntools:\n  <<: *shared\n  bar: {kind: mcp, url: unix:///bar}\n"
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := InsertToolResource(p, "baz", ToolResource{Kind: "mcp", URL: "unix:///baz"})
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("err = %v, want merge-key refusal", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != src {
+		t.Errorf("refused insert changed the file:\n%s", b)
+	}
+}
+
+// A grant for the same resource reachable only through an alias item or a
+// merged item is missed by the direct-key exists-check; InsertGrant must
+// refuse rather than append a duplicate it cannot see.
+func TestInsertGrantRefusesUnreadableSameResource(t *testing.T) {
+	const anchor = "name: a1\nx-g: &g {resource: drive, tools: [\"*\"], mode: read-only}\n"
+	for name, src := range map[string]string{
+		"alias item": anchor + "tools:\n  - *g\n",
+		"merge item": anchor + "tools:\n  - {<<: *g}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "a1.yaml")
+			if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := InsertGrant(p, ToolGrant{Resource: "drive", Tools: []string{"x"}, Mode: "read-write"})
+			if err == nil {
+				t.Fatalf("want refusal inserting a grant for a resource held via %s", name)
+			}
+			if b, _ := os.ReadFile(p); string(b) != src {
+				t.Errorf("refused insert changed the file:\n%s", b)
+			}
+		})
+	}
+}
+
 const editAgentFixture = `# agent file
 name: a1
 enabled: true
@@ -910,6 +954,59 @@ func TestCheckPlainKeysAccepts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if err := CheckPlainKeys([]byte(in)); err != nil {
 				t.Fatalf("unexpected rejection of %q: %v", in, err)
+			}
+		})
+	}
+}
+
+// A null sequence element reads as "" through the node view but is dropped by
+// the decoder, so a list with one shifts between the two; it is rejected at
+// load, resolving aliases so an alias to a null anchor cannot smuggle one in.
+func TestCheckPlainKeysRejectsNullElement(t *testing.T) {
+	for name, in := range map[string]string{
+		"tilde element":         "tools:\n  - ~\n  - a\n",
+		"bare dash element":     "x:\n  -\n  - a\n",
+		"null word element":     "x: [null, a]\n",
+		"flow tilde element":    "tools:\n  - {resource: docs, tools: [~, \"*\"], mode: read-write}\n",
+		"alias to null element": "n: &n ~\nx:\n  - *n\n  - a\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckPlainKeys([]byte(in))
+			if err == nil {
+				t.Fatalf("expected rejection of %q", in)
+			}
+			if !strings.Contains(err.Error(), "line ") || !strings.Contains(err.Error(), "null list element") {
+				t.Fatalf("error should be line-numbered and name the rule: %v", err)
+			}
+		})
+	}
+}
+
+// A configuration file holds exactly one YAML document: the loader reads only
+// the first, so later documents would be silently ignored on load and dropped
+// on rewrite. A second document of any kind is refused; a single leading "---"
+// or a tag directive is one document and is accepted.
+func TestCheckPlainKeysMultiDocument(t *testing.T) {
+	for name, in := range map[string]string{
+		"two mappings":  "a: 1\n---\nb: 2\n",
+		"trailing bare": "a: 1\n---\n",
+		"three docs":    "a: 1\n---\nb: 2\n---\nc: 3\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckPlainKeys([]byte(in))
+			if err == nil || !strings.Contains(err.Error(), "one YAML document") {
+				t.Fatalf("expected multi-document rejection of %q, got %v", in, err)
+			}
+		})
+	}
+	for name, in := range map[string]string{
+		"leading marker": "---\na: 1\n",
+		"tag directive":  "%TAG !e! tag:yaml.org,2002:\n---\na: 1\n",
+		"single mapping": "a: 1\n",
+	} {
+		t.Run("accepts/"+name, func(t *testing.T) {
+			if err := CheckPlainKeys([]byte(in)); err != nil {
+				t.Fatalf("unexpected rejection of single-document %q: %v", in, err)
 			}
 		})
 	}

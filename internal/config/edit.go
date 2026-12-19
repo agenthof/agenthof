@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -36,6 +37,12 @@ func InsertToolResource(gatewayPath, id string, res ToolResource) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", gatewayPath, err)
 		}
+		// A merge key inside tools supplies ids the direct-key scan below cannot
+		// see, so a new id could shadow a merged resource: refuse rather than
+		// guess, as the grant editors do for a merged grant.
+		if hasMerge(tools) {
+			return fmt.Errorf("%s: the gateway tools use a YAML merge key (<<); add the resource by hand", gatewayPath)
+		}
 		for i := 0; i+1 < len(tools.Content); i += 2 {
 			if tools.Content[i].Value == id {
 				return fmt.Errorf("%w: %q in %s", ErrResourceExists, id, gatewayPath)
@@ -63,15 +70,15 @@ func InsertGrant(agentPath string, grant ToolGrant) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", agentPath, err)
 		}
-		for _, item := range tools.Content {
-			if item.Kind != yaml.MappingNode {
-				continue
-			}
-			for i := 0; i+1 < len(item.Content); i += 2 {
-				if item.Content[i].Value == "resource" && item.Content[i+1].Value == grant.Resource {
-					return fmt.Errorf("%w: %q in %s", ErrGrantExists, grant.Resource, agentPath)
-				}
-			}
+		// findGrants reads the resource of every item (following merges), and
+		// refuses an alias or merged item that is (or may be) this resource, so
+		// a duplicate the direct-key scan cannot see is never appended.
+		matches, err := findGrants(tools, grant.Resource)
+		if err != nil {
+			return fmt.Errorf("%s: %w", agentPath, err)
+		}
+		if len(matches) > 0 {
+			return fmt.Errorf("%w: %q in %s", ErrGrantExists, grant.Resource, agentPath)
 		}
 		tools.Content = append(tools.Content, val)
 		return nil
@@ -138,10 +145,14 @@ func editYAML(path string, create bool, mutate func(root *yaml.Node) error) erro
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		if err := yaml.Unmarshal(data, &doc); err != nil {
+		// The same byte-level rule the loader applies (plain keys, no binary or
+		// null-element scalars, exactly one document), so the node the mutator
+		// edits reads the same through the decoder and the node view, and no
+		// later document is silently dropped by the rewrite.
+		if err := CheckPlainKeys(data); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		if err := checkPlainKeyNode(&doc); err != nil {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	case errors.Is(err, os.ErrNotExist) && create:
@@ -541,14 +552,29 @@ func isMergeKey(n *yaml.Node) bool {
 // !!binary: it decodes to the base64-decoded string while the node text stays
 // base64, and it has no legitimate use in these configs. A !!merge-tagged key
 // must be "<<", which keeps the editor's merge test and the decoder's
-// agreeing. Plain numeric, boolean and date keys are accepted. A null key
-// (`null:`, `~:`) is accepted but ignored by the decoder; that is harmless,
-// since the node view then sees more, never less. Value-position aliases are
-// not followed. The error is line-numbered.
+// agreeing. No sequence element may be null (a bare `-`, `~`, `null`, or an
+// alias to a null anchor): the decoder drops it from the list while the node
+// view keeps it as "", so a list with one shifts between the two. Plain
+// numeric, boolean and date keys are accepted. A null key (`null:`, `~:`) is
+// accepted but ignored by the decoder; that is harmless, since the node view
+// then sees more, never less. Value-position aliases are not followed except
+// to test a sequence element for null. The file must hold exactly one YAML
+// document: the loader reads only the first, so a later one would be silently
+// ignored on load and dropped on rewrite. The error is line-numbered.
 func CheckPlainKeys(data []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil // empty or comment-only: no keys to check
+		}
 		return err
+	}
+	// A second document of any kind (including the null document a trailing
+	// "---" yields, for which Decode returns a nil error) means more than one.
+	var rest yaml.Node
+	if err := dec.Decode(&rest); !errors.Is(err, io.EOF) {
+		return errors.New("more than one YAML document; a configuration file holds exactly one")
 	}
 	return checkPlainKeyNode(&doc)
 }
@@ -561,8 +587,20 @@ func checkPlainKeyNode(n *yaml.Node) error {
 		if n.ShortTag() == "!!binary" {
 			return fmt.Errorf("line %d: binary scalars are not allowed in configuration", n.Line)
 		}
-	case yaml.DocumentNode, yaml.SequenceNode:
+	case yaml.DocumentNode:
 		for _, c := range n.Content {
+			if err := checkPlainKeyNode(c); err != nil {
+				return err
+			}
+		}
+	case yaml.SequenceNode:
+		for _, c := range n.Content {
+			// A null element (resolving aliases to their target) is dropped by
+			// the decoder but kept as "" by the node view: reject it so a list
+			// cannot read differently through the two.
+			if r := resolve(c); r != nil && r.Kind == yaml.ScalarNode && r.ShortTag() == "!!null" {
+				return fmt.Errorf("line %d: a null list element is not allowed in configuration (it is dropped when decoded)", c.Line)
+			}
 			if err := checkPlainKeyNode(c); err != nil {
 				return err
 			}
@@ -665,14 +703,15 @@ func mergedHas(m *yaml.Node, key string) bool {
 	return false
 }
 
-// refuseMergedTools refuses an edit when the agent has no direct tools: key
-// but a merge key (<<) supplies one: the grants would be missed by a revoke,
-// and a new direct key would shadow them on a grant.
-func refuseMergedTools(agent *yaml.Node) error {
-	if mapValue(agent, "tools") != nil {
+// refuseMergedTools refuses an edit when the top-level mapping (an agent file
+// or the gateway root) has no direct tools: key but a merge key (<<) supplies
+// one: the entries would be missed by a removal, and a new direct key would
+// shadow them on an add.
+func refuseMergedTools(root *yaml.Node) error {
+	if mapValue(root, "tools") != nil {
 		return nil
 	}
-	for _, src := range mergeSources(agent) {
+	for _, src := range mergeSources(root) {
 		if mapValue(src, "tools") != nil || refuseMergedTools(src) != nil {
 			return errors.New("tools are supplied through a YAML merge key (<<); edit by hand")
 		}
