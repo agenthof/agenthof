@@ -133,6 +133,33 @@ func TestEnrollMCPNameCollisions(t *testing.T) {
 	}
 }
 
+// A `<<` merge key in the gateway tools mapping hides ids from the exists
+// check, so enroll refuses to add a resource rather than risk shadowing a
+// merged one; the gateway is left byte-identical and no success is recorded.
+func TestEnrollMCPRefusesMergeInGatewayTools(t *testing.T) {
+	cfg, ctl := mcpEnv(t)
+	gw := filepath.Join(cfg, "gateway.yaml")
+	merged := "# notes\nmodels:\n  fast: {endpoint: https://example.test/v1, model: m, api_key_env: K}\nx-shared: &shared\n  existing: {kind: mcp, url: https://mcp.example.test/x, credential_source: static_env, token_env: T, read_only_tools: [a]}\ntools:\n  <<: *shared\n"
+	if err := os.WriteFile(gw, []byte(merged), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ledgerBefore := readFile(t, ctl)
+	// Disclose first to learn the accept digest, then run the write path with
+	// --accept so InsertToolResource (where the refusal lives) is reached.
+	res := goodRes("/opt/mcp/bin/drive")
+	res.ReadOnlyTools = []string{"search"}
+	code, out, errs := runMCP(t, cfg, ctl, "drive", "--command", "/opt/mcp/bin/drive", "--tools", "search", "--accept", mcpDigestOf(t, res))
+	if code == 0 || !strings.Contains(out+errs, "merge key") {
+		t.Fatalf("want merge-key refusal, got %d\nout=%s\nerr=%s", code, out, errs)
+	}
+	if readFile(t, gw) != merged {
+		t.Error("refused enroll changed the gateway")
+	}
+	if readFile(t, ctl) != ledgerBefore {
+		t.Error("a refused enroll recorded a ledger event")
+	}
+}
+
 func TestEnrollMCPRefusesFetchAtSpawn(t *testing.T) {
 	cfg, ctl := mcpEnv(t)
 	before := readFile(t, filepath.Join(cfg, "gateway.yaml"))
