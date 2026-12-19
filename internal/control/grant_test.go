@@ -288,3 +288,73 @@ func TestGrantChainVerifies(t *testing.T) {
 		t.Fatalf("chain must verify: recs=%d head=%+v err=%v", len(recs), head, err)
 	}
 }
+
+func execChange() *control.GrantChange {
+	return &control.GrantChange{Kind: "exec", Exe: "git", Args: []string{"status"}, Widened: true, AcceptSHA256: enrollDigest}
+}
+
+func TestValidateGrantExecBounds(t *testing.T) {
+	if err := control.ValidateGrant(execChange()); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*control.GrantChange){
+		"empty exe": func(g *control.GrantChange) { g.Exe = "" },
+		"long exe":  func(g *control.GrantChange) { g.Exe = strings.Repeat("e", control.MaxEnrollArgLen+1) },
+		"too many":  func(g *control.GrantChange) { g.Args = make([]string, control.MaxEnrollCommand+1) },
+		"long arg":  func(g *control.GrantChange) { g.Args = []string{strings.Repeat("a", control.MaxEnrollArgLen+1)} },
+	} {
+		g := *execChange()
+		mut(&g)
+		if err := control.ValidateGrant(&g); err == nil {
+			t.Errorf("%s: invalid exec payload accepted", name)
+		}
+	}
+	// an entry longer than a tool entry cap but within the argv cap stays revocable
+	g := *execChange()
+	g.Args = []string{strings.Repeat("a", control.MaxEnrollRequestedLen+1)}
+	if err := control.ValidateGrant(&g); err != nil {
+		t.Errorf("argv-bounded arg refused: %v", err)
+	}
+}
+
+func TestExecRenderGrantAndRevoke(t *testing.T) {
+	render := func(action string, g *control.GrantChange) string {
+		p := filepath.Join(t.TempDir(), "control.jsonl")
+		if _, err := control.Append(p, grantEvent(action, g)); err != nil {
+			t.Fatal(err)
+		}
+		return renderOne(t, p)
+	}
+	out := render("grant", &control.GrantChange{Kind: "exec", Exe: "git", Args: []string{"status"}})
+	for _, w := range []string{`exec "git"`, "with arguments beginning", `"status"`, "granted to agent dana-agent"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("render missing %q:\n%s", w, out)
+		}
+	}
+	if out := render("grant", &control.GrantChange{Kind: "exec", Exe: "git"}); !strings.Contains(out, "with any arguments") {
+		t.Errorf("empty args render:\n%s", out)
+	}
+	if out := render("revoke", &control.GrantChange{Kind: "exec", Exe: "git"}); !strings.Contains(out, "revoked from agent dana-agent") {
+		t.Errorf("revoke render:\n%s", out)
+	}
+}
+
+func TestExecGrantShapeConsentInvariant(t *testing.T) {
+	p := func() string { return filepath.Join(t.TempDir(), "control.jsonl") }
+	mk := func(action string, g control.GrantChange) control.Event {
+		return control.Event{Action: action, Agent: "dana-agent", Outcome: "success", Grant: &g,
+			Invoker: identity.Static("dana@example.com"), Witness: control.CaptureWitness()}
+	}
+	if _, err := control.Append(p(), mk("grant", control.GrantChange{Kind: "exec", Exe: "git"})); err == nil {
+		t.Error("exec grant without widened+digest accepted")
+	}
+	if _, err := control.Append(p(), mk("grant", *execChange())); err != nil {
+		t.Errorf("valid exec grant refused: %v", err)
+	}
+	if _, err := control.Append(p(), mk("revoke", control.GrantChange{Kind: "exec", Exe: "git", Widened: true})); err == nil {
+		t.Error("exec revoke carrying widened accepted")
+	}
+	if _, err := control.Append(p(), mk("revoke", control.GrantChange{Kind: "exec", Exe: "git"})); err != nil {
+		t.Errorf("valid exec revoke refused: %v", err)
+	}
+}

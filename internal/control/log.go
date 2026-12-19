@@ -233,8 +233,25 @@ func ValidateGrant(g *GrantChange) error {
 	}
 	switch g.Kind {
 	case "tool", "model", "embedding":
+	case "exec":
+		if g.Exe == "" {
+			return errors.New("an exec change must name an exe")
+		}
 	default:
-		return fmt.Errorf("kind %q is not tool, model or embedding", g.Kind)
+		return fmt.Errorf("kind %q is not tool, model, embedding or exec", g.Kind)
+	}
+	// The argv bounds, not the tool-entry bound, so a long hand-written
+	// entry stays revocable.
+	if len(g.Exe) > MaxEnrollArgLen {
+		return fmt.Errorf("exe is %d bytes; the cap is %d", len(g.Exe), MaxEnrollArgLen)
+	}
+	if len(g.Args) > MaxEnrollCommand {
+		return fmt.Errorf("lists %d args; the cap is %d", len(g.Args), MaxEnrollCommand)
+	}
+	for _, a := range g.Args {
+		if len(a) > MaxEnrollArgLen {
+			return fmt.Errorf("an arg is %d bytes; the cap is %d", len(a), MaxEnrollArgLen)
+		}
 	}
 	if len(g.Resource) > maxEnrollMCPResourceLen {
 		return fmt.Errorf("resource must be at most %d bytes", maxEnrollMCPResourceLen)
