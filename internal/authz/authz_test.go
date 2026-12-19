@@ -121,6 +121,36 @@ func TestControlAllowsAnchor(t *testing.T) {
 	}
 }
 
+// TestControlAllowsGrantRevoke: grant and revoke are each granted like any
+// other operation — membership AND the matching grant. A role may hold one
+// direction without the other, a non-member holding the grant is still denied,
+// and a public role grants neither.
+func TestControlAllowsGrantRevoke(t *testing.T) {
+	inv := identity.Invoker{Subject: "dana@example.com", Groups: []string{"platform-eng"}}
+	for _, op := range []string{"grant", "revoke"} {
+		granting := []config.RoleDef{{Name: "ops", AllowedGroups: []string{"platform-eng"}, Control: []string{op}}}
+		if !ControlAllows(granting, inv, op) {
+			t.Fatalf("membership AND grant must allow %s", op)
+		}
+		// Non-member holding the grant: denied.
+		if ControlAllows([]config.RoleDef{{Name: "ops", AllowedGroups: []string{"finance"}, Control: []string{op}}}, inv, op) {
+			t.Fatalf("%s granted to a non-member must deny", op)
+		}
+		// A public role (groups include "*") grants no control operation.
+		if ControlAllows([]config.RoleDef{{Name: "pub", AllowedGroups: []string{"*"}, Control: []string{op}}}, inv, op) {
+			t.Fatalf("a public role must grant no %s", op)
+		}
+	}
+	// One direction does not imply the other.
+	grantOnly := []config.RoleDef{{Name: "ops", AllowedGroups: []string{"platform-eng"}, Control: []string{"grant"}}}
+	if ControlAllows(grantOnly, inv, "revoke") {
+		t.Fatal("a grant of grant must not imply revoke")
+	}
+	if !ControlAllows(grantOnly, inv, "grant") {
+		t.Fatal("a grant of grant must allow grant")
+	}
+}
+
 // TestControlAllowsSeal: the ninth operation is granted exactly like the
 // other eight — membership AND grant; a public role grants no seal; apply,
 // repair and anchor do not imply it.

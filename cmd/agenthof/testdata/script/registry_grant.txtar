@@ -47,11 +47,14 @@ grep '"accept_sha256":"[0-9a-f]{64}"' ctl/control.jsonl
 exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
 stdout 'registry ok'
 
-# widen read-only to read-write: disclosed and consented again
+# widen read-only to read-write: disclosed and consented again. The
+# disclose-only run writes nothing AND records nothing on the ledger.
+snapshot wdisc cfg ctl/control.jsonl
 exec agenthof registry grant orch --tool docs --mode read-write --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
 stdout 'mode: read-write'
 stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
 ! grep 'read-write' cfg/agents/orch.yaml
+unchanged wdisc cfg ctl/control.jsonl
 exec agenthof registry grant orch --tool docs --mode read-write --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
 stdout 'control head: seq='
 grep 'mode: read-write' cfg/agents/orch.yaml
@@ -121,6 +124,16 @@ grep 'embedding_model: embed' cfg/agents/orch.yaml
 exec agenthof registry revoke orch --embedding --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
 ! grep 'embedding_model' cfg/agents/orch.yaml
 
+# an anchored model aliased elsewhere in the file cannot be cleared
+# automatically: clearing it would strand the alias, so the edit is refused
+# with a clear anchor message (not an opaque parse error), writing nothing
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry revoke anc --model --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'still points to'
+stdout 'by hand'
+! stdout 'does not parse'
+unchanged before cfg ctl/control.jsonl
+
 # an enrolled agent: the disclosure says the widening may go beyond the card
 snapshot before cfg ctl/control.jsonl
 exec agenthof registry grant prov --tool search --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
@@ -169,6 +182,7 @@ stdout 'model big -> \(none\) revoked from agent orch'
 stdout 'tools query on search revoked from agent orch'
 stdout 'model fast -> big granted to agent orch'
 stdout 'embedding \(none\) -> embed granted to agent orch'
+stdout 'embedding embed -> \(none\) revoked from agent orch'
 stdout 'grant tools \* on docs \(read-only\) to agent orch refused'
 stdout 'grant refused — rev-user'
 stdout 'revoke refused — gr-user'
@@ -190,6 +204,12 @@ model: fast
 instruction: coordinate
 output: out
 execution: fronted
+-- cfg/agents/anc.yaml --
+name: anc
+model: &m fast
+instruction: *m
+output: out
+execution: fronted
 -- cfg/agents/prov.yaml --
 name: prov
 model: fast
@@ -201,6 +221,7 @@ provenance:
 name: main
 steps:
   - {name: s, agent: orch}
+  - {name: s2, agent: anc}
 -- cfg/roles/admin.yaml --
 name: admin
 workflows: [main]

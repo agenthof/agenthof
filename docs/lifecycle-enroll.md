@@ -604,7 +604,11 @@ against, records `refused` / `not_authorized`; a failed token check records
 `refused` / `token_verification_failed`; a wrong `--accept` records
 `refused` / `consent_declined`.
 Other refusals (an unknown agent, a configuration that does not load or
-validate, the wrong direction, a busy lock) print and are not recorded.
+validate, a `grant` whose effect would narrow a grant the agent already holds,
+an edit that a YAML anchor or merge key (`<<`) would spread to another field or
+that would strand an alias, a busy lock) print and are not recorded. A flag
+that itself names the wrong direction, such as `revoke --mode read-write`, is a
+usage error (exit 2).
 `agenthof audit control` renders each record as a plain line naming the
 direction, the change and the agent.
 

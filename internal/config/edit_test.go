@@ -720,6 +720,97 @@ func TestNoOpZeroValue(t *testing.T) {
 	}
 }
 
+// SetAgentModel must report From as the effective model the config loader sees
+// — a direct key (even empty or null) overrides a merged one, in either order —
+// so the disclosed before-value matches what `apply` would load. The wanted
+// values are stated outright (not read back from the same decode) to pin the
+// contract.
+func TestSetAgentModelEffectiveFromAcrossMergeShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, src, want string
+		embedding       bool
+	}{
+		{name: "absent, merge supplies", src: "name: m\nx-base: &base {model: shared}\n<<: *base\n", want: "shared"},
+		{name: "explicit empty after merge", src: "name: m\nx-base: &base {model: shared}\n<<: *base\nmodel: \"\"\n", want: ""},
+		{name: "explicit null after merge", src: "name: m\nx-base: &base {model: shared}\n<<: *base\nmodel:\n", want: ""},
+		{name: "value after merge", src: "name: m\nx-base: &base {model: shared}\n<<: *base\nmodel: own\n", want: "own"},
+		{name: "value before merge", src: "name: m\nmodel: own\nx-base: &base {model: shared}\n<<: *base\n", want: "own"},
+		{name: "embedding absent, merge supplies", src: "name: m\nx-base: &base {embedding_model: e}\n<<: *base\n", want: "e", embedding: true},
+		{name: "embedding explicit empty after merge", src: "name: m\nx-base: &base {embedding_model: e}\n<<: *base\nembedding_model: \"\"\n", want: "", embedding: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch, err := SetAgentModel(parseAgent(t, tc.src), tc.embedding, "newmodel")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ch.From != tc.want {
+				t.Fatalf("From = %q, want %q", ch.From, tc.want)
+			}
+			if ch.To != "newmodel" || !ch.Widened {
+				t.Fatalf("change = %+v, want widen to newmodel", ch)
+			}
+		})
+	}
+}
+
+// An agent whose YAML cannot be decoded is refused with a clear error, never
+// silently treated as holding no model (the shared core fails clearly rather
+// than recovering).
+func TestSetAgentModelRefusesUndecodableAgent(t *testing.T) {
+	n := parseAgent(t, "name: m\nmodel: own\ntools: [bareid]\n") // a bare tool entry is not a grant object
+	if _, err := SetAgentModel(n, false, ""); err == nil {
+		t.Fatal("clearing a model on an undecodable agent must error, not no-op")
+	}
+	if _, err := SetAgentModel(n, false, "new"); err == nil {
+		t.Fatal("setting a model on an undecodable agent must error")
+	}
+}
+
+// An explicit empty model shadows a merged one, so the effective value is empty:
+// granting the merged value is a real change (not a no-op), and clearing is a
+// no-op (nothing to narrow) that never deletes the shadowing key — which would
+// expose the merged value.
+func TestSetAgentModelShadowedEmptyModel(t *testing.T) {
+	const src = "name: m\nx-base: &base {model: shared}\n<<: *base\nmodel: \"\"\n"
+
+	n := parseAgent(t, src)
+	ch, err := SetAgentModel(n, false, "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.NoOp() {
+		t.Fatal("granting the merged value over an explicit empty must not be a no-op")
+	}
+	if got := decodeAgent(t, n).Model; got != "shared" {
+		t.Fatalf("model = %q, want shared written explicitly", got)
+	}
+
+	n = parseAgent(t, src)
+	before := renderAgent(t, n)
+	ch, err = SetAgentModel(n, false, "")
+	if err != nil {
+		t.Fatalf("clearing an already-empty model: %v", err)
+	}
+	if !ch.NoOp() {
+		t.Fatalf("clear = %+v, want no-op", ch)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("no-op clear modified the node")
+	}
+}
+
+// Revoking the only grant empties the tools sequence; the result must still
+// decode as a valid agent holding no grants.
+func TestRevokeToolLeavesDecodableEmptyTools(t *testing.T) {
+	n := parseAgent(t, "name: m\ntools:\n  - {resource: db, tools: [query], mode: read-write}\n")
+	if _, err := RevokeTool(n, "db", []string{"query"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if a := decodeAgent(t, n); len(a.Tools) != 0 {
+		t.Fatalf("tools = %+v, want empty after revoking the only grant", a.Tools)
+	}
+}
+
 const mergedToolsSrc = `x-base: &base
   tools:
     - {resource: inherited, tools: ["*"], mode: read-write}

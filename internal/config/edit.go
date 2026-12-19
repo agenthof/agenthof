@@ -375,6 +375,10 @@ func RevokeTool(agent *yaml.Node, resource string, tools []string, mode string) 
 		return change, nil
 	}
 	if mode != "" {
+		// Narrowing to read-only touches only the read-write grants of this
+		// resource; a grant already read-only (or carrying no explicit mode,
+		// which is not read-write) is left as is, so a narrow that finds none
+		// to lower is a no-op rather than an error.
 		var narrow []*yaml.Node
 		for _, item := range matches {
 			if scalarValue(mapValue(item, "mode")) == modeReadWrite {
@@ -437,27 +441,38 @@ func RevokeTool(agent *yaml.Node, resource string, tools []string, mode string) 
 // SetAgentModel sets, changes or clears the agent's model (embedding false) or
 // embedding_model (embedding true). A non-empty model is a widening; "" clears
 // the key (the key and value are deleted, never written as an empty string)
-// and is a narrowing. Setting the held value, or clearing an unset one, is the
-// no-op change. Clearing is refused when a YAML merge key (<<) supplies the
-// value, since removing a direct key would not clear it.
+// and is a narrowing. Setting the held value, or clearing an already-unset one,
+// is the no-op change. Clearing a value a YAML merge key (<<) supplies is
+// refused, since removing a direct key would expose the merged value rather
+// than clear it.
 func SetAgentModel(agent *yaml.Node, embedding bool, model string) (GrantChange, error) {
 	key, kind := "model", "model"
 	if embedding {
 		key, kind = "embedding_model", "embedding"
 	}
 	change := GrantChange{Agent: agentName(agent)}
-	cur := scalarValue(mapValue(agent, key))
-	if cur == "" {
-		// A merge key may supply the value the agent effectively holds today;
-		// an explicit key then overrides it, and From reports what it was.
-		cur = mergedValue(agent, key)
+	// The effective current value is what the config decoder resolves: a direct
+	// key — even an explicit empty or null one — overrides a merged value, and
+	// aliases and merge keys (<<) are followed. Decoding the node (rather than
+	// reading only the direct scalar) keeps From in step with what `apply`
+	// would load, so a shadowing empty or null value is reported as empty.
+	var dec AgentDef
+	if err := agent.Decode(&dec); err != nil {
+		return GrantChange{}, fmt.Errorf("the agent does not parse: %w", err)
+	}
+	cur := dec.Model
+	if embedding {
+		cur = dec.EmbeddingModel
 	}
 	if model == "" {
-		if mergedHas(agent, key) {
-			return GrantChange{}, fmt.Errorf("%s is supplied through a YAML merge key (<<); remove it there by hand", key)
-		}
 		if cur == "" {
+			// Already unset: absent, or an explicit empty/null value shadowing
+			// a merge. Deleting the direct key here would expose the merged
+			// value — a widening — so leave the file untouched.
 			return change, nil
+		}
+		if mergedHas(agent, key) {
+			return GrantChange{}, fmt.Errorf("clearing %s cannot remove the value a YAML merge key (<<) supplies; remove it there by hand", key)
 		}
 		deleteKey(agent, key)
 		return GrantChange{Agent: change.Agent, Kind: kind, From: cur}, nil
@@ -581,19 +596,6 @@ func mergedHas(m *yaml.Node, key string) bool {
 	return false
 }
 
-// mergedValue is the non-empty value a merge key supplies for key, or "".
-func mergedValue(m *yaml.Node, key string) string {
-	for _, src := range mergeSources(m) {
-		if v := scalarValue(mapValue(src, key)); v != "" {
-			return v
-		}
-		if v := mergedValue(src, key); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 // refuseMergedTools refuses an edit when the agent has no direct tools: key
 // but a merge key (<<) supplies one: the grants would be missed by a revoke,
 // and a new direct key would shadow them on a grant.
@@ -630,6 +632,8 @@ func findGrants(seq *yaml.Node, resource string) ([]*yaml.Node, error) {
 			}
 			out = append(out, item)
 		}
+		// An item that is neither a mapping nor an alias to this resource is
+		// not a grant for it; it is left for config validation to judge.
 	}
 	return out, nil
 }
