@@ -528,14 +528,17 @@ func isMergeKey(n *yaml.Node) bool {
 		(n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
 }
 
-// CheckPlainKeys rejects config YAML whose mapping keys the editors would
-// misread: every mapping key must be a plain scalar whose node text is the
-// name the decoder resolves. An alias key (its text is the anchor name), a
-// !!binary key (its text stays base64), a complex `? [..]` key, and a
-// !!merge-tagged key that is not "<<" all make the node text diverge from the
-// decoded key, so a mutator would edit the wrong node. Plain numeric, boolean
-// and date keys are accepted: they decode to their own text. Value-position
-// aliases are not followed. The error is line-numbered.
+// CheckPlainKeys rejects config YAML whose node text and decoded value can
+// diverge, which the editors (they read node text) would misread. Every
+// mapping key must be a scalar: an alias key's text is the anchor name and a
+// complex `? [..]` key has no literal name. No scalar, key or value, may be
+// !!binary: it decodes to the base64-decoded string while the node text stays
+// base64, and it has no legitimate use in these configs. A !!merge-tagged key
+// must be "<<", which keeps the editor's merge test and the decoder's
+// agreeing. Plain numeric, boolean and date keys are accepted. A null key
+// (`null:`, `~:`) is accepted but ignored by the decoder; that is harmless,
+// since the node view then sees more, never less. Value-position aliases are
+// not followed. The error is line-numbered.
 func CheckPlainKeys(data []byte) error {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
@@ -548,6 +551,10 @@ func CheckPlainKeys(data []byte) error {
 // already holds a parsed document.
 func checkPlainKeyNode(n *yaml.Node) error {
 	switch n.Kind {
+	case yaml.ScalarNode:
+		if n.ShortTag() == "!!binary" {
+			return fmt.Errorf("line %d: binary scalars are not allowed in configuration", n.Line)
+		}
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, c := range n.Content {
 			if err := checkPlainKeyNode(c); err != nil {
@@ -561,7 +568,7 @@ func checkPlainKeyNode(n *yaml.Node) error {
 			case k.Kind != yaml.ScalarNode:
 				return fmt.Errorf("line %d: key must be a plain scalar (an alias or complex key has no literal name)", k.Line)
 			case k.ShortTag() == "!!binary":
-				return fmt.Errorf("line %d: key must be a plain scalar (a !!binary key is not its own text)", k.Line)
+				return fmt.Errorf("line %d: key must be a plain scalar (binary scalars are not allowed in configuration)", k.Line)
 			case k.ShortTag() == "!!merge" && k.Value != "<<":
 				return fmt.Errorf("line %d: key must be a plain scalar (a !!merge-tagged key must be \"<<\")", k.Line)
 			}

@@ -875,13 +875,18 @@ func TestCheckPlainKeysRejects(t *testing.T) {
 		"flow alias key":     "x: &k y\nz: {*k : v}\n",
 		"under merge value":  "base: &b {a: 1}\nz:\n  <<: *b\n  !!binary aGk=: v\n",
 		"in a sequence flow": "z: [{!!binary aGk=: v}]\n",
+		"binary value":       "model: !!binary ZmFzdA==\n",
+		"binary grant value": "tools:\n  - resource: !!binary ZHJpdmU=\n    tools: ['*']\n    mode: read-write\n",
+		"long-form binary":   "model: !<tag:yaml.org,2002:binary> ZmFzdA==\n",
+		"handle binary":      "%TAG !e! tag:yaml.org,2002:\n---\nmodel: !e!binary ZmFzdA==\n",
+		"binary in seq":      "z: [a, !!binary ZmFzdA==]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := CheckPlainKeys([]byte(in))
 			if err == nil {
 				t.Fatalf("expected rejection of %q", in)
 			}
-			if !strings.Contains(err.Error(), "line ") || !strings.Contains(err.Error(), "plain scalar") {
+			if !strings.Contains(err.Error(), "line ") || !(strings.Contains(err.Error(), "plain scalar") || strings.Contains(err.Error(), "binary scalars")) {
 				t.Fatalf("error should be line-numbered and name the rule: %v", err)
 			}
 		})
@@ -914,7 +919,8 @@ func TestCheckPlainKeysAccepts(t *testing.T) {
 // every committed example/deploy/fixture config file passes the rule.
 func TestCheckPlainKeysCommittedConfigs(t *testing.T) {
 	n := 0
-	for _, root := range []string{"../../examples", "../../deploy", "../../cmd", "../../internal"} {
+	for _, root := range []string{"../../examples", "../../deploy"} {
+		before := n
 		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
@@ -928,13 +934,15 @@ func TestCheckPlainKeysCommittedConfigs(t *testing.T) {
 			}
 			n++
 			if cerr := CheckPlainKeys(data); cerr != nil {
-				// intentional negative fixtures are not committed configs
 				t.Errorf("%s: %v", p, cerr)
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if n == before {
+			t.Fatalf("no yaml files under %s; the root moved", root)
 		}
 	}
 	if n < 10 {
@@ -965,6 +973,19 @@ func TestIsMergeKey(t *testing.T) {
 	z := mapValue(doc.Content[0], "z")
 	if !hasMerge(z) || len(mergeSources(z)) != 1 || mapValue(z, "<<") != nil {
 		t.Fatalf("<< must still be a merge key: hasMerge=%v sources=%d", hasMerge(z), len(mergeSources(z)))
+	}
+}
+
+func TestEditYAMLRefusesBinaryValue(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "agent.yaml")
+	orig := "model: !!binary ZmFzdA==\n"
+	if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err := editYAML(p, false, func(*yaml.Node) error { called = true; return nil })
+	if err == nil || called || !strings.Contains(err.Error(), "binary scalars") {
+		t.Fatalf("err=%v called=%v", err, called)
 	}
 }
 

@@ -49,7 +49,7 @@ func FuzzToolGrantUnmarshal(f *testing.F) {
 		"- a",
 		"{resource: x, tools: [a], mode: bogus}",
 		"{resource: x, tools: [a], extra: 1}",
-		"{resource: x, !!merge tools: [a], mode: read-only}", // !!merge-tagged non-<< key: ordinary, accepted
+		"{resource: x, !!merge tools: [a], mode: read-only}", // !!merge-tagged non-<< key: ordinary, accepted by the grant decoder; the loader's plain-key rule rejects the file first
 	} {
 		f.Add([]byte(s))
 	}
