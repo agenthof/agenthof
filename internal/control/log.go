@@ -57,8 +57,10 @@ type record struct {
 	Enroll *Enroll `json:"enroll,omitempty"`
 	// EnrollMCP is the payload of an action "enroll_mcp" record.
 	EnrollMCP *EnrollMCP `json:"enroll_mcp,omitempty"`
-	Prev      string     `json:"prev"`
-	LogID     string     `json:"log_id,omitempty"`
+	// Grant is the payload of an action "grant" or "revoke" record.
+	Grant *GrantChange `json:"grant,omitempty"`
+	Prev  string       `json:"prev"`
+	LogID string       `json:"log_id,omitempty"`
 }
 
 // MaxAnchorProofLen bounds Anchor.Proof on a record: 8192 bytes of standard
@@ -180,6 +182,78 @@ const (
 	MaxEnrollCommand = 64
 	MaxEnrollArgLen  = 1024
 )
+
+// checkGrantShape is Append's structural permit for a grant or revoke record.
+// The payload is valid only on those actions; a success must carry it, a
+// refusal may, and if it does it is held to the same bounds. A grant or
+// revoke installs nothing and carries no config_hash. It judges only at
+// Append, never on read.
+func checkGrantShape(e Event) error {
+	isGrant := e.Action == "grant" || e.Action == "revoke"
+	if e.Grant != nil && !isGrant {
+		return fmt.Errorf("control: grant payload on a %q record", e.Action)
+	}
+	if !isGrant {
+		return nil
+	}
+	if e.ConfigHash != "" {
+		return fmt.Errorf("control: a %s installs nothing and carries no config_hash", e.Action)
+	}
+	g := e.Grant
+	if g == nil {
+		if e.Outcome == "success" {
+			return fmt.Errorf("control: a successful %s must say what it changed", e.Action)
+		}
+		return nil
+	}
+	if err := ValidateGrant(g); err != nil {
+		return fmt.Errorf("control: %s: %w", e.Action, err)
+	}
+	// The consent invariant, encoded structurally: a successful grant is a
+	// widening that carries the digest the operator consented to; a
+	// successful revoke is a narrowing and carries none.
+	if e.Outcome == "success" {
+		switch {
+		case e.Action == "grant" && (!g.Widened || !grantDigestRE.MatchString(g.AcceptSHA256)):
+			return errors.New("control: a successful grant must be a widening carrying a 64-hex accept_sha256")
+		case e.Action == "revoke" && (g.Widened || g.AcceptSHA256 != ""):
+			return errors.New("control: a successful revoke must narrow and carry no accept_sha256")
+		}
+	}
+	return nil
+}
+
+var grantDigestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ValidateGrant applies Append's bounds for a grant or revoke payload, so a
+// caller can refuse an over-bound change before it writes anything.
+func ValidateGrant(g *GrantChange) error {
+	if g == nil {
+		return errors.New("no grant payload")
+	}
+	switch g.Kind {
+	case "tool", "model", "embedding":
+	default:
+		return fmt.Errorf("kind %q is not tool, model or embedding", g.Kind)
+	}
+	if len(g.Resource) > maxEnrollMCPResourceLen {
+		return fmt.Errorf("resource must be at most %d bytes", maxEnrollMCPResourceLen)
+	}
+	if len(g.Tools) > MaxEnrollRequested {
+		return fmt.Errorf("lists %d tools; the cap is %d", len(g.Tools), MaxEnrollRequested)
+	}
+	for _, s := range g.Tools {
+		if len(s) > MaxEnrollRequestedLen {
+			return fmt.Errorf("a tool entry is %d bytes; the cap is %d", len(s), MaxEnrollRequestedLen)
+		}
+	}
+	for _, f := range []struct{ name, val string }{{"mode", g.Mode}, {"from", g.From}, {"to", g.To}, {"accept_sha256", g.AcceptSHA256}} {
+		if len(f.val) > MaxEnrollRequestedLen {
+			return fmt.Errorf("%s is %d bytes; the cap is %d", f.name, len(f.val), MaxEnrollRequestedLen)
+		}
+	}
+	return nil
+}
 
 // maxEnrollMCPResourceLen bounds an enroll_mcp resource name. The CLI owns
 // the name grammar; this only bounds what a record can carry.
@@ -378,6 +452,9 @@ func Append(path string, e Event) (ledger.Head, error) {
 	if err := checkEnrollMCPShape(e); err != nil {
 		return ledger.Head{}, err
 	}
+	if err := checkGrantShape(e); err != nil {
+		return ledger.Head{}, err
+	}
 	if e.Outcome != "success" && e.Reason == nil {
 		return ledger.Head{}, fmt.Errorf("control: outcome %q requires a reason", e.Outcome)
 	}
@@ -432,6 +509,7 @@ func appendOn(c *ledger.Chain, view View, e Event) (ledger.Head, []byte, error) 
 		Seal:        e.Seal,
 		Enroll:      e.Enroll,
 		EnrollMCP:   e.EnrollMCP,
+		Grant:       e.Grant,
 		Prev:        c.Prev(),
 	}
 	if c.Base() == 0 && c.Count() == 0 {

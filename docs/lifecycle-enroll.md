@@ -492,9 +492,162 @@ Only what ships is a guarantee.
   [`concepts.md`](concepts.md), not a guarantee that no one else wrote the
   configuration.
 
+## Editing an enrolled agent's grants
+
+Enrollment creates an agent with its initial grants. `registry enable` and
+`registry disable` are the coarse kill switch. Between the two sits the
+fine-grained edit: changing what an already-enrolled agent may reach, one
+grant at a time, without re-enrolling it. `registry grant` and `registry
+revoke` do that. The ceremony again has the same shape: authorize, disclose,
+consent by digest (for `grant`), write, record.
+
+```
+  operator               agenthof registry grant|revoke             agent file     control ledger
+    |  grant <agent> ...       |                                        |                |
+    |                          |-- role lists this verb? -- no ---------------------> refused (not_authorized)
+    |                          |      | yes                             |                |
+    |                          |-- edit in memory; widens (grant) or     |                |
+    |                          |   narrows (revoke)? wrong way -> refused, nothing written |
+    |  grant, no --accept -----|  <-- discloses before/after + accept-digest; stops (nothing recorded)
+    |  grant --accept <d> -----|-- digest of the edited file matches? -no------------> refused (consent_declined)
+    |                          |      | yes                             |                |
+    |  revoke (no prompt) -----|-- edit in place, under the lock ------->| edited         |
+    |                          |-- re-validate the written files         |                |
+    |                          |-- record the change ---------------------------------> success {change, (digest)}
+    |  apply  -> installs the edited configuration; the four doors enforce it
+```
+
+### The verb is the direction
+
+The two verbs are not interchangeable, and neither can be talked into doing
+the other's job.
+
+- **`grant` only widens.** A new tool grant, more tools on an existing grant,
+  a read-only grant raised to read-write, or a chat or embedding model route
+  set or changed.
+- **`revoke` only narrows.** Dropping a grant, removing named tools from one,
+  lowering read-write to read-only, or clearing a model or embedding route.
+
+A request that would go the wrong way is refused with a pointer to the right
+verb, and nothing is written. Authorization follows the verb: a role lists
+`grant` and `revoke` in its `control:` operations separately, and neither
+implies the other, so a role can be allowed to narrow without being allowed
+to widen. As with every control action, the check is against the
+**installed** configuration, default-deny, and an unauthorized caller is
+refused first and the refusal recorded.
+
+### What the operator supplies
+
+```
+agenthof registry grant  <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write]
+                                  | --model <m> | --embedding <m>) [--accept sha256:<digest>]
+agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only]
+                                  | --model | --embedding)
+```
+
+Exactly one of a tool grant, the chat model, or the embedding model is
+changed per invocation, so each recorded event is about one thing. A tool
+grant with no `--tools` covers every tool on the resource, and a new grant
+defaults to read-only. A model named in a `grant` must already be defined in
+the installed configuration: an agent is never pointed at a route the
+installed gateway does not have. Naming individual tools to remove from a
+grant that covers all tools is refused, because the remainder cannot be
+written down; revoke the whole grant and grant what should remain.
+
+### Consent: `grant` always, `revoke` never
+
+With no `--accept`, `grant` **discloses and stops**. It prints the effective
+widening (for a tool grant, what the agent holds on that resource before and
+after the edit, not merely what was asked), notes when the agent was enrolled
+from a card and the widening goes beyond what that card requested, and prints
+an **accept-digest**: the SHA-256 of the edited agent file. It writes nothing
+and records nothing, and exits successfully.
+
+`--accept sha256:<digest>` proceeds only if the file still hashes to the
+digest you consented to, checked again under the lock so a change between
+disclosure and write is refused. A mismatch is a recorded `consent_declined`.
+The digest binds the one agent file, not the rest of the configuration
+directory; if other edits are pending there, the output says so, because
+`apply` installs the whole directory.
+
+`revoke` never prompts. Narrowing is the safe direction, so it is authorized
+and recorded but not gated on a digest.
+
+An edit that changes nothing (a grant the agent already holds, a revoke of
+something it does not) is reported, written nowhere and recorded nowhere.
+
+### What gets written
+
+Under the same writer lock `apply` takes, Agenthof edits the agent's file in
+the **working** configuration in place (comments and key order are kept, the exact
+bytes are not; a removed grant takes the comment written above it with it). It then reloads and
+re-validates the written configuration, and only then records the event. Any
+failure before that reverts the edit.
+
+**Propose, not install.** Like `enroll`, these verbs write the working
+configuration and ledger the decision; they install nothing. What they write
+is a **request**: configuration that is law only once `apply` installs it, and
+that the four doors then enforce. Neither verb gives an agent a capability by
+itself, and a widened grant changes nothing at run time until a recorded
+`apply`.
+
+### The record
+
+One event per change: `grant` (authorized by the `grant` operation) or
+`revoke` (the `revoke` operation), naming the agent and carrying the
+**effective** change: the kind (tool, model or embedding), the resource,
+tools and mode as the agent holds them afterwards for a widening, or as
+removed for a narrowing, or the previous and new value of a model route. A
+successful `grant` also carries the **accept-digest** consented to. A caller
+without the operation, or with no installed configuration to authorize
+against, records `refused` / `not_authorized`; a failed token check records
+`refused` / `token_verification_failed`; a wrong `--accept` records
+`refused` / `consent_declined`.
+Other refusals (an unknown agent, a configuration that does not load or
+validate, the wrong direction, a busy lock) print and are not recorded.
+`agenthof audit control` renders each record as a plain line naming the
+direction, the change and the agent.
+
+### How an edited grant takes effect
+
+After `apply`, the edited agent is part of the installed configuration. The
+tool door admits only the tools the agent's grants cover (a read-only grant
+reaches only the tools the resource classifies read-only), and the model
+door only the routes it names; a revoked grant is simply no longer there to
+be used, and `apply` is also what makes that true for the next run. The
+calls are ledgered like any other ([`lifecycle.md`](lifecycle.md)).
+
+### What is enforced today, and what is reserved
+
+Only what ships is a guarantee.
+
+- **Today:** the native `registry grant` and `registry revoke` commands; the
+  per-verb authorization; disclosure and digest-bound consent for `grant`;
+  the in-place, validated, reverted-on-failure edit; the record.
+- **Reserved, not shipped:** the same edits over `serve`'s HTTP door, so a
+  client reaches them without file access; and edits to an agent's `exec`
+  allowlist or its `may_spawn` targets, which these verbs do not touch.
+
+### Limits, stated plainly
+
+- **Disclosure is not a measurement.** The digest proves you consented to the
+  bytes shown, not that the widened reach is wise. Whether the agent should
+  hold it is your judgment.
+- **The edit does nothing until applied.** Between the edit and `apply`, the
+  working configuration and the installed one differ; the ledger records the
+  request, not that it is in force.
+- **A crash can split the write from the record.** If the process dies after
+  the file is edited but before the event is appended, the file is changed
+  with no record. And if the append reaches disk but returns an error, the
+  edit is reverted while a recorded success remains that describes a change
+  no longer in the file. The ledger is the limited, not-tamper-proof
+  evidence described in [`concepts.md`](concepts.md), not a guarantee that no
+  one else wrote the configuration.
+
 ## See also
 
 - [`lifecycle-spawn.md`](lifecycle-spawn.md) — the contained run an enrolled agent has.
 - [`lifecycle.md`](lifecycle.md) — the life of a run.
+- [`control-plane-lifecycle.md`](control-plane-lifecycle.md) — the control operations a role may hold, including `grant` and `revoke`.
 - [`reference/config.md`](reference/config.md#control-plane-cli) — the `enroll` command, `trusted_signers`, `provenance`.
 - [`concepts.md`](concepts.md) — the what and why behind the doors and the ledger.

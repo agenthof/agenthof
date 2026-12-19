@@ -132,6 +132,36 @@ type Event struct {
 	// structural permit; it installs nothing (no config_hash). Additive and
 	// omitempty (Article VI).
 	EnrollMCP *EnrollMCP `json:"enroll_mcp,omitempty"`
+	// Grant is the payload of an action "grant" or "revoke" record: the
+	// effective change to an agent's rights (the action says which
+	// direction). It authors config and audits; it installs nothing (no
+	// config_hash) and Installing never accepts it. Additive and omitempty
+	// (Article VI).
+	Grant *GrantChange `json:"grant,omitempty"`
+}
+
+// GrantChange is what a "grant" or "revoke" record says about the change it
+// made. It mirrors the config package's change description but is defined
+// here so this package need not import config. The agent is the record's own
+// Agent field.
+type GrantChange struct {
+	Kind     string `json:"kind"`               // "tool" | "model" | "embedding"
+	Resource string `json:"resource,omitempty"` // tool kind only
+	// Tools: tool kind only. On a grant, empty means all ("*"). On a revoke,
+	// the tools taken away; empty means the whole grant was removed, unless
+	// Mode is set (see Mode).
+	Tools []string `json:"tools,omitempty"`
+	// Mode: tool kind only. On a revoke, a mode with no tools means the grant
+	// was NARROWED to that mode and the agent still holds it (a tool removal
+	// or whole-grant removal carries no mode). Renderers must not read it as
+	// access removed.
+	Mode    string `json:"mode,omitempty"`
+	From    string `json:"from,omitempty"`    // scalar kinds: previous value
+	To      string `json:"to,omitempty"`      // scalar kinds: new value
+	Widened bool   `json:"widened,omitempty"` // the change added reach
+	// AcceptSHA256 is the lowercase hex digest of the post-edit agent file the
+	// operator consented to; set on a successful grant, empty on a revoke.
+	AcceptSHA256 string `json:"accept_sha256,omitempty"`
 }
 
 // EnrollMCP is what an "enroll_mcp" record says about a governed MCP

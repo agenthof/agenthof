@@ -86,7 +86,7 @@ func TestControlAllows(t *testing.T) {
 }
 
 func TestControlOpsFixedSet(t *testing.T) {
-	for _, op := range []string{"apply", "enable", "disable", "repair", "provision", "prune", "pull", "anchor", "seal", "enroll"} {
+	for _, op := range []string{"apply", "enable", "disable", "repair", "provision", "prune", "pull", "anchor", "seal", "enroll", "grant", "revoke"} {
 		if !KnownControlOp(op) {
 			t.Fatalf("%q must be a control op", op)
 		}
@@ -138,8 +138,33 @@ func TestControlAllowsSeal(t *testing.T) {
 	if ControlAllows([]config.RoleDef{{Name: "pub", AllowedGroups: []string{"*"}, Control: []string{"seal"}}}, inv, "seal") {
 		t.Fatal("a public role grants no control operation")
 	}
-	if ControlOps[len(ControlOps)-1] != "enroll" || len(ControlOps) != 10 {
-		t.Fatalf("enroll is the tenth and last operation: %v", ControlOps)
+	if ControlOps[len(ControlOps)-1] != "revoke" || len(ControlOps) != 12 {
+		t.Fatalf("revoke is the twelfth and last operation: %v", ControlOps)
+	}
+}
+
+// TestControlAllowsGrantAndRevokeAreOpByOp: grant and revoke are granted by
+// name to a member, and neither implies the other, nor does apply imply either.
+func TestControlAllowsGrantAndRevokeAreOpByOp(t *testing.T) {
+	inv := identity.Invoker{Subject: "dana@example.com", Groups: []string{"platform-eng"}}
+	role := func(ops ...string) []config.RoleDef {
+		return []config.RoleDef{{Name: "ops", AllowedGroups: []string{"platform-eng"}, Control: ops}}
+	}
+	if !ControlAllows(role("grant"), inv, "grant") || !ControlAllows(role("revoke"), inv, "revoke") {
+		t.Fatal("membership AND grant must allow each operation")
+	}
+	if ControlAllows(role("revoke"), inv, "grant") {
+		t.Fatal("revoke must not imply grant")
+	}
+	if ControlAllows(role("grant"), inv, "revoke") {
+		t.Fatal("grant must not imply revoke")
+	}
+	if ControlAllows(role("apply", "enroll"), inv, "grant") || ControlAllows(role("apply", "enroll"), inv, "revoke") {
+		t.Fatal("apply and enroll imply neither grant nor revoke")
+	}
+	pub := []config.RoleDef{{Name: "pub", AllowedGroups: []string{"*"}, Control: []string{"grant", "revoke"}}}
+	if ControlAllows(pub, inv, "grant") || ControlAllows(pub, inv, "revoke") {
+		t.Fatal("a public role grants no control operation")
 	}
 }
 

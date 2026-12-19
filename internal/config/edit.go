@@ -199,3 +199,534 @@ func writeFileAtomic(path string, data []byte) error {
 	tmpPath = ""
 	return nil
 }
+
+// GrantChange describes one effective mutation of an agent's rights, as
+// returned by GrantTool, RevokeTool and SetAgentModel. It carries no file path
+// and no front-end assumption, so the CLI, a control event and a disclosure
+// can all share it.
+//
+// A change that altered nothing (an already-held grant, a revoke of something
+// the agent does not hold) is the no-op value: Kind == "". Test it with NoOp;
+// the caller then writes and records nothing. A no-op is not an error.
+//
+// For Kind "tool", Tools is the tool list the request named (nil means
+// ["*"], also for a whole-grant revoke) and Mode the mode the request named
+// ("" for a revoke that does not touch the mode). From and To are set for
+// the scalar kinds "model" and "embedding" ("" means unset/cleared).
+type GrantChange struct {
+	Agent    string
+	Kind     string   // "tool" | "model" | "embedding"; "" = no change
+	Resource string   // tool kind only
+	Tools    []string // tool kind only; nil means ["*"]
+	Mode     string   // tool kind only; "read-only" | "read-write"
+	From, To string   // scalar kinds: previous/new value ("" = cleared/unset)
+	Widened  bool     // true if the change adds reach (grant) vs removes it (revoke)
+}
+
+// NoOp reports whether the change altered nothing.
+func (c GrantChange) NoOp() bool { return c.Kind == "" }
+
+const (
+	modeReadOnly  = "read-only"
+	modeReadWrite = "read-write"
+)
+
+// GrantTool widens the agent's rights on resource: it appends a new grant,
+// adds tools to the existing grant(s) for that resource, or raises the mode
+// read-only to read-write. A grant never narrows (asking read-only of a
+// read-write grant leaves the mode alone). tools is ["*"] or a list of tool
+// names; mode is "read-only" or "read-write". When the agent has several
+// grants for one resource, the request is applied to each of them. A request
+// that changes nothing returns the no-op change. agent is the top-level
+// mapping of a loaded agent file; it is mutated in place on success and left
+// untouched on error.
+func GrantTool(agent *yaml.Node, resource string, tools []string, mode string) (GrantChange, error) {
+	if resource == "" {
+		return GrantChange{}, errors.New("grant: resource is required")
+	}
+	if mode != modeReadOnly && mode != modeReadWrite {
+		return GrantChange{}, fmt.Errorf("grant: mode must be %q or %q, got %q", modeReadOnly, modeReadWrite, mode)
+	}
+	want, all, err := normTools(tools)
+	if err != nil {
+		return GrantChange{}, fmt.Errorf("grant: %w", err)
+	}
+	if len(want) == 0 {
+		return GrantChange{}, errors.New("grant: at least one tool (or \"*\") is required")
+	}
+	if err := refuseMergedTools(agent); err != nil {
+		return GrantChange{}, err
+	}
+	seq, err := childOfKind(agent, "tools", yaml.SequenceNode)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	matches, err := findGrants(seq, resource)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	change := GrantChange{
+		Agent: agentName(agent), Kind: "tool", Resource: resource, Mode: mode, Widened: true,
+	}
+	if !all {
+		change.Tools = want
+	}
+	if len(matches) == 0 {
+		item, err := toNode(ToolGrant{Resource: resource, Tools: want, Mode: mode})
+		if err != nil {
+			return GrantChange{}, err
+		}
+		seq.Content = append(seq.Content, item)
+		return change, nil
+	}
+	// Plan every edit before applying any, so a refusal leaves the node whole.
+	type edit struct {
+		item     *yaml.Node
+		newTools []string
+		setTools bool
+		setMode  bool
+	}
+	var edits []edit
+	for _, item := range matches {
+		cur, curAll, err := grantTools(item)
+		if err != nil {
+			return GrantChange{}, err
+		}
+		e := edit{item: item}
+		switch {
+		case curAll:
+		case all:
+			e.newTools, e.setTools = []string{"*"}, true
+		default:
+			merged := append([]string(nil), cur...)
+			for _, t := range want {
+				if !contains(merged, t) {
+					merged = append(merged, t)
+				}
+			}
+			if len(merged) != len(cur) {
+				e.newTools, e.setTools = merged, true
+			}
+		}
+		if mode == modeReadWrite && scalarValue(mapValue(item, "mode")) != modeReadWrite {
+			e.setMode = true
+		}
+		if e.setTools || e.setMode {
+			edits = append(edits, e)
+		}
+	}
+	if len(edits) == 0 {
+		return GrantChange{Agent: change.Agent}, nil
+	}
+	for _, e := range edits {
+		if e.setTools {
+			setSeq(e.item, "tools", e.newTools)
+		}
+		if e.setMode {
+			setScalar(e.item, "mode", modeReadWrite)
+		}
+	}
+	return change, nil
+}
+
+// RevokeTool narrows the agent's rights on resource. With no tools and no
+// mode (or tools ["*"]) it removes every grant for the resource; with tools it
+// removes those tools (a grant left with none is removed); with mode
+// "read-only" it lowers read-write grants to read-only. tools and mode are
+// mutually exclusive. A request for something the agent does not hold is the
+// no-op change, not an error. Named tools cannot be subtracted from a ["*"]
+// grant (the remainder is not expressible): that is refused. Removing a grant
+// drops any comment written above it. The node is left untouched on error.
+func RevokeTool(agent *yaml.Node, resource string, tools []string, mode string) (GrantChange, error) {
+	if resource == "" {
+		return GrantChange{}, errors.New("revoke: resource is required")
+	}
+	if mode != "" && mode != modeReadOnly {
+		return GrantChange{}, fmt.Errorf("revoke: mode can only narrow to %q, got %q", modeReadOnly, mode)
+	}
+	if mode != "" && len(tools) > 0 {
+		return GrantChange{}, errors.New("revoke: name tools or a mode, not both")
+	}
+	drop, all, err := normTools(tools)
+	if err != nil {
+		return GrantChange{}, fmt.Errorf("revoke: %w", err)
+	}
+	if err := refuseMergedTools(agent); err != nil {
+		return GrantChange{}, err
+	}
+	seq := mapValue(agent, "tools")
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		if seq != nil && seq.Kind == yaml.AliasNode {
+			return GrantChange{}, errors.New(`"tools" is a YAML alias; edit it by hand`)
+		}
+		return GrantChange{Agent: agentName(agent)}, nil // nothing held
+	}
+	matches, err := findGrants(seq, resource)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	change := GrantChange{Agent: agentName(agent), Kind: "tool", Resource: resource}
+	removeAll := mode == "" && (len(drop) == 0 || all)
+	if removeAll {
+		if len(matches) == 0 {
+			return GrantChange{Agent: change.Agent}, nil
+		}
+		removeItems(seq, matches)
+		return change, nil
+	}
+	if mode != "" {
+		var narrow []*yaml.Node
+		for _, item := range matches {
+			if scalarValue(mapValue(item, "mode")) == modeReadWrite {
+				narrow = append(narrow, item)
+			}
+		}
+		if len(narrow) == 0 {
+			return GrantChange{Agent: change.Agent}, nil
+		}
+		for _, item := range narrow {
+			setScalar(item, "mode", modeReadOnly)
+		}
+		change.Mode = modeReadOnly
+		return change, nil
+	}
+	type edit struct {
+		item *yaml.Node
+		left []string
+	}
+	var edits []edit
+	var emptied []*yaml.Node
+	var removed []string // the tools actually taken away
+	for _, item := range matches {
+		cur, curAll, err := grantTools(item)
+		if err != nil {
+			return GrantChange{}, err
+		}
+		if curAll {
+			return GrantChange{}, fmt.Errorf("revoke: the grant for %q allows all tools (\"*\"); revoke the whole grant and grant the tools you want to keep", resource)
+		}
+		var left []string
+		for _, t := range cur {
+			if contains(drop, t) {
+				if !contains(removed, t) {
+					removed = append(removed, t)
+				}
+			} else {
+				left = append(left, t)
+			}
+		}
+		switch {
+		case len(left) == len(cur):
+		case len(left) == 0:
+			emptied = append(emptied, item)
+		default:
+			edits = append(edits, edit{item, left})
+		}
+	}
+	if len(edits) == 0 && len(emptied) == 0 {
+		return GrantChange{Agent: change.Agent}, nil
+	}
+	for _, e := range edits {
+		setSeq(e.item, "tools", e.left)
+	}
+	removeItems(seq, emptied)
+	change.Tools = removed
+	return change, nil
+}
+
+// SetAgentModel sets, changes or clears the agent's model (embedding false) or
+// embedding_model (embedding true). A non-empty model is a widening; "" clears
+// the key (the key and value are deleted, never written as an empty string)
+// and is a narrowing. Setting the held value, or clearing an unset one, is the
+// no-op change. Clearing is refused when a YAML merge key (<<) supplies the
+// value, since removing a direct key would not clear it.
+func SetAgentModel(agent *yaml.Node, embedding bool, model string) (GrantChange, error) {
+	key, kind := "model", "model"
+	if embedding {
+		key, kind = "embedding_model", "embedding"
+	}
+	change := GrantChange{Agent: agentName(agent)}
+	cur := scalarValue(mapValue(agent, key))
+	if cur == "" {
+		// A merge key may supply the value the agent effectively holds today;
+		// an explicit key then overrides it, and From reports what it was.
+		cur = mergedValue(agent, key)
+	}
+	if model == "" {
+		if mergedHas(agent, key) {
+			return GrantChange{}, fmt.Errorf("%s is supplied through a YAML merge key (<<); remove it there by hand", key)
+		}
+		if cur == "" {
+			return change, nil
+		}
+		deleteKey(agent, key)
+		return GrantChange{Agent: change.Agent, Kind: kind, From: cur}, nil
+	}
+	if cur == model {
+		return change, nil
+	}
+	setScalar(agent, key, model)
+	return GrantChange{Agent: change.Agent, Kind: kind, From: cur, To: model, Widened: true}, nil
+}
+
+// normTools validates a tool list: no empty names, "*" only on its own. It
+// returns the de-duplicated list and whether it is the wildcard.
+func normTools(tools []string) (list []string, all bool, err error) {
+	for _, t := range tools {
+		switch {
+		case t == "":
+			return nil, false, errors.New("empty tool name")
+		case t == "*":
+			all = true
+		case !contains(list, t):
+			list = append(list, t)
+		}
+	}
+	if all {
+		if len(list) > 0 || len(tools) > 1 {
+			return nil, false, errors.New(`"*" cannot be combined with other tools`)
+		}
+		return []string{"*"}, true, nil
+	}
+	return list, false, nil
+}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func agentName(agent *yaml.Node) string { return scalarValue(mapValue(agent, "name")) }
+
+// resolve follows alias nodes to their target.
+func resolve(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n
+}
+
+// scalarValue is the string value of a scalar node (through aliases), or "".
+func scalarValue(n *yaml.Node) string {
+	if n = resolve(n); n != nil && n.Kind == yaml.ScalarNode && n.Tag != "!!null" {
+		return n.Value
+	}
+	return ""
+}
+
+// mapValue returns the value node stored directly under key in mapping m
+// (merge keys are not consulted), or nil.
+func mapValue(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key && m.Content[i].Tag != "!!merge" {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// mergeSources returns the mappings a mapping merges in via "<<" keys.
+func mergeSources(m *yaml.Node) []*yaml.Node {
+	var out []*yaml.Node
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Tag != "!!merge" && m.Content[i].Value != "<<" {
+			continue
+		}
+		v := resolve(m.Content[i+1])
+		switch {
+		case v == nil:
+		case v.Kind == yaml.MappingNode:
+			out = append(out, v)
+		case v.Kind == yaml.SequenceNode:
+			for _, e := range v.Content {
+				if e = resolve(e); e != nil && e.Kind == yaml.MappingNode {
+					out = append(out, e)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// hasMerge reports whether mapping m carries a "<<" merge key.
+func hasMerge(m *yaml.Node) bool {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Tag == "!!merge" || m.Content[i].Value == "<<" {
+			return true
+		}
+	}
+	return false
+}
+
+// mergedHas reports whether a merge key supplies a non-empty value for key.
+func mergedHas(m *yaml.Node, key string) bool {
+	for _, src := range mergeSources(m) {
+		if scalarValue(mapValue(src, key)) != "" || mergedHas(src, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergedValue is the non-empty value a merge key supplies for key, or "".
+func mergedValue(m *yaml.Node, key string) string {
+	for _, src := range mergeSources(m) {
+		if v := scalarValue(mapValue(src, key)); v != "" {
+			return v
+		}
+		if v := mergedValue(src, key); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// refuseMergedTools refuses an edit when the agent has no direct tools: key
+// but a merge key (<<) supplies one: the grants would be missed by a revoke,
+// and a new direct key would shadow them on a grant.
+func refuseMergedTools(agent *yaml.Node) error {
+	if mapValue(agent, "tools") != nil {
+		return nil
+	}
+	for _, src := range mergeSources(agent) {
+		if mapValue(src, "tools") != nil || refuseMergedTools(src) != nil {
+			return errors.New("tools are supplied through a YAML merge key (<<); edit by hand")
+		}
+	}
+	return nil
+}
+
+// findGrants returns the mapping items of the tools sequence whose resource is
+// resource. An item that is an alias, or a mapping using a merge key, is not
+// walked by the editor the way the decoder sees it; when such an item is (or
+// may be) the grant being targeted the edit is refused rather than missed.
+func findGrants(seq *yaml.Node, resource string) ([]*yaml.Node, error) {
+	var out []*yaml.Node
+	for _, item := range seq.Content {
+		switch item.Kind {
+		case yaml.AliasNode:
+			if t := resolve(item); t != nil && grantResource(t) == resource {
+				return nil, fmt.Errorf("the grant for %q is a YAML alias (*%s); edit it by hand", resource, item.Value)
+			}
+		case yaml.MappingNode:
+			if grantResource(item) != resource {
+				continue
+			}
+			if hasMerge(item) {
+				return nil, fmt.Errorf("the grant for %q uses a YAML merge key (<<); edit it by hand", resource)
+			}
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+// grantResource is the resource of a grant mapping, looking through merge keys.
+func grantResource(m *yaml.Node) string {
+	if r := scalarValue(mapValue(m, "resource")); r != "" {
+		return r
+	}
+	for _, src := range mergeSources(m) {
+		if r := grantResource(src); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
+// grantTools reads a grant's tool list; it refuses a value it cannot edit.
+func grantTools(item *yaml.Node) (list []string, all bool, err error) {
+	v := mapValue(item, "tools")
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		return nil, false, nil
+	}
+	if v.Kind == yaml.AliasNode {
+		return nil, false, fmt.Errorf("the tools of grant %q are a YAML alias; edit it by hand", scalarValue(mapValue(item, "resource")))
+	}
+	if v.Kind != yaml.SequenceNode {
+		return nil, false, fmt.Errorf("the tools of grant %q are not a list", scalarValue(mapValue(item, "resource")))
+	}
+	for _, e := range v.Content {
+		s := scalarValue(e)
+		if s == "*" {
+			all = true
+		}
+		list = append(list, s)
+	}
+	return list, all && len(list) == 1, nil
+}
+
+// setScalar sets key to a string scalar in mapping m, replacing an existing
+// value in place (keeping its comments) or appending the key.
+func setScalar(m *yaml.Node, key, value string) {
+	if v := mapValue(m, key); v != nil {
+		v.Kind, v.Tag, v.Value, v.Style, v.Alias, v.Content = yaml.ScalarNode, "!!str", value, 0, nil, nil
+		return
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
+}
+
+// setSeq sets key to a sequence of string scalars in mapping m.
+func setSeq(m *yaml.Node, key string, values []string) {
+	items := make([]*yaml.Node, len(values))
+	for i, s := range values {
+		items[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s}
+	}
+	if v := mapValue(m, key); v != nil {
+		v.Kind, v.Tag, v.Value, v.Alias, v.Content = yaml.SequenceNode, "!!seq", "", nil, items
+		return
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: items})
+}
+
+// deleteKey removes key and its value from mapping m.
+func deleteKey(m *yaml.Node, key string) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key && m.Content[i].Tag != "!!merge" {
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			return
+		}
+	}
+}
+
+// removeItems deletes the given items from seq. A comment written above a
+// removed item goes with it; that is accepted.
+func removeItems(seq *yaml.Node, items []*yaml.Node) {
+	kept := seq.Content[:0:0]
+	for _, it := range seq.Content {
+		drop := false
+		for _, d := range items {
+			if it == d {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			kept = append(kept, it)
+		}
+	}
+	seq.Content = kept
+}
+
+// WriteFileAtomic writes data to path via a temp file in the same directory,
+// synced and renamed into place. An existing file keeps its mode; a new one
+// is 0644. For callers that edit a configuration file from bytes they have
+// already prepared and checked.
+func WriteFileAtomic(path string, data []byte) error { return writeFileAtomic(path, data) }

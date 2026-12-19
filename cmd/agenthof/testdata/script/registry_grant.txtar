@@ -1,0 +1,218 @@
+# agenthof registry grant / revoke end to end, hermetic (no network, no real
+# backend): an enrolled agent's fine-grained rights are edited in the working
+# configuration. grant only widens, always discloses the effective
+# before/after and writes nothing until re-run with --accept sha256:<digest>;
+# revoke only narrows and never prompts. Both are ledgered, neither installs
+# anything (apply is its own act), and authorization is by verb against the
+# INSTALLED roles.
+
+cpdir cfg cfgfresh
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# nothing-installed refusal: grant and revoke before any apply
+! exec agenthof registry grant orch --tool docs --config cfgfresh --control-log ctlfresh/control.jsonl --as ops-user --groups ops
+stdout 'nothing is installed'
+! exec agenthof registry revoke orch --tool docs --config cfgfresh --control-log ctlfresh/control.jsonl --as ops-user --groups ops
+stdout 'nothing is installed'
+grep '"outcome":"refused"' ctlfresh/control.jsonl
+
+# new read-only grant: the disclose-only run writes and records nothing
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry grant orch --tool docs --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'proposed widening for agent "orch"'
+stdout 'before: none'
+stdout 'mode: read-only'
+stdout 'nothing written'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+unchanged before cfg ctl/control.jsonl
+! grep 'resource: docs' cfg/agents/orch.yaml
+
+# a digest the operator did not see is refused, recorded, nothing written
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant orch --tool docs --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:0000000000000000000000000000000000000000000000000000000000000000
+stdout 'does not match'
+unchanged -dir before cfg ctl/control.jsonl
+grep '"outcome":"refused"' ctl/control.jsonl
+
+# the disclosed digest: written and recorded; installing is a separate act
+exec agenthof registry grant orch --tool docs --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+stdout 'grant: agent "orch", 1 file edited'
+stdout 'control head: seq='
+stdout 'next: agenthof apply'
+grep 'resource: docs' cfg/agents/orch.yaml
+grep 'mode: read-only' cfg/agents/orch.yaml
+grep '"action":"grant"' ctl/control.jsonl
+grep '"accept_sha256":"[0-9a-f]{64}"' ctl/control.jsonl
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'registry ok'
+
+# widen read-only to read-write: disclosed and consented again
+exec agenthof registry grant orch --tool docs --mode read-write --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'mode: read-write'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+! grep 'read-write' cfg/agents/orch.yaml
+exec agenthof registry grant orch --tool docs --mode read-write --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+stdout 'control head: seq='
+grep 'mode: read-write' cfg/agents/orch.yaml
+
+# direction mismatch: a grant that would narrow is refused, nothing written
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant orch --tool docs --mode read-only --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'grant only widens'
+stdout 'registry revoke'
+unchanged before cfg ctl/control.jsonl
+# and a revoke that would widen is refused
+! exec agenthof registry revoke orch --tool docs --mode read-write --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'revoke only narrows'
+unchanged before cfg ctl/control.jsonl
+
+# revoke narrows read-write back to read-only with no prompt
+exec agenthof registry revoke orch --tool docs --mode read-only --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! stdout 'accept-digest'
+stdout 'control head: seq='
+grep 'mode: read-only' cfg/agents/orch.yaml
+! grep 'read-write' cfg/agents/orch.yaml
+grep '"action":"revoke"' ctl/control.jsonl
+
+# --tools: a named list on a second resource, then add to it
+exec agenthof registry grant orch --tool search --tools query --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant orch --tool search --tools query --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+grep 'query' cfg/agents/orch.yaml
+! grep 'lookup' cfg/agents/orch.yaml
+exec agenthof registry grant orch --tool search --tools lookup --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant orch --tool search --tools lookup --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+grep 'query' cfg/agents/orch.yaml
+grep 'lookup' cfg/agents/orch.yaml
+
+# revoke one tool of the list, then the whole grant; both silent
+exec agenthof registry revoke orch --tool search --tools query --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! stdout 'accept-digest'
+! grep 'query' cfg/agents/orch.yaml
+grep 'lookup' cfg/agents/orch.yaml
+exec agenthof registry revoke orch --tool search --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! grep 'resource: search' cfg/agents/orch.yaml
+grep 'resource: docs' cfg/agents/orch.yaml
+
+# a revoke of something not held is a no-op: nothing written or recorded
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry revoke orch --tool search --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'nothing to revoke'
+unchanged before cfg ctl/control.jsonl
+
+# model: set (grant, consent) and clear (revoke, no prompt)
+exec agenthof registry grant orch --model big --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'fast'
+stdout 'big'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant orch --model big --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+grep 'model: big' cfg/agents/orch.yaml
+exec agenthof registry revoke orch --model --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! stdout 'accept-digest'
+! grep 'model: big' cfg/agents/orch.yaml
+
+# embedding: set (grant, consent) and clear (revoke, no prompt)
+exec agenthof registry grant orch --embedding embed --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant orch --embedding embed --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops --accept sha256:$DIGEST
+grep 'embedding_model: embed' cfg/agents/orch.yaml
+exec agenthof registry revoke orch --embedding --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+! grep 'embedding_model' cfg/agents/orch.yaml
+
+# an enrolled agent: the disclosure says the widening may go beyond the card
+snapshot before cfg ctl/control.jsonl
+exec agenthof registry grant prov --tool search --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'enrolled from card version 1.2.3'
+stdout 'may go beyond what card version 1.2.3 requested'
+unchanged before cfg ctl/control.jsonl
+
+# invalid requests are rejected and nothing is written
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant ghost --tool docs --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'is not an agent'
+! exec agenthof registry grant orch --tool nosuch --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'nosuch'
+! exec agenthof registry grant orch --model nosuch --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout 'is not defined in the installed configuration'
+! exec agenthof registry grant orch --tool docs --mode write --config cfg --control-log ctl/control.jsonl --as ops-user --groups ops
+stdout '--mode must be read-only or read-write'
+unchanged before cfg ctl/control.jsonl
+
+# default-deny by verb: a revoke-only role cannot grant, a grant-only role
+# cannot revoke; both are recorded as refused
+snapshot before cfg ctl/control.jsonl
+! exec agenthof registry grant orch --tool search --config cfg --control-log ctl/control.jsonl --as rev-user --groups revokers
+stdout 'not authorized: no role grants grant to the invoker'
+! exec agenthof registry revoke orch --tool docs --config cfg --control-log ctl/control.jsonl --as gr-user --groups grantors
+stdout 'not authorized: no role grants revoke to the invoker'
+unchanged -dir before cfg ctl/control.jsonl
+exec agenthof registry revoke orch --tool docs --config cfg --control-log ctl/control.jsonl --as rev-user --groups revokers
+! grep 'resource: docs' cfg/agents/orch.yaml
+exec agenthof registry grant orch --tool docs --config cfg --control-log ctl/control.jsonl --as gr-user --groups grantors
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry grant orch --tool docs --config cfg --control-log ctl/control.jsonl --as gr-user --groups grantors --accept sha256:$DIGEST
+grep 'resource: docs' cfg/agents/orch.yaml
+grep '"outcome":"refused"' ctl/control.jsonl
+grep '"reason":{"code":"not_authorized"' ctl/control.jsonl
+
+# the audit trail renders the events and the ledger still verifies
+exec agenthof audit control --control-log ctl/control.jsonl
+stdout 'tools \* on docs \(read-only\) granted to agent orch'
+stdout 'tools \* on docs \(read-write\) granted to agent orch'
+stdout 'tools query,lookup on search \(read-only\) granted to agent orch'
+stdout 'docs narrowed to read-only for agent orch'
+! stdout 'tools \* on docs \(read-only\) revoked'
+stdout 'tools \* on docs revoked from agent orch'
+stdout 'model big -> \(none\) revoked from agent orch'
+stdout 'tools query on search revoked from agent orch'
+stdout 'model fast -> big granted to agent orch'
+stdout 'embedding \(none\) -> embed granted to agent orch'
+stdout 'grant tools \* on docs \(read-only\) to agent orch refused'
+stdout 'grant refused — rev-user'
+stdout 'revoke refused — gr-user'
+stdout 'ops-user'
+stdout 'control ledger integrity: verified'
+exec agenthof audit verify control --control-log ctl/control.jsonl
+
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+  big: {endpoint: http://localhost:4000, model: big, api_key_env: K}
+  embed: {endpoint: http://localhost:4000, model: embed, api_key_env: K}
+tools:
+  docs: {kind: mcp, url: https://mcp.example.internal/docs, credential_source: static_env, token_env: T, read_only_tools: [read, list]}
+  search: {kind: mcp, url: https://mcp.example.internal/search, credential_source: static_env, token_env: T, read_only_tools: [query, lookup]}
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/agents/prov.yaml --
+name: prov
+model: fast
+provenance:
+  image: example.test/prov@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  card_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  card_version: 1.2.3
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [ops]
+control: [apply, grant, revoke]
+-- cfg/roles/revoker.yaml --
+name: revoker
+workflows: [main]
+allowed_groups: [revokers]
+control: [revoke]
+-- cfg/roles/grantor.yaml --
+name: grantor
+workflows: [main]
+allowed_groups: [grantors]
+control: [grant]

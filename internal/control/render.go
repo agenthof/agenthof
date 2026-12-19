@@ -153,9 +153,71 @@ func label(rec record) string {
 			return "resource " + resource + " enrolled"
 		}
 		return "resource " + resource + " enrollment " + rec.Outcome
+	case "grant", "revoke":
+		return grantLabel(rec)
 	default:
+		// An action this binary does not know: name it, and never let a
+		// refusal or error read as a completed action.
+		if rec.Outcome != "" && rec.Outcome != "success" {
+			return rec.Action + " " + rec.Outcome
+		}
 		return rec.Action
 	}
+}
+
+// grantLabel renders a grant or revoke record: the direction, what changed
+// and on which agent. A refusal never reads as done.
+func grantLabel(rec record) string {
+	agent := origin.Clean(rec.Agent)
+	verb, prep := "granted", "to"
+	if rec.Action == "revoke" {
+		verb, prep = "revoked", "from"
+	}
+	g := rec.Grant
+	if g == nil {
+		return rec.Action + " " + rec.Outcome
+	}
+	var what string
+	switch g.Kind {
+	case "tool":
+		// A revoke carrying a mode and no tools is a mode narrowing: the agent
+		// still holds the grant, read-only. Whole-grant removal carries no mode.
+		if rec.Action == "revoke" && g.Mode == "read-only" && len(g.Tools) == 0 {
+			what := origin.Clean(g.Resource) + " narrowed to read-only"
+			if rec.Outcome == "success" {
+				return what + " for agent " + agent
+			}
+			return rec.Action + " " + what + " for agent " + agent + " " + rec.Outcome
+		}
+		tools := "*"
+		if len(g.Tools) > 0 {
+			cleaned := make([]string, len(g.Tools))
+			for i, t := range g.Tools {
+				cleaned[i] = origin.Clean(t)
+			}
+			tools = strings.Join(cleaned, ",")
+		}
+		what = "tools " + tools + " on " + origin.Clean(g.Resource)
+		if g.Mode != "" {
+			what += " (" + origin.Clean(g.Mode) + ")"
+		}
+	case "model", "embedding":
+		from := "(none)"
+		if g.From != "" {
+			from = origin.Clean(g.From)
+		}
+		to := "(none)"
+		if g.To != "" {
+			to = origin.Clean(g.To)
+		}
+		what = g.Kind + " " + from + " -> " + to
+	default:
+		what = origin.Clean(g.Kind)
+	}
+	if rec.Outcome == "success" {
+		return what + " " + verb + " " + prep + " agent " + agent
+	}
+	return rec.Action + " " + what + " " + prep + " agent " + agent + " " + rec.Outcome
 }
 
 // flipLabel renders an enable/disable record: "<pastTense> agent <x>" on

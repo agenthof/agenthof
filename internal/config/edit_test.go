@@ -230,3 +230,541 @@ func TestInsertedResourceWritesOnlyTheKeysItUses(t *testing.T) {
 		t.Errorf("round-trip = %+v", got)
 	}
 }
+
+// --- candidate-config mutators (GrantTool / RevokeTool / SetAgentModel) ---
+
+func parseAgent(t *testing.T, src string) *yaml.Node {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Content[0]
+}
+
+func decodeAgent(t *testing.T, n *yaml.Node) AgentDef {
+	t.Helper()
+	var a AgentDef
+	if err := n.Decode(&a); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func renderAgent(t *testing.T, n *yaml.Node) string {
+	t.Helper()
+	b, err := yaml.Marshal(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func eqChange(t *testing.T, got, want GrantChange) {
+	t.Helper()
+	if got.Agent != want.Agent || got.Kind != want.Kind || got.Resource != want.Resource ||
+		got.Mode != want.Mode || got.From != want.From || got.To != want.To ||
+		got.Widened != want.Widened || strings.Join(got.Tools, ",") != strings.Join(want.Tools, ",") ||
+		(got.Tools == nil) != (want.Tools == nil) {
+		t.Fatalf("change = %+v, want %+v", got, want)
+	}
+}
+
+const grantAgentSrc = `name: scribe
+model: chat-small
+tools:
+  - resource: notes
+    tools: [read, list]
+    mode: read-only
+  # the wiki grant
+  - resource: wiki
+    tools: ["*"]
+    mode: read-write
+`
+
+func TestGrantToolNewReadOnlyWildcard(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := GrantTool(n, "mail", []string{"*"}, "read-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "mail", Mode: "read-only", Widened: true})
+	a := decodeAgent(t, n)
+	g := a.Tools[len(a.Tools)-1]
+	if g.Resource != "mail" || !g.AllTools() || !g.ReadOnly() {
+		t.Fatalf("appended grant = %+v", g)
+	}
+	if !strings.Contains(renderAgent(t, n), "# the wiki grant") {
+		t.Fatal("comment lost")
+	}
+}
+
+func TestGrantToolNewNamedTools(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := GrantTool(n, "mail", []string{"send", "send", "list"}, "read-write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "mail", Tools: []string{"send", "list"}, Mode: "read-write", Widened: true})
+	g := decodeAgent(t, n).Tools[2]
+	if strings.Join(g.Tools, ",") != "send,list" || g.Mode != "read-write" {
+		t.Fatalf("grant = %+v", g)
+	}
+}
+
+func TestGrantToolNoToolsKey(t *testing.T) {
+	n := parseAgent(t, "name: x\n")
+	if _, err := GrantTool(n, "mail", []string{"*"}, "read-only"); err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeAgent(t, n).Tools; len(got) != 1 || got[0].Resource != "mail" {
+		t.Fatalf("tools = %+v", got)
+	}
+}
+
+func TestGrantToolAddsToolsToExisting(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := GrantTool(n, "notes", []string{"write"}, "read-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "notes", Tools: []string{"write"}, Mode: "read-only", Widened: true})
+	g := decodeAgent(t, n).Tools[0]
+	if strings.Join(g.Tools, ",") != "read,list,write" || g.Mode != "read-only" {
+		t.Fatalf("grant = %+v", g)
+	}
+}
+
+func TestGrantToolWildcardSubsumesNamed(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := GrantTool(n, "notes", []string{"*"}, "read-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "notes", Mode: "read-only", Widened: true})
+	if g := decodeAgent(t, n).Tools[0]; !g.AllTools() {
+		t.Fatalf("grant = %+v", g)
+	}
+}
+
+func TestGrantToolWidensMode(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := GrantTool(n, "notes", []string{"read"}, "read-write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "notes", Tools: []string{"read"}, Mode: "read-write", Widened: true})
+	g := decodeAgent(t, n).Tools[0]
+	if g.Mode != "read-write" || strings.Join(g.Tools, ",") != "read,list" {
+		t.Fatalf("grant = %+v", g)
+	}
+}
+
+func TestGrantToolIdempotent(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	before := renderAgent(t, n)
+	for _, c := range []struct {
+		res   string
+		tools []string
+		mode  string
+	}{
+		{"notes", []string{"read"}, "read-only"},
+		{"notes", []string{"list", "read"}, "read-only"},
+		{"wiki", []string{"anything"}, "read-write"},
+		{"wiki", []string{"*"}, "read-only"}, // a grant never narrows the mode
+	} {
+		ch, err := GrantTool(n, c.res, c.tools, c.mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ch.NoOp() {
+			t.Fatalf("%+v: not a no-op: %+v", c, ch)
+		}
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("no-op grant modified the node")
+	}
+}
+
+func TestGrantToolDuplicateResourceAppliesToAll(t *testing.T) {
+	n := parseAgent(t, `name: d
+tools:
+  - {resource: r, tools: [a], mode: read-only}
+  - {resource: r, tools: [b], mode: read-only}
+`)
+	ch, err := GrantTool(n, "r", []string{"c"}, "read-write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.NoOp() || !ch.Widened {
+		t.Fatalf("change = %+v", ch)
+	}
+	for _, g := range decodeAgent(t, n).Tools {
+		if g.Mode != "read-write" || g.Tools[len(g.Tools)-1] != "c" {
+			t.Fatalf("grant = %+v", g)
+		}
+	}
+}
+
+func TestGrantToolInvalidInput(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	for name, c := range map[string]struct {
+		res   string
+		tools []string
+		mode  string
+	}{
+		"empty resource": {"", []string{"*"}, "read-only"},
+		"no tools":       {"x", nil, "read-only"},
+		"bad mode":       {"x", []string{"*"}, "rw"},
+		"empty mode":     {"x", []string{"*"}, ""},
+		"mixed wildcard": {"x", []string{"*", "a"}, "read-only"},
+		"empty tool":     {"x", []string{""}, "read-only"},
+	} {
+		if _, err := GrantTool(n, c.res, c.tools, c.mode); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+	if renderAgent(t, n) != renderAgent(t, parseAgent(t, grantAgentSrc)) {
+		t.Fatal("invalid input modified the node")
+	}
+}
+
+func TestRevokeToolRemovesGrant(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := RevokeTool(n, "wiki", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "wiki"})
+	got := decodeAgent(t, n).Tools
+	if len(got) != 1 || got[0].Resource != "notes" {
+		t.Fatalf("tools = %+v", got)
+	}
+}
+
+func TestRevokeToolWildcardRemovesGrant(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := RevokeTool(n, "notes", []string{"*"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "notes"})
+	if got := decodeAgent(t, n).Tools; len(got) != 1 {
+		t.Fatalf("tools = %+v", got)
+	}
+}
+
+func TestRevokeToolRemovesTools(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := RevokeTool(n, "notes", []string{"list", "absent"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "notes", Tools: []string{"list"}})
+	if g := decodeAgent(t, n).Tools[0]; strings.Join(g.Tools, ",") != "read" {
+		t.Fatalf("grant = %+v", g)
+	}
+}
+
+func TestRevokeToolLastToolRemovesGrant(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := RevokeTool(n, "notes", []string{"read", "list"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "notes", Tools: []string{"read", "list"}})
+	if got := decodeAgent(t, n).Tools; len(got) != 1 || got[0].Resource != "wiki" {
+		t.Fatalf("tools = %+v", got)
+	}
+}
+
+func TestRevokeToolNamedFromWildcardRefused(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	before := renderAgent(t, n)
+	if _, err := RevokeTool(n, "wiki", []string{"x"}, ""); err == nil {
+		t.Fatal("want error: cannot subtract from a wildcard grant")
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused revoke modified the node")
+	}
+}
+
+func TestRevokeToolNarrowsMode(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	ch, err := RevokeTool(n, "wiki", nil, "read-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "scribe", Kind: "tool", Resource: "wiki", Mode: "read-only"})
+	g := decodeAgent(t, n).Tools[1]
+	if g.Mode != "read-only" || !g.AllTools() {
+		t.Fatalf("grant = %+v", g)
+	}
+}
+
+func TestRevokeToolIdempotent(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	before := renderAgent(t, n)
+	for name, c := range map[string]struct {
+		res   string
+		tools []string
+		mode  string
+	}{
+		"absent grant":   {"ghost", nil, ""},
+		"absent tools":   {"notes", []string{"zzz"}, ""},
+		"already narrow": {"notes", nil, "read-only"},
+		"absent mode":    {"ghost", nil, "read-only"},
+	} {
+		ch, err := RevokeTool(n, c.res, c.tools, c.mode)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !ch.NoOp() || ch.Widened {
+			t.Fatalf("%s: not a no-op: %+v", name, ch)
+		}
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("no-op revoke modified the node")
+	}
+}
+
+func TestRevokeToolNoToolsKeyCreatesNothing(t *testing.T) {
+	n := parseAgent(t, "name: x\n")
+	ch, err := RevokeTool(n, "r", nil, "")
+	if err != nil || !ch.NoOp() {
+		t.Fatalf("ch=%+v err=%v", ch, err)
+	}
+	if strings.Contains(renderAgent(t, n), "tools") {
+		t.Fatal("revoke created a tools key")
+	}
+}
+
+func TestRevokeToolInvalidInput(t *testing.T) {
+	n := parseAgent(t, grantAgentSrc)
+	if _, err := RevokeTool(n, "notes", []string{"read"}, "read-only"); err == nil {
+		t.Error("tools and mode together: want error")
+	}
+	if _, err := RevokeTool(n, "notes", nil, "read-write"); err == nil {
+		t.Error("revoking to read-write: want error")
+	}
+	if _, err := RevokeTool(n, "", nil, ""); err == nil {
+		t.Error("empty resource: want error")
+	}
+}
+
+func TestRevokeToolDuplicateResourceRemovesAll(t *testing.T) {
+	n := parseAgent(t, `name: d
+tools:
+  - {resource: r, tools: [a], mode: read-only}
+  - {resource: keep, tools: ["*"], mode: read-only}
+  - {resource: r, tools: [b], mode: read-write}
+`)
+	ch, err := RevokeTool(n, "r", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqChange(t, ch, GrantChange{Agent: "d", Kind: "tool", Resource: "r"})
+	if got := decodeAgent(t, n).Tools; len(got) != 1 || got[0].Resource != "keep" {
+		t.Fatalf("tools = %+v", got)
+	}
+}
+
+func TestRevokeToolDuplicateResourceNarrowsAll(t *testing.T) {
+	n := parseAgent(t, `name: d
+tools:
+  - {resource: r, tools: [a], mode: read-write}
+  - {resource: r, tools: [b], mode: read-write}
+`)
+	if _, err := RevokeTool(n, "r", nil, "read-only"); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range decodeAgent(t, n).Tools {
+		if g.Mode != "read-only" {
+			t.Fatalf("grant = %+v", g)
+		}
+	}
+}
+
+// yaml.Node pitfall: an alias item is skipped by the plain mapping walk, so a
+// mutation targeting its resource must be refused, not silently missed.
+func TestToolMutatorsRefuseAliasGrant(t *testing.T) {
+	src := `name: a
+x-shared: &shared {resource: shared, tools: ["*"], mode: read-write}
+tools:
+  - *shared
+`
+	for name, f := range map[string]func(n *yaml.Node) error{
+		"revoke": func(n *yaml.Node) error { _, err := RevokeTool(n, "shared", nil, ""); return err },
+		"narrow": func(n *yaml.Node) error { _, err := RevokeTool(n, "shared", nil, "read-only"); return err },
+		"grant":  func(n *yaml.Node) error { _, err := GrantTool(n, "shared", []string{"x"}, "read-only"); return err },
+	} {
+		n := parseAgent(t, src)
+		before := renderAgent(t, n)
+		err := f(n)
+		if err == nil || !strings.Contains(err.Error(), "alias") {
+			t.Errorf("%s: err = %v, want alias refusal", name, err)
+		}
+		if renderAgent(t, n) != before {
+			t.Errorf("%s: modified the node", name)
+		}
+	}
+	// A different resource is unaffected by the alias item.
+	n := parseAgent(t, src)
+	if _, err := GrantTool(n, "other", []string{"*"}, "read-only"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestToolMutatorsRefuseMergeKeyGrant(t *testing.T) {
+	src := `name: a
+x-base: &base {tools: ["*"], mode: read-write}
+tools:
+  - resource: m
+    <<: *base
+`
+	n := parseAgent(t, src)
+	if _, err := RevokeTool(n, "m", nil, "read-only"); err == nil || !strings.Contains(err.Error(), "merge") {
+		t.Fatalf("err = %v, want merge-key refusal", err)
+	}
+}
+
+func TestSetAgentModelSetChangeClear(t *testing.T) {
+	for _, tc := range []struct {
+		embedding bool
+		key, kind string
+	}{
+		{false, "model", "model"},
+		{true, "embedding_model", "embedding"},
+	} {
+		n := parseAgent(t, "name: m\n")
+		ch, err := SetAgentModel(n, tc.embedding, "alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqChange(t, ch, GrantChange{Agent: "m", Kind: tc.kind, From: "", To: "alpha", Widened: true})
+		if !strings.Contains(renderAgent(t, n), tc.key+": alpha") {
+			t.Fatalf("%s not set:\n%s", tc.key, renderAgent(t, n))
+		}
+		ch, err = SetAgentModel(n, tc.embedding, "beta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqChange(t, ch, GrantChange{Agent: "m", Kind: tc.kind, From: "alpha", To: "beta", Widened: true})
+		ch, err = SetAgentModel(n, tc.embedding, "beta")
+		if err != nil || !ch.NoOp() {
+			t.Fatalf("same value: ch=%+v err=%v", ch, err)
+		}
+		ch, err = SetAgentModel(n, tc.embedding, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqChange(t, ch, GrantChange{Agent: "m", Kind: tc.kind, From: "beta", To: ""})
+		out := renderAgent(t, n)
+		if strings.Contains(out, tc.key) {
+			t.Fatalf("clear left the key behind:\n%s", out)
+		}
+		ch, err = SetAgentModel(n, tc.embedding, "")
+		if err != nil || !ch.NoOp() {
+			t.Fatalf("clear when absent: ch=%+v err=%v", ch, err)
+		}
+	}
+}
+
+func TestSetAgentModelClearLeavesOtherKeys(t *testing.T) {
+	n := parseAgent(t, "name: m\nmodel: a\nembedding_model: e\ninstruction: hi\n")
+	if _, err := SetAgentModel(n, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	a := decodeAgent(t, n)
+	if a.Model != "" || a.EmbeddingModel != "e" || a.Instruction != "hi" || a.Name != "m" {
+		t.Fatalf("agent = %+v", a)
+	}
+}
+
+func TestSetAgentModelRefusesMergeSuppliedModel(t *testing.T) {
+	src := `name: m
+x-base: &base {model: shared-model}
+<<: *base
+`
+	n := parseAgent(t, src)
+	before := renderAgent(t, n)
+	_, err := SetAgentModel(n, false, "")
+	if err == nil || !strings.Contains(err.Error(), "merge") {
+		t.Fatalf("err = %v, want merge-key refusal", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused clear modified the node")
+	}
+	// A direct key shadowing a merged one cannot be cleared either: removing
+	// it would expose the merged value.
+	n = parseAgent(t, "name: m\nx-base: &base {model: shared-model}\n<<: *base\nmodel: own\n")
+	if _, err := SetAgentModel(n, false, ""); err == nil {
+		t.Fatal("shadowing clear: want error")
+	}
+	// Setting is fine: an explicit key overrides the merge.
+	n = parseAgent(t, src)
+	if _, err := SetAgentModel(n, false, "mine"); err != nil {
+		t.Fatal(err)
+	}
+	if decodeAgent(t, n).Model != "mine" {
+		t.Fatal("set did not override the merged value")
+	}
+}
+
+func TestNoOpZeroValue(t *testing.T) {
+	if !(GrantChange{Agent: "a"}).NoOp() {
+		t.Fatal("zero-kind change must be a no-op")
+	}
+	if (GrantChange{Kind: "tool"}).NoOp() {
+		t.Fatal("a tool change is not a no-op")
+	}
+}
+
+const mergedToolsSrc = `x-base: &base
+  tools:
+    - {resource: inherited, tools: ["*"], mode: read-write}
+<<: *base
+name: foo
+`
+
+func TestGrantToolRefusesToolsViaMergeKey(t *testing.T) {
+	n := parseAgent(t, mergedToolsSrc)
+	before := renderAgent(t, n)
+	_, err := GrantTool(n, "mail", []string{"*"}, "read-only")
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("err = %v, want merge-key refusal", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused grant modified the node (shadowing tools: appended?)")
+	}
+}
+
+func TestRevokeToolRefusesToolsViaMergeKey(t *testing.T) {
+	n := parseAgent(t, mergedToolsSrc)
+	before := renderAgent(t, n)
+	ch, err := RevokeTool(n, "inherited", nil, "")
+	if err == nil || !strings.Contains(err.Error(), "merge key") {
+		t.Fatalf("ch=%+v err=%v, want merge-key refusal (not a no-op)", ch, err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("refused revoke modified the node")
+	}
+}
+
+func TestSetAgentModelReportsMergeSuppliedValueAsFrom(t *testing.T) {
+	for _, key := range []string{"model", "embedding_model"} {
+		n := parseAgent(t, "name: m\n<<: {"+key+": fast}\n")
+		ch, err := SetAgentModel(n, key == "embedding_model", "slow")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ch.From != "fast" || ch.To != "slow" || !ch.Widened {
+			t.Fatalf("%s: change must report the merged value as From: %+v", key, ch)
+		}
+		// re-setting the effective merged value is a no-op, not a spurious widen
+		n = parseAgent(t, "name: m\n<<: {"+key+": fast}\n")
+		if ch, err := SetAgentModel(n, key == "embedding_model", "fast"); err != nil || !ch.NoOp() {
+			t.Fatalf("%s: setting the merged value must be a no-op: %+v %v", key, ch, err)
+		}
+	}
+}
