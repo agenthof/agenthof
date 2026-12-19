@@ -211,6 +211,17 @@ func grantLabel(rec record) string {
 			to = origin.Clean(g.To)
 		}
 		what = g.Kind + " " + from + " -> " + to
+	case "exec":
+		what = fmt.Sprintf("exec %q", g.Exe)
+		if len(g.Args) == 0 {
+			what += " with any arguments"
+		} else {
+			quoted := make([]string, len(g.Args))
+			for i, a := range g.Args {
+				quoted[i] = fmt.Sprintf("%q", a)
+			}
+			what += " with arguments beginning [" + strings.Join(quoted, " ") + "]"
+		}
 	default:
 		what = origin.Clean(g.Kind)
 	}

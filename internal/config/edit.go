@@ -235,12 +235,14 @@ func writeFileAtomic(path string, data []byte) error {
 // the scalar kinds "model" and "embedding" ("" means unset/cleared).
 type GrantChange struct {
 	Agent    string
-	Kind     string   // "tool" | "model" | "embedding"; "" = no change
+	Kind     string   // "tool" | "model" | "embedding" | "exec"; "" = no change
 	Resource string   // tool kind only
 	Tools    []string // tool kind only; nil means ["*"]
 	Mode     string   // tool kind only; "read-only" | "read-write"
 	From, To string   // scalar kinds: previous/new value ("" = cleared/unset)
 	Widened  bool     // true if the change adds reach (grant) vs removes it (revoke)
+	Exe      string   // exec kind only: the allowlisted executable
+	Args     []string // exec kind only: its required leading-argument prefix
 }
 
 // NoOp reports whether the change altered nothing.
@@ -865,3 +867,205 @@ func removeItems(seq *yaml.Node, items []*yaml.Node) {
 // is 0644. For callers that edit a configuration file from bytes they have
 // already prepared and checked.
 func WriteFileAtomic(path string, data []byte) error { return writeFileAtomic(path, data) }
+
+// ExecAllowCovers reports whether any entry of allow subsumes the invocation
+// (exe, args): the same executable and an args_prefix that is a prefix of
+// args. A caller uses it to tell that a command is (still) runnable through
+// an entry, e.g. after a narrowing revoke.
+func ExecAllowCovers(allow []ExecEntry, exe string, args []string) bool {
+	return ExecConfig{Allow: allow}.Allows(append([]string{exe}, args...))
+}
+
+func execArgsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// refuseMergedExec refuses an exec edit when the exec rights cannot be read
+// and edited plainly in the agent's own node: a merge key (<<) that supplies
+// exec, an aliased exec: block, a merge-bearing exec: block, an aliased
+// allow:, or an allow entry that is an alias or uses a merge key; and an
+// anchor on the exec: node, the allow: node or any entry (another node may
+// alias it, so editing it would change or dangle that holder). Policy: the
+// mutators refuse to edit exec rights through a merge, alias or anchor; the
+// operator edits those by hand.
+func refuseMergedExec(agent *yaml.Node) error {
+	exec := mapValue(agent, "exec")
+	if exec == nil {
+		if mergedExec(agent) {
+			return errors.New("exec is supplied through a YAML merge key (<<); edit by hand")
+		}
+		// No literal exec: key and no merge, yet the decoder may still find
+		// one: a key written as a YAML alias is invisible to the node view.
+		cur, err := execState(agent)
+		if err != nil {
+			return err
+		}
+		if cur.Declared() {
+			return errors.New(`"exec" is defined through a YAML alias key; edit by hand`)
+		}
+		return nil
+	}
+	if exec.Kind == yaml.AliasNode {
+		return errors.New(`"exec" is a YAML alias; edit by hand`)
+	}
+	if hasMerge(exec) {
+		return errors.New("exec uses a YAML merge key (<<); edit by hand")
+	}
+	if exec.Anchor != "" {
+		return errors.New(`"exec" carries a YAML anchor (&` + exec.Anchor + `) that may be aliased elsewhere; edit by hand`)
+	}
+	allow := mapValue(exec, "allow")
+	if allow == nil {
+		// Same invariant: an allow: key written as an alias is invisible here
+		// but live to the decoder.
+		cur, err := execState(agent)
+		if err != nil {
+			return err
+		}
+		if len(cur.Allow) > 0 {
+			return errors.New(`"exec.allow" is defined through a YAML alias key; edit by hand`)
+		}
+		return nil
+	}
+	if allow.Kind == yaml.AliasNode {
+		return errors.New(`"exec.allow" is a YAML alias; edit by hand`)
+	}
+	if allow.Anchor != "" {
+		return errors.New(`"exec.allow" carries a YAML anchor (&` + allow.Anchor + `) that may be aliased elsewhere; edit by hand`)
+	}
+	for _, item := range allow.Content {
+		if item.Kind == yaml.AliasNode || hasMerge(item) {
+			return errors.New("an exec.allow entry is a YAML alias or uses a merge key (<<); edit by hand")
+		}
+		if item.Anchor != "" {
+			return errors.New("an exec.allow entry carries a YAML anchor (&" + item.Anchor + ") that may be aliased elsewhere; edit by hand")
+		}
+	}
+	return nil
+}
+
+// mergedExec reports whether a merge key supplies an exec: block.
+func mergedExec(m *yaml.Node) bool {
+	for _, src := range mergeSources(m) {
+		if mapValue(src, "exec") != nil || mergedExec(src) {
+			return true
+		}
+	}
+	return false
+}
+
+// execState decodes the agent and returns its effective exec config (merge
+// keys followed, as apply would load it).
+func execState(agent *yaml.Node) (ExecConfig, error) {
+	var dec AgentDef
+	if err := agent.Decode(&dec); err != nil {
+		return ExecConfig{}, fmt.Errorf("the agent does not parse: %w", err)
+	}
+	return dec.Exec, nil
+}
+
+// GrantExec adds {exe, argsPrefix} to the agent's exec.allow. It only extends
+// an exec block the agent already declares (runtime, url, timeout are not
+// established here). A request an existing entry already subsumes (same exe,
+// that entry's args_prefix a prefix of the request's) is the no-op change.
+// Merged, aliased or anchored exec is refused. The node is untouched on error.
+// The caller must still run the working-tree anchor checks (dangling alias,
+// only-target-changed) before writing.
+func GrantExec(agent *yaml.Node, exe string, argsPrefix []string) (GrantChange, error) {
+	if exe == "" {
+		return GrantChange{}, errors.New("grant: exec exe is required")
+	}
+	if err := refuseMergedExec(agent); err != nil {
+		return GrantChange{}, err
+	}
+	cur, err := execState(agent)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	if !cur.Declared() {
+		return GrantChange{}, errors.New("grant: the agent declares no exec block; configure exec.runtime, url and timeout first")
+	}
+	change := GrantChange{Agent: agentName(agent)}
+	if ExecAllowCovers(cur.Allow, exe, argsPrefix) {
+		return change, nil
+	}
+	var entry *yaml.Node
+	if len(argsPrefix) == 0 {
+		// No args_prefix key at all: a bare grant adds no noise.
+		entry = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "exe"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: exe},
+		}}
+	} else if entry, err = toNode(ExecEntry{Exe: exe, ArgsPrefix: argsPrefix}); err != nil {
+		return GrantChange{}, err
+	}
+	execNode, err := childOfKind(agent, "exec", yaml.MappingNode)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	seq, err := childOfKind(execNode, "allow", yaml.SequenceNode)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	seq.Content = append(seq.Content, entry)
+	return GrantChange{Agent: change.Agent, Kind: "exec", Exe: exe, Args: argsPrefix, Widened: true}, nil
+}
+
+// RevokeExec removes the allow entry equal to {exe, argsPrefix} (exact match
+// on both). An absent entry is the no-op change. Removing the last remaining
+// entry is refused (apply rejects an empty allowlist; remove exec by hand).
+// Merged, aliased or anchored exec is refused. The node is untouched on error.
+// The caller must still run the working-tree anchor checks (dangling alias,
+// only-target-changed) before writing.
+func RevokeExec(agent *yaml.Node, exe string, argsPrefix []string) (GrantChange, error) {
+	if exe == "" {
+		return GrantChange{}, errors.New("revoke: exec exe is required")
+	}
+	if err := refuseMergedExec(agent); err != nil {
+		return GrantChange{}, err
+	}
+	cur, err := execState(agent)
+	if err != nil {
+		return GrantChange{}, err
+	}
+	change := GrantChange{Agent: agentName(agent)}
+	// Match structurally on the node items, so the removed node is always the
+	// one that decodes to the requested entry. An item that is not a plain
+	// mapping (e.g. a null, which the decoder silently drops) is unreadable.
+	seq := mapValue(mapValue(agent, "exec"), "allow")
+	if seq == nil {
+		return change, nil
+	}
+	if seq.Kind != yaml.SequenceNode {
+		return GrantChange{}, errors.New("revoke: exec.allow is not a list; edit by hand")
+	}
+	var match []*yaml.Node
+	for _, item := range seq.Content {
+		var e ExecEntry
+		if item.Kind != yaml.MappingNode || item.Decode(&e) != nil {
+			return GrantChange{}, errors.New("revoke: exec.allow has an entry that is not a plain mapping; edit by hand")
+		}
+		if e.Exe == exe && execArgsEqual(e.ArgsPrefix, argsPrefix) {
+			match = append(match, item)
+		}
+	}
+	if len(seq.Content) != len(cur.Allow) {
+		return GrantChange{}, errors.New("revoke: exec.allow could not be read plainly; edit by hand")
+	}
+	if len(match) == 0 {
+		return change, nil
+	}
+	if len(match) == len(seq.Content) {
+		return GrantChange{}, errors.New("revoke: that is the last exec.allow entry; removing it would leave an empty allowlist; edit by hand")
+	}
+	removeItems(seq, match)
+	return GrantChange{Agent: change.Agent, Kind: "exec", Exe: exe, Args: argsPrefix}, nil
+}

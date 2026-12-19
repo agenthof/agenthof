@@ -145,7 +145,7 @@ type Event struct {
 // here so this package need not import config. The agent is the record's own
 // Agent field.
 type GrantChange struct {
-	Kind     string `json:"kind"`               // "tool" | "model" | "embedding"
+	Kind     string `json:"kind"`               // "tool" | "model" | "embedding" | "exec"
 	Resource string `json:"resource,omitempty"` // tool kind only
 	// Tools: tool kind only. On a grant, empty means all ("*"). On a revoke,
 	// the tools taken away; empty means the whole grant was removed, unless
@@ -162,6 +162,11 @@ type GrantChange struct {
 	// AcceptSHA256 is the lowercase hex digest of the post-edit agent file the
 	// operator consented to; set on a successful grant, empty on a revoke.
 	AcceptSHA256 string `json:"accept_sha256,omitempty"`
+	// Exe and Args: exec kind only. One exec allowlist entry: the executable
+	// and the argument prefix it is allowed with. Empty Args means any
+	// arguments.
+	Exe  string   `json:"exe,omitempty"`
+	Args []string `json:"args,omitempty"`
 }
 
 // EnrollMCP is what an "enroll_mcp" record says about a governed MCP

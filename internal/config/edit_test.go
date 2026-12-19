@@ -1136,3 +1136,261 @@ func TestInsertToolResourceRefusesMergeSuppliedTools(t *testing.T) {
 		t.Errorf("file changed on refusal:\n%s", b)
 	}
 }
+
+const execAgentSrc = `name: runner
+model: chat-small
+exec:
+  runtime: refexec
+  url: unix:///run/exec.sock
+  timeout: 5m
+  allow:
+    - exe: git
+      args_prefix: [status]
+    # the ls entry
+    - exe: ls
+`
+
+func execAllow(t *testing.T, n *yaml.Node) []ExecEntry {
+	t.Helper()
+	return decodeAgent(t, n).Exec.Allow
+}
+
+func TestGrantExecAddsEntry(t *testing.T) {
+	n := parseAgent(t, execAgentSrc)
+	c, err := GrantExec(n, "git", []string{"log"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Kind != "exec" || c.Exe != "git" || strings.Join(c.Args, ",") != "log" || !c.Widened || c.Agent != "runner" {
+		t.Fatalf("change = %+v", c)
+	}
+	al := execAllow(t, n)
+	if len(al) != 3 || al[2].Exe != "git" || strings.Join(al[2].ArgsPrefix, ",") != "log" {
+		t.Fatalf("allow = %+v", al)
+	}
+	if d := decodeAgent(t, n).Exec; d.Runtime != "refexec" || d.Timeout == 0 {
+		t.Fatalf("infra changed: %+v", d)
+	}
+}
+
+func TestGrantExecEmptyAllowFlowAndNull(t *testing.T) {
+	for _, allow := range []string{"allow: []", "allow:"} {
+		n := parseAgent(t, "name: r\nexec:\n  runtime: refexec\n  url: unix:///x\n  timeout: 1m\n  "+allow+"\n")
+		if _, err := GrantExec(n, "ls", nil); err != nil {
+			t.Fatalf("%s: %v", allow, err)
+		}
+		if al := execAllow(t, n); len(al) != 1 || al[0].Exe != "ls" {
+			t.Fatalf("%s: allow = %+v", allow, al)
+		}
+	}
+}
+
+func TestGrantExecSubsumedIsNoOp(t *testing.T) {
+	n := parseAgent(t, "name: r\nexec:\n  runtime: refexec\n  url: unix:///x\n  timeout: 1m\n  allow:\n    - exe: git\n")
+	before := renderAgent(t, n)
+	c, err := GrantExec(n, "git", []string{"status"})
+	if err != nil || !c.NoOp() {
+		t.Fatalf("change = %+v err = %v, want no-op", c, err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("node changed on no-op")
+	}
+	// A narrower existing entry does not cover a broader request.
+	n = parseAgent(t, execAgentSrc)
+	if c, err := GrantExec(n, "git", nil); err != nil || c.NoOp() {
+		t.Fatalf("broader grant: %+v %v", c, err)
+	}
+}
+
+func TestGrantExecRequiresDeclaredRuntime(t *testing.T) {
+	n := parseAgent(t, "name: r\nmodel: m\n")
+	before := renderAgent(t, n)
+	_, err := GrantExec(n, "git", nil)
+	if err == nil || !strings.Contains(err.Error(), "runtime") {
+		t.Fatalf("err = %v", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("node changed on error")
+	}
+}
+
+func TestExecMutatorsRefuseMergeAndAlias(t *testing.T) {
+	infra := "runtime: refexec\n  url: unix:///x\n  timeout: 1m\n"
+	cases := map[string]string{
+		"merge supplies exec":    "name: r\nx-base: &base {exec: {runtime: refexec, url: unix:///x, timeout: 1m, allow: [{exe: ls}, {exe: cat}]}}\n<<: *base\n",
+		"aliased exec":           "name: r\nx-e: &e {runtime: refexec, url: unix:///x, timeout: 1m, allow: [{exe: ls}, {exe: cat}]}\nexec: *e\n",
+		"merged exec block":      "name: r\nx-e: &e {runtime: refexec}\nexec:\n  <<: *e\n  url: unix:///x\n  timeout: 1m\n  allow: [{exe: ls}, {exe: cat}]\n",
+		"aliased allow":          "name: r\nx-a: &a [{exe: ls}, {exe: cat}]\nexec:\n  " + infra + "  allow: *a\n",
+		"aliased entry":          "name: r\nx-i: &i {exe: ls}\nexec:\n  " + infra + "  allow:\n    - *i\n    - exe: cat\n",
+		"alias-valued exec key":  "name: r\nx-k: &k exec\n*k : {runtime: refexec, url: unix:///x, timeout: 1m, allow: [{exe: git}, {exe: ls}]}\n",
+		"alias-valued allow key": "name: r\nx-k: &k allow\nexec:\n  " + infra + "  *k : [{exe: git}, {exe: ls}]\n",
+		"merged entry":           "name: r\nx-i: &i {exe: ls}\nexec:\n  " + infra + "  allow:\n    - <<: *i\n    - exe: cat\n",
+	}
+	for name, src := range cases {
+		n := parseAgent(t, src)
+		before := renderAgent(t, n)
+		for _, e := range []error{
+			func() error { _, err := GrantExec(n, "git", nil); return err }(),
+			func() error { _, err := RevokeExec(n, "ls", nil); return err }(),
+			func() error { _, err := RevokeExec(n, "cat", nil); return err }(), // unrelated target
+		} {
+			if e == nil || (!strings.Contains(e.Error(), "alias") && !strings.Contains(e.Error(), "merge")) || !strings.Contains(e.Error(), "by hand") {
+				t.Errorf("%s: err = %v", name, e)
+			}
+		}
+		if renderAgent(t, n) != before {
+			t.Errorf("%s: node changed", name)
+		}
+	}
+}
+
+func TestGrantExecSeesMergeSuppliedExec(t *testing.T) {
+	n := parseAgent(t, "name: r\nx-base: &base {exec: {runtime: refexec, url: unix:///x, timeout: 1m, allow: [{exe: ls}]}}\n<<: *base\n")
+	if !decodeAgent(t, n).Exec.Declared() {
+		t.Fatal("fixture: merge should supply exec")
+	}
+	before := renderAgent(t, n)
+	_, err := GrantExec(n, "git", nil)
+	if err == nil || !strings.Contains(err.Error(), "by hand") || strings.Contains(err.Error(), "no exec block") {
+		t.Fatalf("err = %v, want merge refusal (not a false 'undeclared')", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("node changed")
+	}
+}
+
+func TestRevokeExecRemovesExactEntry(t *testing.T) {
+	n := parseAgent(t, execAgentSrc)
+	c, err := RevokeExec(n, "git", []string{"status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Kind != "exec" || c.Exe != "git" || c.Widened || strings.Join(c.Args, ",") != "status" {
+		t.Fatalf("change = %+v", c)
+	}
+	al := execAllow(t, n)
+	if len(al) != 1 || al[0].Exe != "ls" {
+		t.Fatalf("allow = %+v", al)
+	}
+	if !strings.Contains(renderAgent(t, n), "# the ls entry") {
+		t.Fatalf("neighbour comment lost:\n%s", renderAgent(t, n))
+	}
+}
+
+func TestRevokeExecNoMatchNoOp(t *testing.T) {
+	n := parseAgent(t, execAgentSrc)
+	before := renderAgent(t, n)
+	for _, a := range [][]string{{"git", "log"}, {"git"}, {"cat"}} {
+		c, err := RevokeExec(n, a[0], a[1:])
+		if err != nil || !c.NoOp() {
+			t.Fatalf("%v: %+v %v", a, c, err)
+		}
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("node changed")
+	}
+	// An agent with no exec at all is also a no-op.
+	if c, err := RevokeExec(parseAgent(t, "name: r\n"), "ls", nil); err != nil || !c.NoOp() {
+		t.Fatalf("no exec: %+v %v", c, err)
+	}
+}
+
+func TestRevokeExecLastEntryRefused(t *testing.T) {
+	n := parseAgent(t, "name: r\nexec:\n  runtime: refexec\n  url: unix:///x\n  timeout: 1m\n  allow:\n    - exe: ls\n")
+	before := renderAgent(t, n)
+	_, err := RevokeExec(n, "ls", nil)
+	if err == nil || !strings.Contains(err.Error(), "last") || !strings.Contains(err.Error(), "by hand") {
+		t.Fatalf("err = %v", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("node changed")
+	}
+	if len(execAllow(t, n)) != 1 {
+		t.Fatal("no longer decodes with the entry")
+	}
+}
+
+func TestRevokeExecResidualSubsumptionDetectable(t *testing.T) {
+	n := parseAgent(t, "name: r\nexec:\n  runtime: refexec\n  url: unix:///x\n  timeout: 1m\n  allow:\n    - exe: git\n    - exe: git\n      args_prefix: [status]\n")
+	c, err := RevokeExec(n, "git", []string{"status"})
+	if err != nil || c.NoOp() {
+		t.Fatalf("%+v %v", c, err)
+	}
+	al := execAllow(t, n)
+	if len(al) != 1 || len(al[0].ArgsPrefix) != 0 {
+		t.Fatalf("allow = %+v", al)
+	}
+	if !ExecAllowCovers(al, c.Exe, c.Args) {
+		t.Fatal("residual coverage by the broader entry not detected")
+	}
+	if ExecAllowCovers(al, "ls", nil) || ExecAllowCovers([]ExecEntry{{Exe: "git", ArgsPrefix: []string{"log"}}}, "git", []string{"status"}) {
+		t.Fatal("ExecAllowCovers false positive")
+	}
+}
+
+func TestExecMutatorsRefuseAnchoredNodes(t *testing.T) {
+	infra := "runtime: refexec\n  url: unix:///x\n  timeout: 1m\n"
+	cases := map[string]string{
+		"anchored entry": "name: r\nexec:\n  " + infra + "  allow:\n    - &i {exe: ls}\n    - exe: cat\n",
+		"anchored allow": "name: r\nexec:\n  " + infra + "  allow: &a [{exe: ls}, {exe: cat}]\n",
+		"anchored exec":  "name: r\nexec: &e\n  " + infra + "  allow: [{exe: ls}, {exe: cat}]\n",
+	}
+	for name, src := range cases {
+		n := parseAgent(t, src)
+		before := renderAgent(t, n)
+		for _, e := range []error{
+			func() error { _, err := GrantExec(n, "git", nil); return err }(),
+			func() error { _, err := RevokeExec(n, "ls", nil); return err }(),
+			func() error { _, err := RevokeExec(n, "cat", nil); return err }(),
+		} {
+			if e == nil || !strings.Contains(e.Error(), "anchor") || !strings.Contains(e.Error(), "by hand") {
+				t.Errorf("%s: err = %v", name, e)
+			}
+		}
+		if renderAgent(t, n) != before {
+			t.Errorf("%s: node changed", name)
+		}
+	}
+}
+
+func TestRevokeExecRefusesNullAllowItems(t *testing.T) {
+	for _, allow := range []string{
+		"[~, {exe: a, args_prefix: []}, {exe: b, args_prefix: []}]",
+		"[{exe: a}, ~, {exe: b}]",
+	} {
+		n := parseAgent(t, "name: r\nexec:\n  runtime: refexec\n  url: unix:///x\n  timeout: 1m\n  allow: "+allow+"\n")
+		before := renderAgent(t, n)
+		for _, exe := range []string{"a", "b"} {
+			if _, err := RevokeExec(n, exe, nil); err == nil || !strings.Contains(err.Error(), "by hand") {
+				t.Errorf("%s revoke %s: err = %v", allow, exe, err)
+			}
+		}
+		if renderAgent(t, n) != before {
+			t.Errorf("%s: node changed", allow)
+		}
+	}
+}
+
+func TestExecMutatorsRequireExe(t *testing.T) {
+	n := parseAgent(t, execAgentSrc)
+	before := renderAgent(t, n)
+	if _, err := GrantExec(n, "", nil); err == nil || !strings.Contains(err.Error(), "exe is required") {
+		t.Fatalf("grant err = %v", err)
+	}
+	if _, err := RevokeExec(n, "", nil); err == nil || !strings.Contains(err.Error(), "exe is required") {
+		t.Fatalf("revoke err = %v", err)
+	}
+	if renderAgent(t, n) != before {
+		t.Fatal("node changed")
+	}
+}
+
+func TestGrantExecBareEntryOmitsArgsPrefix(t *testing.T) {
+	n := parseAgent(t, execAgentSrc)
+	if _, err := GrantExec(n, "cat", nil); err != nil {
+		t.Fatal(err)
+	}
+	if out := renderAgent(t, n); strings.Contains(out, "args_prefix: []") {
+		t.Fatalf("empty args_prefix written:\n%s", out)
+	}
+}

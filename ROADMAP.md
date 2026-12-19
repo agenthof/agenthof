@@ -247,8 +247,8 @@ The governed core is real and runnable today:
   and launch attestation are later.
 - **Editing an agent's rights, one grant at a time** — `agenthof registry grant`
   and `agenthof registry revoke` widen or narrow a single agent's tool grants,
-  chat model or embedding model in your working configuration, without
-  hand-editing YAML. A grant shows the effective before and after and the digest
+  chat model, embedding model or exec allowlist entries in your working
+  configuration, without hand-editing YAML. A grant shows the effective before and after and the digest
   of the edited file, and writes nothing until you re-run it accepting that
   digest; a revoke narrows without a prompt. Each is authorized as its own
   control operation, so a role can be allowed to narrow without being allowed to

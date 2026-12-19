@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
@@ -667,6 +669,12 @@ func tg(resource, mode string, tools ...string) config.ToolGrant {
 	return config.ToolGrant{Resource: resource, Tools: tools, Mode: mode}
 }
 
+// execAgent is an AgentDef whose exec allowlist holds one entry, for the
+// decoded-before-state checks (noopHeldNothing's exec case).
+func execAgent(exe string, args ...string) config.AgentDef {
+	return config.AgentDef{Exec: config.ExecConfig{Allow: []config.ExecEntry{{Exe: exe, ArgsPrefix: args}}}}
+}
+
 // The post-condition and no-op cross-check are driven directly here for the
 // full range of claim/state disagreements. The load rule refuses every known
 // construct that could shift the node view against the decoder before the
@@ -734,6 +742,10 @@ func TestNoopHeldNothing(t *testing.T) {
 		{"tool narrow but decoded rw", grantRequest{verb: "revoke", kind: "tool", resource: "docs", mode: "read-only", modeSet: true}, config.AgentDef{Tools: []config.ToolGrant{tg("docs", "read-write", "search")}}, false},
 		{"tool grant already held", grantRequest{verb: "grant", kind: "tool", resource: "docs", tools: []string{"search"}, mode: "read-only"}, config.AgentDef{Tools: []config.ToolGrant{tg("docs", "read-only", "search")}}, true},
 		{"tool grant not actually held", grantRequest{verb: "grant", kind: "tool", resource: "docs", tools: []string{"search"}, mode: "read-only"}, config.AgentDef{}, false},
+		{"exec grant already held", grantRequest{verb: "grant", kind: "exec", execExe: "git", execArgs: []string{"status"}}, execAgent("git", "status"), true},
+		{"exec grant not actually held", grantRequest{verb: "grant", kind: "exec", execExe: "ls"}, execAgent("git", "status"), false},
+		{"exec revoke none held", grantRequest{verb: "revoke", kind: "exec", execExe: "ls"}, execAgent("git", "status"), true},
+		{"exec revoke but decoded holds it", grantRequest{verb: "revoke", kind: "exec", execExe: "git", execArgs: []string{"status"}}, execAgent("git", "status"), false},
 	}
 	for _, c := range cases {
 		err := noopHeldNothing(c.req, c.before)
@@ -875,4 +887,352 @@ func TestProposeConsultsPostConditionNet(t *testing.T) {
 			t.Error("a refused no-op wrote something")
 		}
 	})
+}
+
+const execAgentYAML = "name: orch\nendpoint: http://localhost:9\nmodel: fast\nexec: {runtime: refexec, url: unix:///tmp/x.sock, timeout: 5m, allow: [{exe: git, args_prefix: [status]}]}\n"
+
+const execAgentTwoYAML = "name: orch\nendpoint: http://localhost:9\nmodel: fast\nexec:\n  runtime: refexec\n  url: unix:///tmp/x.sock\n  timeout: 5m\n  allow:\n    - {exe: git, args_prefix: [status]}\n    - {exe: ls}\n"
+
+func TestGrantExecDisclosesAndRecords(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git", "--exec-arg", "log")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for _, want := range []string{"proposed widening for agent \"orch\": exec", "exec allowlist entry: \"git\" with arguments beginning [\"log\"]\n", "the runtime, not Agenthof, runs and confines it", "accept-digest: sha256:", "nothing written"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("disclosure missing %q:\n%s", want, out)
+		}
+	}
+	before, after, ok := strings.Cut(out, "  after:\n")
+	if !ok || !strings.Contains(before, "  before:\n    \"git\" with arguments beginning [\"status\"]\n") || strings.Contains(before, "\"log\"]\n    ") && strings.Count(before, "[\"log\"]") > 1 {
+		t.Errorf("bad before-list:\n%s", out)
+	}
+	if i := strings.Index(before, "  before:\n"); i < 0 || strings.Contains(before[i:], "[\"log\"]") {
+		t.Errorf("before-list shows the new entry:\n%s", out)
+	}
+	if !strings.Contains(after, "[\"status\"]") || !strings.Contains(after, "[\"log\"]") {
+		t.Errorf("after-list lacks both entries:\n%s", out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("disclosure wrote config or ledger")
+	}
+	d := digestLine(t, out)
+	code, out = runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git", "--exec-arg", "log", "--accept", d)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if got := fileDigest(t, ag); got != d {
+		t.Errorf("accept digest %s is not the post-edit file digest %s", d, got)
+	}
+	var written struct {
+		Exec config.ExecConfig `yaml:"exec"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, ag)), &written); err != nil {
+		t.Fatal(err)
+	}
+	if al := written.Exec.Allow; len(al) != 2 || al[0].Exe != "git" || !slices.Equal(al[0].ArgsPrefix, []string{"status"}) || al[1].Exe != "git" || !slices.Equal(al[1].ArgsPrefix, []string{"log"}) ||
+		written.Exec.Runtime != "refexec" || written.Exec.URL != "unix:///tmp/x.sock" || written.Exec.Timeout != 5*time.Minute {
+		t.Fatalf("written exec block is not the original plus the one entry: %+v", written.Exec)
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "grant" || e.Outcome != "success" || e.Grant == nil || e.Grant.Kind != "exec" || e.Grant.Exe != "git" || len(e.Grant.Args) != 1 || e.Grant.Args[0] != "log" || !e.Grant.Widened {
+		t.Fatalf("bad event: %+v %+v", e, e.Grant)
+	}
+	var apply bytes.Buffer
+	if c := cmdApply([]string{"--config", cfg, "--control-log", ctl, "--as", "ops-user", "--groups", "ops"}, &apply); c != 0 {
+		t.Fatalf("apply after grant: %d\n%s", c, apply.String())
+	}
+}
+
+func TestGrantExecAnyArgsWording(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "bash")
+	if code != 0 || !strings.Contains(out, "with any arguments") {
+		t.Fatalf("exit %d, no any-arguments wording:\n%s", code, out)
+	}
+}
+
+func TestGrantExecSubsumedIsNoOp(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	beforeLog := readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git", "--exec-arg", "status", "--exec-arg", "-s")
+	if code != 0 || !strings.Contains(out, "nothing to grant") || strings.Contains(out, "accept-digest") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if readFile(t, ctl) != beforeLog {
+		t.Fatal("a no-op was recorded")
+	}
+}
+
+func TestRevokeExecNoPromptAndRecords(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentTwoYAML)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--exec", "git", "--exec-arg", "status")
+	if code != 0 || strings.Contains(out, "accept-digest") || strings.Contains(out, "still covers") {
+		t.Fatalf("exit %d (an ordinary revoke must not claim residual coverage):\n%s", code, out)
+	}
+	if strings.Contains(readFile(t, ag), "status") || !strings.Contains(readFile(t, ag), "ls") {
+		t.Fatalf("bad edit:\n%s", readFile(t, ag))
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "revoke" || e.Outcome != "success" || e.Grant == nil || e.Grant.Kind != "exec" || e.Grant.Exe != "git" || len(e.Grant.Args) != 1 || e.Grant.Args[0] != "status" || e.Grant.Widened {
+		t.Fatalf("bad event: %+v %+v", e, e.Grant)
+	}
+}
+
+func TestRevokeExecResidualSubsumptionNote(t *testing.T) {
+	y := "name: orch\nendpoint: http://localhost:9\nmodel: fast\nexec:\n  runtime: refexec\n  url: unix:///tmp/x.sock\n  timeout: 5m\n  allow:\n    - {exe: git}\n    - {exe: git, args_prefix: [status]}\n"
+	cfg, ctl := grantEnv(t, "", y)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--exec", "git", "--exec-arg", "status")
+	if code != 0 || !strings.Contains(out, "still covers") {
+		t.Fatalf("exit %d, no residual note:\n%s", code, out)
+	}
+}
+
+func TestRevokeExecNoMatchCoveredByBroaderEntryNotes(t *testing.T) {
+	y := "name: orch\nendpoint: http://localhost:9\nmodel: fast\nexec:\n  runtime: refexec\n  url: unix:///tmp/x.sock\n  timeout: 5m\n  allow:\n    - {exe: git}\n    - {exe: ls}\n"
+	cfg, ctl := grantEnv(t, "", y)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--exec", "git", "--exec-arg", "status")
+	if code != 0 || !strings.Contains(out, "nothing to revoke") || !strings.Contains(out, "still covers") {
+		t.Fatalf("exit %d, want no-op with a coverage note:\n%s", code, out)
+	}
+	code, out = runRegistry(t, cfg, ctl, "revoke", "orch", "--exec", "cat")
+	if code != 0 || !strings.Contains(out, "nothing to revoke") || strings.Contains(out, "still covers") {
+		t.Fatalf("exit %d, an ordinary no-match must carry no coverage note:\n%s", code, out)
+	}
+}
+
+func TestExecLastEntryRevokeRefused(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--exec", "git", "--exec-arg", "status")
+	if code != 1 || !strings.Contains(out, "last") || !strings.Contains(out, "by hand") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("a refused revoke wrote something")
+	}
+}
+
+func TestExecOnSpawnOnlyAgentRefused(t *testing.T) {
+	prov := "name: orch\nmodel: fast\nprovenance:\n  image: example.test/orch@sha256:" + strings.Repeat("a", 64) + "\n  card_sha256: " + strings.Repeat("b", 64) + "\n  card_version: 1.2.3\n"
+	cfg, ctl := grantEnv(t, "", prov)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git")
+	if code != 1 || !strings.Contains(out, "spawn-only") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatal("a refusal wrote something")
+	}
+}
+
+func TestExecNoRuntimeRefused(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg := readFile(t, ag)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git")
+	if code != 1 || !strings.Contains(out, "exec.runtime") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if readFile(t, ag) != beforeAg {
+		t.Fatal("a refusal wrote something")
+	}
+}
+
+func TestExecTargetCountAndUsage(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	many := []string{"grant", "orch", "--exec", "git"}
+	for i := 0; i <= control.MaxEnrollCommand; i++ {
+		many = append(many, "--exec-arg", "a")
+	}
+	for name, c := range map[string]struct {
+		argv []string
+		want string
+	}{
+		"arg without exec": {[]string{"grant", "orch", "--tool", "wiki", "--exec-arg", "x"}, "--exec-arg goes with --exec"},
+		"exec with tool":   {[]string{"grant", "orch", "--exec", "git", "--tool", "wiki"}, "exactly one of"},
+		"non-printable":    {[]string{"grant", "orch", "--exec", "git", "--exec-arg", "a\x01b"}, "non-printable"},
+		"nbsp arg":         {[]string{"grant", "orch", "--exec", "git", "--exec-arg", "a\u00a0b"}, "non-printable"},
+		"nbsp exe":         {[]string{"grant", "orch", "--exec", "g\u00a0it"}, "non-printable"},
+		"em-space arg":     {[]string{"grant", "orch", "--exec", "git", "--exec-arg", "a\u2003b"}, "non-printable"},
+		"ideographic exe":  {[]string{"revoke", "orch", "--exec", "g\u3000it"}, "non-printable"},
+		"newline exe":      {[]string{"grant", "orch", "--exec", "gi\nt"}, "non-printable"},
+		"empty exe":        {[]string{"revoke", "orch", "--exec", ""}, "needs an executable"},
+		"exec with tools":  {[]string{"grant", "orch", "--exec", "git", "--tools", "x"}, "go with --tool"},
+		"exec with mode":   {[]string{"grant", "orch", "--exec", "git", "--mode", "read-only"}, "go with --tool"},
+		"long token":       {[]string{"grant", "orch", "--exec", "git", "--exec-arg", strings.Repeat("a", control.MaxEnrollArgLen+1)}, "the cap is"},
+		"too many args":    {many, "the cap is"},
+	} {
+		code, out := runRegistry(t, cfg, ctl, c.argv...)
+		if code != 2 || !strings.Contains(out, c.want) {
+			t.Errorf("%s: exit %d, want 2 with %q:\n%s", name, code, c.want, out)
+		}
+	}
+}
+
+func TestExecWhitespaceExeWarns(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git status")
+	if code != 0 || !strings.Contains(out, "contains whitespace") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestExecLongTokenDisclosedFaithfully(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	tok := strings.Repeat("a", 300) + "Z"
+	_, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git", "--exec-arg", tok)
+	if !strings.Contains(out, "\""+tok+"\"") {
+		t.Fatalf("the long token was not disclosed whole:\n%s", out)
+	}
+}
+
+func TestExecEmptyArgTokenAllowed(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "git", "--exec-arg", "")
+	if code != 0 || !strings.Contains(out, `with arguments beginning [""]`) || !strings.Contains(out, "accept-digest") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestExecTokenRoundTripsVerbatim(t *testing.T) {
+	cfg, ctl := grantEnv(t, "", execAgentYAML)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	argv := []string{"grant", "orch", "--exec", "echo", "--exec-arg", "a,b", "--exec-arg", "c d"}
+	_, out := runRegistry(t, cfg, ctl, argv...)
+	d := digestLine(t, out)
+	if code, out := runRegistry(t, cfg, ctl, append(argv, "--accept", d)...); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	var def struct {
+		Exec struct {
+			Allow []struct {
+				Exe        string   `yaml:"exe"`
+				ArgsPrefix []string `yaml:"args_prefix"`
+			} `yaml:"allow"`
+		} `yaml:"exec"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, ag)), &def); err != nil {
+		t.Fatal(err)
+	}
+	last := def.Exec.Allow[len(def.Exec.Allow)-1]
+	if last.Exe != "echo" || len(last.ArgsPrefix) != 2 || last.ArgsPrefix[0] != "a,b" || last.ArgsPrefix[1] != "c d" {
+		t.Fatalf("tokens not verbatim: %+v", last)
+	}
+}
+
+func TestExecAnchoredAllowRefused(t *testing.T) {
+	y := "name: orch\nendpoint: http://localhost:9\nmodel: fast\nexec:\n  runtime: refexec\n  url: unix:///tmp/x.sock\n  timeout: 5m\n  allow: &a\n    - {exe: git, args_prefix: [status]}\n"
+	cfg, ctl := grantEnv(t, "", y)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg := readFile(t, ag)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "ls")
+	if code != 1 || !strings.Contains(out, "by hand") || readFile(t, ag) != beforeAg {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+// An anchor nested inside an entry (its args_prefix) that another entry
+// aliases is invisible to the config mutator; revoking the anchor holder would
+// strand the alias, which the dangling-alias check must catch.
+func TestExecRevokeStrandingNestedAnchorRefused(t *testing.T) {
+	y := "name: orch\nendpoint: http://localhost:9\nmodel: fast\nexec:\n  runtime: refexec\n  url: unix:///tmp/x.sock\n  timeout: 5m\n  allow:\n    - {exe: git, args_prefix: &p [status]}\n    - {exe: ls, args_prefix: *p}\n"
+	cfg, ctl := grantEnv(t, "", y)
+	ag := filepath.Join(cfg, "agents/orch.yaml")
+	beforeAg, beforeLog := readFile(t, ag), readFile(t, ctl)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--exec", "git", "--exec-arg", "status")
+	if code != 1 || !strings.Contains(out, "still points to") || readFile(t, ag) != beforeAg || readFile(t, ctl) != beforeLog {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestOnlyTargetChangedExecMasksAllowOnly(t *testing.T) {
+	req := grantRequest{verb: "grant", kind: "exec", execExe: "ls"}
+	base := func() config.AgentDef {
+		var a config.AgentDef
+		a.Exec = config.ExecConfig{Runtime: "refexec", URL: "unix:///a", Timeout: 5 * time.Minute, Allow: []config.ExecEntry{{Exe: "git"}}}
+		return a
+	}
+	grown := func(mut func(*config.AgentDef)) config.AgentDef {
+		a := base()
+		a.Exec.Allow = append(a.Exec.Allow, config.ExecEntry{Exe: "ls"})
+		if mut != nil {
+			mut(&a)
+		}
+		return a
+	}
+	if !onlyTargetChanged(base(), grown(nil), req) {
+		t.Error("an allowlist-only change was refused")
+	}
+	for name, mut := range map[string]func(*config.AgentDef){
+		"url":     func(a *config.AgentDef) { a.Exec.URL = "unix:///b" },
+		"runtime": func(a *config.AgentDef) { a.Exec.Runtime = "other" },
+		"timeout": func(a *config.AgentDef) { a.Exec.Timeout = time.Hour },
+	} {
+		if onlyTargetChanged(base(), grown(mut), req) {
+			t.Errorf("a %s change alongside the allowlist was accepted", name)
+		}
+	}
+}
+
+func TestExecEditExactIsFullyChecked(t *testing.T) {
+	mk := func(allow ...config.ExecEntry) config.AgentDef {
+		var a config.AgentDef
+		a.Exec = config.ExecConfig{Runtime: "refexec", URL: "unix:///a", Timeout: 5 * time.Minute, Allow: allow}
+		return a
+	}
+	gs := config.ExecEntry{Exe: "git", ArgsPrefix: []string{"status"}}
+	gl := config.ExecEntry{Exe: "git", ArgsPrefix: []string{"log"}}
+	ls := config.ExecEntry{Exe: "ls"}
+	grant := grantRequest{verb: "grant", kind: "exec", execExe: "git", execArgs: []string{"log"}}
+	revoke := grantRequest{verb: "revoke", kind: "exec", execExe: "git", execArgs: []string{"status"}}
+
+	if !execEditExact(mk(ls), mk(ls, gl), grant) {
+		t.Error("the exact one-entry grant was refused")
+	}
+	if execEditExact(mk(ls), mk(ls, gs), grant) {
+		t.Error("a grant with the right exe but wrong args was accepted")
+	}
+	if execEditExact(mk(ls), mk(ls, gl, gs), grant) || execEditExact(mk(ls), mk(ls), grant) {
+		t.Error("an extra or missing entry was accepted")
+	}
+	for name, mut := range map[string]func(*config.AgentDef){
+		"url":     func(a *config.AgentDef) { a.Exec.URL = "unix:///b" },
+		"runtime": func(a *config.AgentDef) { a.Exec.Runtime = "other" },
+		"timeout": func(a *config.AgentDef) { a.Exec.Timeout = time.Hour },
+	} {
+		now := mk(ls, gl)
+		mut(&now)
+		if execEditExact(mk(ls), now, grant) {
+			t.Errorf("a grant that also changed %s was accepted", name)
+		}
+		now = mk(ls)
+		mut(&now)
+		if execEditExact(mk(ls, gs), now, revoke) {
+			t.Errorf("a revoke that also changed %s was accepted", name)
+		}
+	}
+	if !execEditExact(mk(ls, gs), mk(ls), revoke) {
+		t.Error("the exact one-entry revoke was refused")
+	}
+	if !execEditExact(mk(ls, gs, gl), mk(ls, gl), revoke) {
+		t.Error("a revoke leaving a same-exe, different-args entry was refused")
+	}
+	if execEditExact(mk(ls, gs), mk(), revoke) {
+		t.Error("a revoke that also dropped another entry was accepted")
+	}
+}
+
+func TestGrantExecAuthorizedByVerb(t *testing.T) {
+	cfg, ctl := grantEnv(t, "control: [apply, revoke]", execAgentYAML)
+	code, out := runRegistry(t, cfg, ctl, "grant", "orch", "--exec", "ls")
+	if code == 0 || !strings.Contains(out, "not authorized") || strings.Contains(out, "accept-digest") {
+		t.Fatalf("grant allowed by a revoke-only role: %d %s", code, out)
+	}
 }

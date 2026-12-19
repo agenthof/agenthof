@@ -540,19 +540,38 @@ refused first and the refusal recorded.
 
 ```
 agenthof registry grant  <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write]
-                                  | --model <m> | --embedding <m>) [--accept sha256:<digest>]
+                                  | --model <m> | --embedding <m>
+                                  | --exec <exe> [--exec-arg <token>]...) [--accept sha256:<digest>]
 agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only]
-                                  | --model | --embedding)
+                                  | --model | --embedding
+                                  | --exec <exe> [--exec-arg <token>]...)
 ```
 
-Exactly one of a tool grant, the chat model, or the embedding model is
-changed per invocation, so each recorded event is about one thing. A tool
+Exactly one of a tool grant, the chat model, the embedding model, or an exec
+allowlist entry is changed per invocation, so each recorded event is about one thing. A tool
 grant with no `--tools` covers every tool on the resource, and a new grant
 defaults to read-only. A model named in a `grant` must already be defined in
 the installed configuration: an agent is never pointed at a route the
 installed gateway does not have. Naming individual tools to remove from a
 grant that covers all tools is refused, because the remainder cannot be
 written down; revoke the whole grant and grant what should remain.
+
+**Exec allowlist entries (fronted agents).** `--exec <exe>` with optional,
+repeatable `--exec-arg <token>` adds (`grant`) or removes (`revoke`) one entry
+of a fronted agent's `exec.allow` list. Each `--exec-arg` is one argument,
+taken byte for byte (a comma is not a separator). An entry with no arguments
+allows that executable with any arguments; one with arguments allows commands
+that begin with them. `revoke` removes one exact match only. A `grant` that an
+existing, broader entry already covers (the same executable, with an argument
+prefix that is a prefix of the request) is reported as a no-op and writes
+nothing. A `revoke` that leaves a broader entry still covering the command, or
+that matches no entry while a broader one covers it, says so, because the agent
+can still run that command through the broader entry. Exec is not valid
+on an agent enrolled for spawn only, and the command refuses it. Only the
+allowlist is edited: a `grant` on an agent that declares no exec runtime is
+refused (configure `exec.runtime`, `url` and `timeout` by hand first), and
+revoking the last remaining entry is refused, since dropping the whole exec
+block is a configuration change to make by hand.
 
 ### Consent: `grant` always, `revoke` never
 
@@ -629,8 +648,8 @@ Only what ships is a guarantee.
   per-verb authorization; disclosure and digest-bound consent for `grant`;
   the in-place, validated, reverted-on-failure edit; the record.
 - **Reserved, not shipped:** the same edits over `serve`'s HTTP door, so a
-  client reaches them without file access; and edits to an agent's `exec`
-  allowlist or its `may_spawn` targets, which these verbs do not touch.
+  client reaches them without file access; and edits to an agent's `may_spawn`
+  targets, which these verbs do not touch.
 
 ### Limits, stated plainly
 
