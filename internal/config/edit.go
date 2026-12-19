@@ -560,7 +560,9 @@ func isMergeKey(n *yaml.Node) bool {
 // then sees more, never less. Value-position aliases are not followed except
 // to test a sequence element for null. The file must hold exactly one YAML
 // document: the loader reads only the first, so a later one would be silently
-// ignored on load and dropped on rewrite. The error is line-numbered.
+// ignored on load and dropped on rewrite. Key, binary and null-element errors
+// are line-numbered; the multi-document error is a whole-file property and is
+// not.
 func CheckPlainKeys(data []byte) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
@@ -579,8 +581,8 @@ func CheckPlainKeys(data []byte) error {
 	return checkPlainKeyNode(&doc)
 }
 
-// checkPlainKeyNode is the node walk behind CheckPlainKeys, for a caller that
-// already holds a parsed document.
+// checkPlainKeyNode is the key/binary/null-element node walk behind
+// CheckPlainKeys (its only caller), run after the one-document check.
 func checkPlainKeyNode(n *yaml.Node) error {
 	switch n.Kind {
 	case yaml.ScalarNode:

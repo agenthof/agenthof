@@ -143,7 +143,10 @@ func TestInsertToolResourceRefusesMergeInTools(t *testing.T) {
 
 // A grant for the same resource reachable only through an alias item or a
 // merged item is missed by the direct-key exists-check; InsertGrant must
-// refuse rather than append a duplicate it cannot see.
+// refuse rather than append a duplicate it cannot see. The alias item is the
+// reachable case; the merged item (`- {<<: *g}`) would not survive a config
+// load (ToolGrant.UnmarshalYAML rejects `<<` as an unknown grant key), so that
+// row is defence in depth on the node before any typed decode.
 func TestInsertGrantRefusesUnreadableSameResource(t *testing.T) {
 	const anchor = "name: a1\nx-g: &g {resource: drive, tools: [\"*\"], mode: read-only}\n"
 	for name, src := range map[string]string{

@@ -313,9 +313,10 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if err != nil {
 			return p, false, refuse("%v; nothing written", err)
 		}
-		// The bytes just read must pass the same key rule the loader applies,
-		// so the node the mutator edits is one whose keys read the same way
-		// through the decoder and the node view.
+		// The bytes just read must pass the same byte-level rules the loader
+		// applies (plain keys, no binary or null-element scalars, one document),
+		// so the node the mutator edits reads the same through the decoder and
+		// the node view, and no second document is dropped by the rewrite.
 		if err := config.CheckPlainKeys(raw); err != nil {
 			return p, false, refuse("%s: %v; edit the file by hand; nothing written", cur.SourceFile, err)
 		}
@@ -630,7 +631,8 @@ var noopHeldNothing = func(req grantRequest, before config.AgentDef) error {
 
 // editTookEffect asserts, on the decoded before and after states, that the
 // change the mutator claimed (ch) is what actually happened to the target. It
-// is a variable so a test can prove propose() consults it.
+// is a variable only so a test can prove propose() consults it; production
+// never reassigns it, and a test that overrides it must stay sequential.
 var editTookEffect = func(req grantRequest, ch config.GrantChange, before, after config.AgentDef) error {
 	switch ch.Kind {
 	case "model", "embedding":
