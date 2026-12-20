@@ -252,10 +252,13 @@ The governed core is real and runnable today:
   of the edited file, and writes nothing until you re-run it accepting that
   digest; a revoke narrows without a prompt. Each is authorized as its own
   control operation, so a role can be allowed to narrow without being allowed to
-  widen, and each is recorded on the control ledger. Neither installs anything:
-  the change is law only once you run `agenthof apply`. An edit that a YAML
-  anchor or merge key would spread to a second field is refused rather than
-  guessed at.
+  widen, and each is recorded on the control ledger. Locally, neither installs
+  anything: the change is law only once you run `agenthof apply`. An edit that
+  a YAML anchor or merge key would spread to a second field is refused rather
+  than guessed at. The same edits also work **over `serve`**
+  (`--server`): a client with no file access discloses the change, then commits
+  it with the disclosed digest and installed-configuration hash; a commit
+  installs, and is refused if the installed configuration moved in between.
 - **Routing a prompt to an installed agent** — `agenthof ask "…"` is an
   orchestrator that answers nothing itself: it establishes a governed run of
   its own, asks an installed classifier which of the operator's agents fits the

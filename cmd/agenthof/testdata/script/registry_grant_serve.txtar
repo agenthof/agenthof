@@ -1,0 +1,163 @@
+# registry grant / revoke over the API: the token is the actor, the installed
+# roles authorize (the editing operation AND apply, in both phases), the edit
+# is made on the INSTALLED configuration, and it is two phases. A bare
+# invocation under --server only DISCLOSES; --accept <digest> --if-installed
+# <hash> commits, and that commit installs. Every outcome is the record a
+# local grant writes, plus the way in.
+
+env AGENTHOF_OIDC_ISSUER=$OIDC_ISSUER
+env AGENTHOF_OIDC_CLIENT_ID=agenthof
+env AGENTHOF_TOKEN=$OIDC_TOKEN
+
+# bootstrap locally, then serve the same control root
+exec agenthof apply --config cfg --control-log control.jsonl --as dana@example.com --groups engineering
+stdout 'registry ok'
+exec agenthof serve --addr 127.0.0.1:0 --addr-file addr.txt --log-dir logs --artifact-dir artifacts --control-log control.jsonl &
+waitaddr addr.txt
+
+# a bare invocation discloses and changes nothing, on the server or the ledger
+installedhash control.jsonl
+env H0=$HASH
+snapshot disclosed installed control.jsonl
+exec agenthof registry grant orch --tool docs --tools read --server $SERVER
+stdout 'registry grant: proposed widening for agent "orch"'
+stdout 'tool access on "docs", tools: read, mode: read-only'
+stdout 'before: none'
+stdout 'NOTHING WAS CHANGED on http://127.0.0.1:[0-9]+\. To grant this, run again with: --accept sha256:[0-9a-f]{64} --if-installed sha256:[0-9a-f]{64}'
+stdoutvar DIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+unchanged disclosed installed control.jsonl
+! grep '"action":"grant"' control.jsonl
+
+# --accept without the installed hash is a usage error (exit 2)
+! exec agenthof registry grant orch --tool docs --tools read --server $SERVER --accept sha256:$DIGEST
+stdout '--accept with --server needs --if-installed'
+
+# the committing phase installs: the edit is the disclosed one, the record
+# carries the way in
+exec agenthof registry grant orch --tool docs --tools read --server $SERVER --accept sha256:$DIGEST --if-installed $H0
+stdout 'grant: agent "orch" updated on http://127.0.0.1:[0-9]+'
+stdout 'control head: seq=[0-9]+ sha256=[0-9a-f]{64}'
+stdout 'installed: sha256:[0-9a-f]{64}'
+grep '"action":"grant".*"outcome":"success"' control.jsonl
+grep '"accept_sha256":"[0-9a-f]{64}"' control.jsonl
+grep '"origin":{"via":"api"' control.jsonl
+installedhash control.jsonl
+env H1=$HASH
+
+# the server edited ITS installed configuration: the local copy is now stale
+! grep 'resource: docs' cfg/agents/orch.yaml
+
+# the same request again changes nothing and is not recorded
+exec agenthof registry grant orch --tool docs --tools read --server $SERVER
+stdout 'registry grant: nothing to grant for agent "orch" on http://127.0.0.1:[0-9]+; nothing changed'
+exec agenthof registry revoke orch --tool search --server $SERVER
+stdout 'registry revoke: nothing to revoke for agent "orch" on http://127.0.0.1:[0-9]+; nothing changed'
+
+# a disclosure taken now goes stale when the installed configuration moves:
+# 412, nothing installed, nothing recorded
+exec agenthof registry grant orch --model big --server $SERVER
+stdoutvar STALE 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry revoke orch --tool docs --tools read --server $SERVER
+stdoutvar RDIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+exec agenthof registry revoke orch --tool docs --tools read --server $SERVER --accept sha256:$RDIGEST --if-installed $H1
+stdout 'revoke: agent "orch" updated on'
+installedhash control.jsonl
+env H2=$HASH
+snapshot moved installed control.jsonl
+! exec agenthof registry grant orch --model big --server $SERVER --accept sha256:$STALE --if-installed $H1
+stdout 'registry grant: precondition failed: the installed configuration is now sha256:[0-9a-f]{64}; run again without --accept'
+unchanged moved installed control.jsonl
+
+# a wrong digest is a recorded refusal (consent declined), nothing installed
+snapshot declined installed control.jsonl
+! exec agenthof registry grant orch --model big --server $SERVER --accept sha256:0000000000000000000000000000000000000000000000000000000000000000 --if-installed $H2
+stdout 'registry grant: the accepted digest was declined'
+grep '"outcome":"refused".*consent_declined' control.jsonl
+unchanged -dir declined installed control.jsonl
+
+# a kill-switched agent leaves a finding in the installed configuration; an
+# edit is judged on what it introduces, so the grant still commits
+exec agenthof registry disable orch --config cfg --control-log control.jsonl --as dana@example.com --groups engineering
+stdout 'agent orch disabled'
+exec grep -rq 'enabled: false' installed
+exec agenthof registry grant orch --tool search --tools query --server $SERVER
+stdoutvar DDIGEST 'accept-digest: sha256:([0-9a-f]{64})'
+installedhash control.jsonl
+exec agenthof registry grant orch --tool search --tools query --server $SERVER --accept sha256:$DDIGEST --if-installed $HASH
+stdout 'grant: agent "orch" updated on'
+
+# install a configuration whose roles let this caller grant but not apply
+installedhash control.jsonl
+exec agenthof apply --server $SERVER --if-installed $HASH --config cfg2
+stdout 'registry ok'
+
+# a grant needs the editing operation AND apply: refused in BOTH phases and
+# recorded, so the door cannot be probed untraced
+! exec agenthof registry grant orch --tool docs --tools list --server $SERVER
+stdout 'registry grant: not authorized'
+grep '"action":"grant","agent":"orch","outcome":"refused".*"code":"not_authorized"' control.jsonl
+installedhash control.jsonl
+! exec agenthof registry grant orch --tool docs --tools list --server $SERVER --accept sha256:$DIGEST --if-installed $HASH
+stdout 'registry grant: not authorized'
+exec agenthof audit control --control-log control.jsonl
+stdout 'tools read on docs \(read-only\) granted to agent orch — dana@example.com \(oidc, via api\)'
+stdout 'tools read on docs revoked from agent orch — dana@example.com \(oidc, via api\)'
+stdout 'grant model fast -> big to agent orch refused — dana@example.com \(oidc, via api\)'
+stdout 'grant refused — dana@example.com \(oidc, via api\)'
+stdout 'disabled agent orch — dana@example.com \(oidc\)'
+# the stale-precondition 412, the disclosures and the no-ops are not recorded:
+# the local bootstrap, a config applied plus a grant/revoke event for each of
+# the three commits, the cfg2 apply, the local disable and three refusals
+stdout 'control ledger integrity: verified \(12 events\)'
+exec agenthof audit verify control --control-log control.jsonl
+stdout 'matches the last recorded install \(apply\)'
+
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+  big: {endpoint: http://localhost:4000, model: big, api_key_env: K}
+tools:
+  docs: {kind: mcp, url: https://mcp.example.internal/docs, credential_source: static_env, token_env: T, read_only_tools: [read, list]}
+  search: {kind: mcp, url: https://mcp.example.internal/search, credential_source: static_env, token_env: T, read_only_tools: [query, lookup]}
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [engineering]
+control: [apply, grant, revoke, disable]
+-- cfg2/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+  big: {endpoint: http://localhost:4000, model: big, api_key_env: K}
+tools:
+  docs: {kind: mcp, url: https://mcp.example.internal/docs, credential_source: static_env, token_env: T, read_only_tools: [read, list]}
+  search: {kind: mcp, url: https://mcp.example.internal/search, credential_source: static_env, token_env: T, read_only_tools: [query, lookup]}
+-- cfg2/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg2/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg2/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [platform-eng]
+control: [apply, grant, revoke]
+-- cfg2/roles/grantor.yaml --
+name: grantor
+workflows: [main]
+allowed_groups: [engineering]
+control: [grant]
