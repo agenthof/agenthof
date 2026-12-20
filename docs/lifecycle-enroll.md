@@ -657,14 +657,14 @@ calls are ledgered like any other ([`lifecycle.md`](lifecycle.md)).
 
 ### Over `serve`
 
-The same two verbs reach a running `agenthof serve` with an explicit
-`--server <url>` and a token (`--token` or `AGENTHOF_TOKEN`). Unlike `apply`,
-these two verbs do not read `AGENTHOF_SERVER`: with the variable exported and no
-`--server`, they edit the local working copy as always, so
-`registry revoke … && apply --if-installed …` keeps its meaning. The token is
-the caller's identity; `--config`, `--control-log`, `--as` and `--groups` are
-ignored. The edit is made to the server's **installed** configuration, not to
-any working copy.
+The same two verbs reach a running `agenthof serve` with `--server <url>` (or
+`AGENTHOF_SERVER`) and a token (`--token` or `AGENTHOF_TOKEN`) — the same way
+`apply`, `run` and `ask` select a server. When a server is targeted the token
+is the caller's identity, and `--config`, `--control-log`, `--as` and
+`--groups` are ignored; the edit is made to the server's **installed**
+configuration, not to any working copy. With no server targeted — neither the
+flag nor the variable — both verbs edit the local working copy instead, and
+installing is a separate `apply` (the native flow above).
 
 ```
   client                  serve                                   installed config     control ledger
@@ -689,7 +689,13 @@ any working copy.
   that is not the one it just computed. This holds for `revoke` too: over
   `serve`, a revoke is also disclosed first and committed second, so a bare
   `revoke --server <url>` changes nothing. (Natively, `revoke` never
-  prompts.)
+  prompts.) Because these verbs honour `AGENTHOF_SERVER` (as `apply`/`run`
+  do), a bare `revoke` with the variable exported discloses and exits `0`
+  without narrowing anything — so a scripted `registry revoke … && apply …`
+  no longer revokes. Commit the narrowing with `--accept`/`--if-installed`
+  against the server, or unset the variable for the native local flow; there
+  is no way to force a local edit while the variable is set (as with the
+  sibling commands).
 - **A commit installs.** The native verbs edit a working copy and leave
   `apply` to you. Over `serve` there is no working copy: the commit installs
   the edited configuration through the same path `apply` uses, so the
@@ -742,8 +748,8 @@ Only what ships is a guarantee.
   and `may_spawn` targets; the per-verb authorization; disclosure and
   digest-bound consent for `grant`; the in-place, validated,
   reverted-on-failure edit; the record.
-- **Today, over `serve`:** the same edits through an explicit
-  `--server <url>`, so a client reaches them without file access, as a
+- **Today, over `serve`:** the same edits through `--server <url>` (or
+  `AGENTHOF_SERVER`), so a client reaches them without file access, as a
   two-phase disclose-then-commit against the server's installed
   configuration (see "Over `serve`" above). Unlike the native commands, a
   committed edit over `serve` **installs**.

@@ -136,11 +136,11 @@ func TestGrantServerUsageErrors(t *testing.T) {
 		argv []string
 		want string
 	}{
-		{"accept without if-installed", []string{"grant", "orch", "--tool", "wiki", "--server", srv.URL, "--accept", hex}, "--accept with --server needs --if-installed"},
+		{"accept without if-installed", []string{"grant", "orch", "--tool", "wiki", "--server", srv.URL, "--accept", hex}, "--accept against a server needs --if-installed"},
 		{"bad if-installed", []string{"grant", "orch", "--tool", "wiki", "--server", srv.URL, "--accept", hex, "--if-installed", "none"}, "--if-installed"},
 		{"if-installed alone", []string{"grant", "orch", "--tool", "wiki", "--server", srv.URL, "--if-installed", hex}, "--if-installed goes with --accept"},
-		{"if-installed local", []string{"grant", "orch", "--tool", "wiki", "--if-installed", hex}, "--if-installed needs --server"},
-		{"revoke accept local", []string{"revoke", "orch", "--tool", "wiki", "--accept", hex}, "--accept needs --server"},
+		{"if-installed local", []string{"grant", "orch", "--tool", "wiki", "--if-installed", hex}, "--if-installed needs a server target"},
+		{"revoke accept local", []string{"revoke", "orch", "--tool", "wiki", "--accept", hex}, "--accept needs a server target"},
 		{"local validation first", []string{"grant", "orch", "--tool", "wiki", "--tools", "bad name", "--server", srv.URL}, "not a valid tool name"},
 		{"bad accept", []string{"grant", "orch", "--tool", "wiki", "--server", srv.URL, "--accept", "x", "--if-installed", hex}, "--accept must be sha256"},
 	}
@@ -153,7 +153,7 @@ func TestGrantServerUsageErrors(t *testing.T) {
 		})
 	}
 	t.Setenv("AGENTHOF_TOKEN", "")
-	if code, out := runGrantServer(t, "grant", "orch", "--tool", "wiki", "--server", srv.URL); code != 2 || !strings.Contains(out, "--server needs --token") {
+	if code, out := runGrantServer(t, "grant", "orch", "--tool", "wiki", "--server", srv.URL); code != 2 || !strings.Contains(out, "needs --token or AGENTHOF_TOKEN") {
 		t.Fatalf("no token: %d\n%s", code, out)
 	}
 }
@@ -438,26 +438,53 @@ func TestDescribeWireChangeSpawnWideningAdvisory(t *testing.T) {
 	}
 }
 
-// AGENTHOF_SERVER alone never reroutes grant/revoke: a bare revoke edits the
-// local working copy exactly as it does without the variable, and --server
-// still drives the door.
-func TestGrantIgnoresServerEnv(t *testing.T) {
+// AGENTHOF_SERVER reroutes grant/revoke to the serve door exactly as it does
+// apply/run/ask: with the variable exported and no --server, a bare revoke
+// targets the server (never the local working copy); without the variable it
+// edits locally as before.
+func TestGrantHonoursServerEnv(t *testing.T) {
 	hit := false
-	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit = true }))
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hit = true
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
 	t.Cleanup(dead.Close)
 	cfg, ctl := grantEnv(t, "", "")
+	ag := filepath.Join(cfg, "agents/orch.yaml")
 	t.Setenv("AGENTHOF_SERVER", dead.URL)
-	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs")
-	if code != 0 || hit {
-		t.Fatalf("exit %d, network hit=%v\n%s", code, hit, out)
+
+	// Safety: with the variable set but no token, a server is targeted, so the
+	// command fails at the token check (exit 2) BEFORE any local edit — it never
+	// dials the door and never touches the working copy.
+	beforeLog := readFile(t, ctl)
+	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs"); code != 2 || hit {
+		t.Fatalf("env set, no token: want exit 2 and no network, got exit %d hit=%v\n%s", code, hit, out)
 	}
-	if strings.Contains(readFile(t, filepath.Join(cfg, "agents/orch.yaml")), "docs") {
-		t.Fatalf("the local config was not edited:\n%s", out)
+	if !strings.Contains(readFile(t, ag), "docs") || readFile(t, ctl) != beforeLog {
+		t.Fatal("env set, no token: the local working copy or ledger was touched")
 	}
-	if strings.Contains(out, "NOTHING WAS CHANGED") {
-		t.Fatalf("rerouted to the server:\n%s", out)
+
+	// A bare revoke with the variable set and a token routes to the door (a
+	// dead server, so a non-zero exit) and leaves the local working copy and
+	// ledger untouched.
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs", "--token", "tok")
+	if !hit {
+		t.Fatalf("AGENTHOF_SERVER did not reroute to the door:\n%s", out)
 	}
-	if _, _ = runGrantServer(t, "revoke", "orch", "--tool", "docs", "--server", dead.URL, "--token", "tok"); !hit {
-		t.Fatal("--server must still reach the door")
+	if code == 0 {
+		t.Fatalf("a 503 from the door must surface as a non-zero exit:\n%s", out)
+	}
+	if !strings.Contains(readFile(t, ag), "docs") || readFile(t, ctl) != beforeLog {
+		t.Fatalf("the local working copy or ledger was edited despite the server target:\n%s", out)
+	}
+
+	// With the variable cleared, the same bare revoke edits locally again.
+	hit = false
+	t.Setenv("AGENTHOF_SERVER", "")
+	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs"); code != 0 || hit {
+		t.Fatalf("local revoke: exit %d, network hit=%v\n%s", code, hit, out)
+	}
+	if strings.Contains(readFile(t, ag), "docs") {
+		t.Fatalf("the local working copy was not edited without the variable:\n%s", out)
 	}
 }
