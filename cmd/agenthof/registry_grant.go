@@ -411,6 +411,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if set["as"] || set["groups"] {
 			_, _ = fmt.Fprintln(os.Stderr, "registry "+verb+": --as/--groups are ignored with --server; the server authenticates your --token")
 		}
+		if set["config"] || set["control-log"] {
+			_, _ = fmt.Fprintln(os.Stderr, "registry "+verb+": --config/--control-log are ignored with --server; the change is made to the server's installed configuration")
+		}
 		return grantViaServer(base, tok, req, d, *ifInstalled, out)
 	}
 	if set["if-installed"] {

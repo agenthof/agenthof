@@ -2,8 +2,8 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -11,45 +11,34 @@ import (
 	"testing"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/obs"
+	"github.com/agenthof/agenthof/internal/serve"
 )
 
-// grantDoor is an in-process stand-in for serve's grant door over a REAL
-// configHost: the same decode, the same host call, the same outcome-to-status
-// map as handlers_config.go, minus authentication (grantOps is the invoker).
+// grantDoor mounts the REAL serve handler over a real configHost (only the
+// authenticator is replaced: every request is grantOps), so the wire shape
+// gates, the If-Match reader and the outcome-to-status map are the door's own.
+// bodies records the raw request bodies.
 func grantDoor(t *testing.T, h *configHost) (*httptest.Server, *[]string) {
 	t.Helper()
+	logger := obs.New(io.Discard, slog.LevelDebug, obs.FormatText)
+	srv, err := serve.New(serve.Config{
+		Auth: staticAuth{grantOps}, Host: &runHost{controlLog: h.controlLog, logger: logger},
+		Config: h, LogDir: t.TempDir(), ControlLog: h.controlLog,
+		MaxConcurrentRuns: 1, ServerHost: "127.0.0.1:0", Logger: logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var bodies []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		verb := strings.TrimPrefix(r.URL.Path, "/v1/config/")
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		bodies = append(bodies, string(raw))
-		var gb struct {
-			apiclient.GrantRequest
-			Accept string `json:"accept"`
-		}
-		if err := json.Unmarshal(raw, &gb); err != nil {
-			http.Error(w, "bad", 400)
-			return
-		}
-		res := h.Grant(grantOps, verb, gb.GrantRequest, gb.Accept, r.Header.Get("If-Match"), apiVia())
-		code := http.StatusOK
-		switch res.Outcome {
-		case apiclient.GrantPreconditionFailed:
-			code = 412
-		case apiclient.GrantBusy:
-			code = 409
-		case apiclient.GrantRefused:
-			code = 422
-		case apiclient.GrantBadRequest:
-			code = 400
-		case apiclient.GrantError, apiclient.GrantInstalledNotRecorded:
-			code = 500
-		}
-		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(res)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		srv.Handler().ServeHTTP(w, r)
 	}))
-	t.Cleanup(srv.Close)
-	return srv, &bodies
+	t.Cleanup(hs.Close)
+	return hs, &bodies
 }
 
 func runGrantServer(t *testing.T, argv ...string) (int, string) {
@@ -75,7 +64,7 @@ func TestGrantServerDiscloseThenCommit(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("disclose: %d\n%s", code, out)
 	}
-	for _, want := range []string{`registry grant: proposed widening for agent "orch"`, `change widened: tool access on "wiki"`, "tools: find", "mode: read-only", "nothing changed. To grant this, run again with: --accept sha256:"} {
+	for _, want := range []string{`registry grant: proposed widening for agent "orch"`, `change widened: tool access on "wiki"`, "tools: find", "mode: read-only", "NOTHING WAS CHANGED on ", "To grant this, run again with: --accept sha256:"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in\n%s", want, out)
 		}
@@ -188,7 +177,7 @@ func TestGrantServerRendersAnswers(t *testing.T) {
 		{"error", 500, `{"outcome":"error","message":"store unusable"}`, 1, []string{"store unusable"}, nil},
 		{"hostile message cleaned", 403, "{\"outcome\":\"refused\",\"reason\":\"not_authorized\",\"message\":\"bad\\u001b[31mred\\u0007\"}", 1, []string{"note: bad"}, []string{"\x1b", "\a"}},
 		{"installed not recorded", 500, `{"outcome":"installed_not_recorded","message":"control event could not be recorded","config_hash":"` + hex + `","head":{"hash":"hh","count":4}}`, exitGrantNotRecorded,
-			[]string{"installed; grant NOT recorded in the ledger", "installed: " + hex, "control head: seq=4 sha256=hh"}, nil},
+			[]string{"installed on ", "grant NOT recorded in the ledger", "installed: " + hex, "control head: seq=4 sha256=hh"}, nil},
 		{"hostile installed body on 500", 500, `{"outcome":"installed","config_hash":"` + hex + `"}`, 1, nil, []string{"installed: sha256"}},
 	}
 	for _, c := range cases {
@@ -226,5 +215,212 @@ func TestGrantServerTransportAndUnauthorized(t *testing.T) {
 	}
 	if code, _ := runGrantServer(t, "grant", "orch", "--tool", "wiki", "--server", "http://127.0.0.1:1"); code != 1 {
 		t.Fatalf("transport: %d", code)
+	}
+}
+
+// Every kind goes through the real door, disclose then commit (and a model
+// revoke), so the per-kind stray-field gate and rendering are exercised.
+func TestGrantServerRoundTripPerKind(t *testing.T) {
+	y := "name: orch\nendpoint: http://localhost:9\nmodel: fast\nembedding_model: fast\nexec: {runtime: refexec, url: unix:///tmp/x.sock, timeout: 5m, allow: [{exe: git, args_prefix: [status]}]}\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+	cases := []struct {
+		name string
+		verb string
+		argv []string
+		want []string
+	}{
+		{"exec grant", "grant", []string{"--exec", "git", "--exec-arg", "log"}, []string{`"git" with arguments beginning ["log"]`, "this lets the agent have its declared exec runtime"}},
+		{"embedding grant", "grant", []string{"--embedding", "slow"}, []string{`embedding model -> "slow"`}},
+		{"model revoke", "revoke", []string{"--model"}, []string{"change: model model"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h, ctl, _ := grantHost(t, "", y)
+			srv, _ := grantDoor(t, h)
+			t.Setenv("AGENTHOF_TOKEN", "tok")
+			before := installedAgentFile(t, ctl, "orch")
+			args := append([]string{c.verb, "orch"}, c.argv...)
+			code, out := runGrantServer(t, append(args, "--server", srv.URL)...)
+			if code != 0 {
+				t.Fatalf("disclose %d\n%s", code, out)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(out, w) {
+					t.Fatalf("missing %q in\n%s", w, out)
+				}
+			}
+			if installedAgentFile(t, ctl, "orch") != before {
+				t.Fatal("disclose changed the installed agent")
+			}
+			dm, im := digestRE.FindStringSubmatch(out), installedRE.FindStringSubmatch(out)
+			code, out = runGrantServer(t, append(args, "--server", srv.URL, "--accept", dm[1], "--if-installed", im[1])...)
+			if code != 0 || installedAgentFile(t, ctl, "orch") == before {
+				t.Fatalf("commit %d\n%s", code, out)
+			}
+		})
+	}
+}
+
+// Refusals through the real door: 422 (the edit would not validate) and 403
+// (no grant op), each by code.
+func TestGrantServerRealDoorRefusals(t *testing.T) {
+	h, _, _ := grantHost(t, "", "")
+	srv, _ := grantDoor(t, h)
+	t.Setenv("AGENTHOF_TOKEN", "tok")
+	// may_spawn needs gateway spawn caps this fixture does not set: a 422.
+	code, out := runGrantServer(t, "grant", "orch", "--may-spawn", "admin/main", "--server", srv.URL)
+	if code != 1 || !strings.Contains(out, "refused (candidate-invalid)") {
+		t.Fatalf("422: %d\n%s", code, out)
+	}
+	h2, _, _ := grantHost(t, "control: [apply]", "")
+	srv2, _ := grantDoor(t, h2)
+	t.Setenv("AGENTHOF_TOKEN", "tok")
+	code, out = runGrantServer(t, "grant", "orch", "--model", "slow", "--server", srv2.URL)
+	if code != 1 || !strings.Contains(out, "not authorized") {
+		t.Fatalf("403: %d\n%s", code, out)
+	}
+}
+
+// The exec entry is rendered quoted and whole: no truncation, no unquoted
+// join, and an empty args list says "any arguments".
+func TestDescribeWireChangeExec(t *testing.T) {
+	long := strings.Repeat("x", 600)
+	res := apiclient.GrantResult{
+		Change: &apiclient.GrantChange{Verb: "grant", Kind: "exec", Target: "sh\x1b", Args: []string{"-c", "rm -rf /", long}, Effect: "added"},
+		Before: "    \"git\" with any arguments\n", After: "    \"git\" with any arguments\n    \"sh\" with any arguments\n",
+	}
+	out := describeWireChange("grant", res)
+	if !strings.Contains(out, `["-c" "rm -rf /" "`+long+`"]`) || strings.Contains(out, "\x1b") {
+		t.Fatalf("%s", out)
+	}
+	if !strings.Contains(out, "before: \"git\" with any arguments\n") || !strings.Contains(out, "after: \n    \"git\"") || !strings.Contains(out, "\"sh\" with any arguments") {
+		t.Fatalf("multi-line lists collapsed:\n%s", out)
+	}
+	res.Change.Args = nil
+	if out := describeWireChange("grant", res); !strings.Contains(out, "with any arguments") {
+		t.Fatalf("%s", out)
+	}
+	if out := describeWireChange("revoke", res); strings.Contains(out, "this lets the agent") {
+		t.Fatalf("revoke carries the widening warning:\n%s", out)
+	}
+}
+
+// A phase/outcome mismatch is never a clean exit, and a disclosure whose
+// digest or hash is not exactly a digest or hash is refused before it can be
+// pasted.
+func TestGrantServerPhaseMismatchAndPasteSafety(t *testing.T) {
+	hex := "sha256:" + strings.Repeat("a", 64)
+	disc := `{"outcome":"disclosure","digest":"` + hex + `","installed_hash":"` + hex + `","change":{"verb":"grant","kind":"model","agent":"orch","target":"m"}}`
+	cases := []struct {
+		name   string
+		args   []string
+		body   string
+		code   int
+		want   string
+		wantNo string
+	}{
+		{"commit gets disclosure", []string{"--accept", hex, "--if-installed", hex}, disc, 1, "unexpected answer", "NOTHING WAS CHANGED"},
+		{"commit gets empty 200", []string{"--accept", hex, "--if-installed", hex}, `{}`, 1, "re-run without --accept", ""},
+		{"dry run gets installed", nil, `{"outcome":"installed","config_hash":"` + hex + `"}`, 1, "unexpected answer", "installed:"},
+		{"dry run gets not recorded", nil, `{"outcome":"installed_not_recorded"}`, 1, "", ""},
+		{"digest with shell", nil, `{"outcome":"disclosure","digest":"sha256:ab; curl x|sh","installed_hash":"` + hex + `"}`, 1, "unexpected answer", "curl"},
+		{"hash with shell", nil, `{"outcome":"disclosure","digest":"` + hex + `","installed_hash":"$(id)"}`, 1, "unexpected answer", "$(id)"},
+		{"empty digest", nil, `{"outcome":"disclosure","installed_hash":"` + hex + `"}`, 1, "unexpected answer", ""},
+		{"empty 500 message", nil, ``, 1, "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status := 200
+			if c.name == "empty 500 message" || c.name == "dry run gets not recorded" {
+				status = 500
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(c.body))
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("AGENTHOF_TOKEN", "tok")
+			code, out := runGrantServer(t, append([]string{"grant", "orch", "--model", "m", "--server", srv.URL}, c.args...)...)
+			if code != c.code || !strings.Contains(out, c.want) || (c.wantNo != "" && strings.Contains(out, c.wantNo)) {
+				t.Fatalf("%d\n%s", code, out)
+			}
+		})
+	}
+	// A parsed 500 with no message still says something.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		_, _ = w.Write([]byte(`{"outcome":"error"}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AGENTHOF_TOKEN", "tok")
+	if code, out := runGrantServer(t, "grant", "orch", "--model", "m", "--server", srv.URL); code != 1 || !strings.Contains(out, "the server answered 500") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	// An unparseable 500 on a commit says the change may be installed.
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		_, _ = w.Write([]byte(`boom`))
+	}))
+	t.Cleanup(bad.Close)
+	if code, out := runGrantServer(t, "grant", "orch", "--model", "m", "--server", bad.URL, "--accept", hex, "--if-installed", hex); code != 1 || !strings.Contains(out, "may have been installed") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+}
+
+// Installed but unsigned is not a clean success, as for apply --server; and a
+// validation refusal prints its first error once.
+func TestGrantServerUnsignedAndValidationOnce(t *testing.T) {
+	hex := "sha256:" + strings.Repeat("a", 64)
+	run := func(status int, body string, extra ...string) (int, string) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+		t.Cleanup(srv.Close)
+		t.Setenv("AGENTHOF_TOKEN", "tok")
+		return runGrantServer(t, append([]string{"grant", "orch", "--model", "m", "--server", srv.URL}, extra...)...)
+	}
+	code, out := run(200, `{"outcome":"installed","config_hash":"`+hex+`","message":"`+msgInstalledNotSigned+`"}`, "--accept", hex, "--if-installed", hex)
+	if code != 1 || !strings.Contains(out, "config sign") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+	code, out = run(422, `{"outcome":"refused","reason":"validation_failed","message":"bad thing","errors":["bad thing","other"]}`)
+	if code != 1 || strings.Count(out, "bad thing") != 1 || !strings.Contains(out, "other") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+}
+
+// No server-supplied field may put a control byte on stdout.
+func TestGrantServerNoControlBytesInAnyField(t *testing.T) {
+	hex := "sha256:" + strings.Repeat("a", 64)
+	e := "\u001b[31mX\u0007"
+	bodies := map[string]string{
+		"disclosure": `{"outcome":"disclosure","digest":"` + hex + `","installed_hash":"` + hex + `","message":"` + e + `","before":"` + e + `\n` + e + `","after":"` + e + `",` +
+			`"change":{"verb":"grant","kind":"tool","agent":"` + e + `","target":"` + e + `","tools":["` + e + `"],"mode":"` + e + `","args":["` + e + `"],"effect":"` + e + `"}}`,
+		"exec":      `{"outcome":"disclosure","digest":"` + hex + `","installed_hash":"` + hex + `","change":{"kind":"exec","target":"` + e + `","args":["` + e + `"],"effect":"` + e + `"}}`,
+		"installed": `{"outcome":"installed","config_hash":"` + e + `","message":"` + e + `","head":{"hash":"` + e + `","count":1},"change":{"kind":"spawn","target":"` + e + `","effect":"` + e + `"}}`,
+		"refused":   `{"outcome":"refused","reason":"` + e + `","message":"` + e + `","errors":["` + e + `"],"head":{"hash":"` + e + `","count":1}}`,
+		"412":       `{"outcome":"precondition_failed","current_hash":"` + e + `"}`,
+		"inr":       `{"outcome":"installed_not_recorded","config_hash":"` + e + `","message":"` + e + `","head":{"hash":"` + e + `","count":1}}`,
+		"unknown":   `{"outcome":"` + e + `"}`,
+		"bad":       `{"outcome":"bad_request","message":"` + e + `"}`,
+	}
+	status := map[string]int{"disclosure": 200, "exec": 200, "installed": 200, "refused": 422, "412": 412, "inr": 500, "unknown": 200, "bad": 400}
+	for name, body := range bodies {
+		for _, commit := range []bool{false, true} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status[name])
+				_, _ = w.Write([]byte(body))
+			}))
+			t.Setenv("AGENTHOF_TOKEN", "tok")
+			args := []string{"grant", "orch", "--tool", "wiki", "--server", srv.URL}
+			if commit {
+				args = append(args, "--accept", hex, "--if-installed", hex)
+			}
+			_, out := runGrantServer(t, args...)
+			srv.Close()
+			if strings.ContainsAny(out, "\x1b\a") {
+				t.Fatalf("%s commit=%v leaked a control byte: %q", name, commit, out)
+			}
+		}
 	}
 }

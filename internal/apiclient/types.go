@@ -357,9 +357,11 @@ type GrantRequest struct {
 	SpawnWorkflow string   `json:"spawn_workflow,omitempty"`
 }
 
-// Grant outcomes: the discriminator of GrantResult. The first four are the
-// server's own words; the rest are derived by the client from the HTTP status
-// when the body does not carry them (a 412 or 409 body may be empty).
+// Grant outcomes: the discriminator of GrantResult. The server names them in
+// the body; the client fills one in from the HTTP status when the body does not
+// carry it (a 412 or 409 body may be empty), and a non-200 status always wins
+// over the body, with the one exception of a 500 body that says
+// installed_not_recorded.
 const (
 	GrantDisclosure         = "disclosure"          // dry run: what would change
 	GrantNoop               = "noop"                // nothing to change
@@ -368,8 +370,8 @@ const (
 	GrantPreconditionFailed = "precondition_failed" // 412: the installed hash moved
 	GrantBusy               = "busy"                // 409: another change in flight
 	GrantBadRequest         = "bad_request"         // 400: malformed
-	// Server-side outcomes the host reports and the door maps to a 5xx; the
-	// client never derives them from a status.
+	// Server-side outcomes the host reports and the door maps to a 5xx. A 500
+	// is read as error unless its body says installed_not_recorded.
 	GrantError                = "error"                  // 500: nothing was changed; the host logged the cause
 	GrantInstalledNotRecorded = "installed_not_recorded" // 500: installed, but the grant/revoke event is NOT on record
 )

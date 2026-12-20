@@ -127,7 +127,7 @@ func TestGrantClient(t *testing.T) {
 		t.Fatalf("empty 500: %v", err)
 	}
 
-	// I4: only a 500 whose body is exactly installed_not_recorded keeps the
+	// Only a 500 whose body is exactly installed_not_recorded keeps the
 	// hash and head of the install that stands.
 	status, respBody = 500, `{"outcome":"installed_not_recorded","message":"control event could not be recorded","config_hash":"sha256:ef","head":{"hash":"h","count":9}}`
 	inr, err := c.Grant(ctx, "grant", req, "sha256:ab", "sha256:cd")

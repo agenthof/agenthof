@@ -207,10 +207,13 @@ func (c *Client) Apply(ctx context.Context, req ApplyRequest, pre Precondition) 
 // phases. With accept and ifMatch both empty it is a dry-run disclose. To
 // commit, pass the disclosed digest as accept and the disclosed installed
 // hash as ifMatch; the server refuses a commit whose digest or hash moved.
-// Every governed answer — 200, 400, 403, 409, 412, 422 — decodes into a
+// Every governed answer — 200, 400, 403, 409, 412, 422, and a 500 with a JSON body — decodes into a
 // GrantResult whose Outcome tells them apart (412 and 409 are distinct: the
 // first means the installed config moved, the second that the server is
-// busy); 401 is ErrUnauthorized and anything else is a StatusError.
+// busy). A 500 is GrantError, except a body that says exactly
+// installed_not_recorded, which keeps its hash and head; an empty or
+// unparseable 500 is a StatusError. 401 is ErrUnauthorized and any other
+// status is a StatusError.
 func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accept, ifMatch string) (GrantResult, error) {
 	if verb != "grant" && verb != "revoke" {
 		return GrantResult{}, fmt.Errorf("server: unknown verb %q", verb)
