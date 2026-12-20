@@ -110,6 +110,9 @@ func msgRevokeModelNeedsClear(kind, agent string) string {
 // one kind is requested.
 func validateGrantRequest(req grantRequest) (grantRequest, string) {
 	verb, agent := req.verb, req.agent
+	if verb != "grant" && verb != "revoke" {
+		return req, fmt.Sprintf("the verb must be grant or revoke, not %q", origin.Clean(verb))
+	}
 	usageLine := grantUsageLine(verb)
 	switch req.kind {
 	case "tool":
@@ -395,7 +398,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			}
 			return grantProposal{}, false, refuse("the configuration in %s does not load; fix it before editing", *cfgDir)
 		}
-		return renderGrantOutcome(out, *cfgDir, verb, req, proposeEdit(req, workCfg, instCfg, readAgentFile))
+		return renderGrantOutcome(out, *cfgDir, verb, proposeEdit(req, workCfg, instCfg, readAgentFile))
 	}
 	p, noop, code := decide()
 	if code != 0 {
@@ -892,6 +895,7 @@ const (
 	reasonNoEffect         grantReasonCode = "edit-no-effect"
 	reasonInvalidGrant     grantReasonCode = "invalid-grant"
 	reasonCandidateInvalid grantReasonCode = "candidate-invalid"
+	reasonBadVerb          grantReasonCode = "bad-verb"
 )
 
 // grantReason is why an edit was refused. It carries data only: no path, no
@@ -940,6 +944,11 @@ type grantOutcome struct {
 func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
 	verb, agent := req.verb, req.agent
+	// Fail closed: only the two known verbs have a direction; any other value
+	// must never fall through to the revoke side.
+	if verb != "grant" && verb != "revoke" {
+		return refuse(grantReason{code: reasonBadVerb})
+	}
 	idx := slices.IndexFunc(workCfg.Agents, func(a config.AgentDef) bool { return a.Name == agent })
 	if idx < 0 {
 		return refuse(grantReason{code: reasonUnknownAgent, agent: agent})
@@ -1089,9 +1098,8 @@ func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile
 // renderGrantOutcome turns a proposeEdit outcome into what the terminal needs:
 // a refusal is printed exactly as the CLI always has and yields its exit code;
 // a no-op yields noop (the caller reports it); a disclosure yields the proposal
-// to disclose or write. It is the only place that knows the configuration
-// directory and the CLI suffixes.
-func renderGrantOutcome(out io.Writer, cfgDir, verb string, _ grantRequest, o grantOutcome) (p grantProposal, noop bool, code int) {
+// to disclose or write. It maps an outcome to terminal output and an exit code.
+func renderGrantOutcome(out io.Writer, cfgDir, verb string, o grantOutcome) (p grantProposal, noop bool, code int) {
 	switch o.kind {
 	case outcomeRefusal:
 		return p, false, renderGrantRefusal(out, verb, cfgDir, o.reason)
@@ -1142,6 +1150,8 @@ func renderGrantRefusal(out io.Writer, verb, cfgDir string, r grantReason) int {
 		return refuse("model %q is not defined in the installed configuration; nothing written", origin.Clean(r.model))
 	case reasonUnknownKind:
 		return refuse("internal error: unknown change kind %q; nothing written", r.kind)
+	case reasonBadVerb:
+		return refuse("internal error: unknown verb; nothing written")
 	case reasonReadFile, reasonMutator, reasonEncode, reasonInvalidGrant:
 		return refuse("%s; nothing written", r.errText)
 	case reasonNoopCrossCheck:

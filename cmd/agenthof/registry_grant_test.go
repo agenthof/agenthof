@@ -1466,6 +1466,11 @@ func TestValidateGrantRequest(t *testing.T) {
 			wantMsg: "--may-spawn: role/workflow has a non-printable character",
 		},
 		{
+			name:    "empty verb",
+			req:     grantRequest{agent: "a", kind: "model", model: "fast"},
+			wantMsg: `the verb must be grant or revoke, not ""`,
+		},
+		{
 			name: "grant model ok",
 			req:  grantRequest{verb: "grant", agent: "a", kind: "model", model: "fast"},
 			want: grantRequest{verb: "grant", agent: "a", kind: "model", model: "fast"},

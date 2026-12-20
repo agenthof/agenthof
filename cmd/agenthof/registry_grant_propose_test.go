@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/agenthof/agenthof/internal/config"
@@ -67,19 +69,17 @@ func TestProposeEdit(t *testing.T) {
 
 	refusals := []struct {
 		name string
-		verb string
 		req  grantRequest
 		read func(string) ([]byte, error)
-		inst func(*config.Config)
 		want grantReasonCode
 	}{
-		{name: "unknown agent", verb: "grant", req: grantRequest{verb: "grant", agent: "nope", kind: "tool", resource: "wiki"}, want: reasonUnknownAgent},
-		{name: "read error", verb: "grant", req: toolReq("grant", "wiki"), read: func(string) ([]byte, error) { return nil, errors.New("boom") }, want: reasonReadFile},
-		{name: "direction", verb: "revoke", req: grantRequest{verb: "revoke", agent: "orch", kind: "model", model: "slow"}, want: reasonWrongDirection},
-		{name: "undefined model", verb: "grant", req: grantRequest{verb: "grant", agent: "orch", kind: "model", model: "ghost"}, want: reasonModelUndefined},
-		{name: "unknown kind", verb: "grant", req: grantRequest{verb: "grant", agent: "orch", kind: "bogus"}, want: reasonUnknownKind},
-		{name: "plain keys", verb: "grant", req: toolReq("grant", "wiki"), read: func(string) ([]byte, error) { return []byte("name: [\n"), nil }, want: reasonPlainKeys},
-		{name: "yaml parse", verb: "grant", req: toolReq("grant", "wiki"), read: func(string) ([]byte, error) { return []byte("name: [a]\n"), nil }, want: reasonYAMLParse},
+		{name: "unknown agent", req: grantRequest{verb: "grant", agent: "nope", kind: "tool", resource: "wiki"}, want: reasonUnknownAgent},
+		{name: "read error", req: toolReq("grant", "wiki"), read: func(string) ([]byte, error) { return nil, errors.New("boom") }, want: reasonReadFile},
+		{name: "direction", req: grantRequest{verb: "revoke", agent: "orch", kind: "model", model: "slow"}, want: reasonWrongDirection},
+		{name: "undefined model", req: grantRequest{verb: "grant", agent: "orch", kind: "model", model: "ghost"}, want: reasonModelUndefined},
+		{name: "unknown kind", req: grantRequest{verb: "grant", agent: "orch", kind: "bogus"}, want: reasonUnknownKind},
+		{name: "plain keys", req: toolReq("grant", "wiki"), read: func(string) ([]byte, error) { return []byte("name: [\n"), nil }, want: reasonPlainKeys},
+		{name: "yaml parse", req: toolReq("grant", "wiki"), read: func(string) ([]byte, error) { return []byte("name: [a]\n"), nil }, want: reasonYAMLParse},
 	}
 	for _, tc := range refusals {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,6 +103,36 @@ func TestProposeEdit(t *testing.T) {
 			}
 		})
 	}
+
+	for _, verb := range []string{"", "bogus", "GRANT"} {
+		t.Run("bad verb "+verb, func(t *testing.T) {
+			work, inst, read := proposeFixture(t, base)
+			o := proposeEdit(toolReq(verb, "wiki"), work, inst, read)
+			if o.kind != outcomeRefusal || o.reason.code != reasonBadVerb {
+				t.Fatalf("kind %v reason %+v, want refusal %s", o.kind, o.reason, reasonBadVerb)
+			}
+			var buf bytes.Buffer
+			if code := renderGrantRefusal(&buf, "grant", "/cfg", o.reason); code != 1 || strings.Contains(buf.String(), "/cfg") {
+				t.Fatalf("code %d, output %q", code, buf.String())
+			}
+		})
+	}
+
+	t.Run("zero outcome is refused", func(t *testing.T) {
+		var buf bytes.Buffer
+		_, noop, code := renderGrantOutcome(&buf, "/cfg", "grant", grantOutcome{})
+		if code != 1 || noop {
+			t.Fatalf("code %d noop %v, want 1/false", code, noop)
+		}
+	})
+
+	t.Run("unknown reason code is refused", func(t *testing.T) {
+		var buf bytes.Buffer
+		_, noop, code := renderGrantOutcome(&buf, "/cfg", "grant", grantOutcome{kind: outcomeRefusal, reason: grantReason{code: "made-up"}})
+		if code != 1 || noop || !strings.Contains(buf.String(), "unknown refusal") {
+			t.Fatalf("code %d noop %v out %q", code, noop, buf.String())
+		}
+	})
 
 	t.Run("grant only widens", func(t *testing.T) {
 		work, inst, read := proposeFixture(t, "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n")
