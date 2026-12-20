@@ -191,7 +191,7 @@ func printGrantResult(out io.Writer, verb, base string, req grantRequest, commit
 				p("%s\n", e)
 			}
 		}
-		head()
+		// The client surfaces no ledger head on a refusal (it drops it on every non-200).
 		return 1
 	case apiclient.GrantPreconditionFailed:
 		if res.CurrentHash == "" {

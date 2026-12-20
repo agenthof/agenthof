@@ -46,6 +46,8 @@ env H1=$HASH
 
 # the server edited ITS installed configuration: the local copy is now stale
 ! grep 'resource: docs' cfg/agents/orch.yaml
+installedpath control.jsonl
+grep 'resource: docs' $SNAP/agents/orch.yaml
 
 # the same request again changes nothing and is not recorded
 exec agenthof registry grant orch --tool docs --tools read --server $SERVER
@@ -79,12 +81,16 @@ unchanged -dir declined installed control.jsonl
 # edit is judged on what it introduces, so the grant still commits
 exec agenthof registry disable orch --config cfg --control-log control.jsonl --as dana@example.com --groups engineering
 stdout 'agent orch disabled'
-exec grep -rq 'enabled: false' installed
+installedpath control.jsonl
+grep 'enabled: false' $SNAP/agents/orch.yaml
 exec agenthof registry grant orch --tool search --tools query --server $SERVER
 stdoutvar DDIGEST 'accept-digest: sha256:([0-9a-f]{64})'
 installedhash control.jsonl
 exec agenthof registry grant orch --tool search --tools query --server $SERVER --accept sha256:$DDIGEST --if-installed $HASH
 stdout 'grant: agent "orch" updated on'
+installedpath control.jsonl
+grep 'enabled: false' $SNAP/agents/orch.yaml
+grep 'resource: search' $SNAP/agents/orch.yaml
 
 # install a configuration whose roles let this caller grant but not apply
 installedhash control.jsonl
@@ -104,6 +110,7 @@ stdout 'tools read on docs \(read-only\) granted to agent orch — dana@example.
 stdout 'tools read on docs revoked from agent orch — dana@example.com \(oidc, via api\)'
 stdout 'grant model fast -> big to agent orch refused — dana@example.com \(oidc, via api\)'
 stdout 'grant refused — dana@example.com \(oidc, via api\)'
+grep -count=2 '"action":"grant","agent":"orch","outcome":"refused".*"code":"not_authorized"' control.jsonl
 stdout 'disabled agent orch — dana@example.com \(oidc\)'
 # the stale-precondition 412, the disclosures and the no-ops are not recorded:
 # the local bootstrap, a config applied plus a grant/revoke event for each of
