@@ -408,7 +408,7 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	if res.Kind != applyInstalled {
 		return res
 	}
-	// 11b. The companion event, in the same lock, directly after the install.
+	// 11b. The companion event, in the same lock, after the install.
 	if c := req.Companion; c != nil {
 		head, err := applyCompanionAppend(req.ControlLog, *c)
 		if err != nil {
@@ -435,13 +435,11 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 // not file, so a finding that merely moved files is still the same finding.
 func findingKey(e registry.ValidationError) [3]string { return [3]string{e.Code, e.Entity, e.Msg} }
 
-// neverTolerated are the compliance-floor finding codes (Article IV): a
-// candidate that violates one is rejected even if the baseline did too.
-var neverTolerated = map[string]bool{
-	"no-apply-floor":      true,
-	"public-control-role": true,
-	"no-access-floor":     true,
-}
+// tolerableCodes is the allow-list of baseline findings an edit may inherit:
+// only the kill switch's disabled-agent-ref. Every other finding — each
+// compliance floor and anything added later — is never tolerated, even when
+// the baseline carries it, so a floor can never be waived by omission.
+var tolerableCodes = map[string]bool{"disabled-agent-ref": true}
 
 // introducedFindings returns the candidate findings absent from the installed
 // baseline's own findings (same Build + apply-floor validation). A baseline
@@ -459,7 +457,7 @@ func introducedFindings(candidate []registry.ValidationError, store, installedHa
 	}
 	var out []registry.ValidationError
 	for _, e := range candidate {
-		if !known[findingKey(e)] || neverTolerated[e.Code] {
+		if !known[findingKey(e)] || !tolerableCodes[e.Code] {
 			out = append(out, e)
 		}
 	}

@@ -15,6 +15,7 @@ func TestValidateCompanion(t *testing.T) {
 		"apply":        {Action: "apply", Outcome: "success", ConfigHash: "sha256:x"},
 		"not widening": {Action: "grant", Outcome: "success", Grant: &GrantChange{Kind: "model", To: "fast", AcceptSHA256: strings.Repeat("a", 64)}},
 		"no reason":    {Action: "revoke", Outcome: "refused"},
+		"refused":      {Action: "grant", Outcome: "refused", Reason: &Reason{Code: CodeNotAuthorized, Message: "x"}},
 	} {
 		if ValidateCompanion(e) == nil {
 			t.Errorf("%s: want error", name)

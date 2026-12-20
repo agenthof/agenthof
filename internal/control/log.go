@@ -466,7 +466,7 @@ func checkShape(e Event) error {
 
 // ValidateCompanion reports whether e is a grant or revoke record Append
 // would accept, so a caller that appends it after another action can refuse
-// BEFORE doing that action. Any other action is refused: a companion must
+// BEFORE doing that action. It must be a success record. Any other action is refused: a companion must
 // never be able to write an installing record.
 func ValidateCompanion(e *Event) error {
 	if e == nil {
@@ -474,6 +474,9 @@ func ValidateCompanion(e *Event) error {
 	}
 	if e.Action != "grant" && e.Action != "revoke" {
 		return fmt.Errorf("control: a companion must be a grant or revoke record, not %q", e.Action)
+	}
+	if e.Outcome != "success" {
+		return fmt.Errorf("control: a companion records a committed change; outcome must be success, not %q", e.Outcome)
 	}
 	return checkShape(*e)
 }
