@@ -245,6 +245,53 @@ func grantWireProblem(req apiclient.GrantRequest) string {
 	return ""
 }
 
+// grantBodyKeys is the exact-case set of top-level keys the wire body may
+// carry.
+var grantBodyKeys = map[string]bool{
+	"kind": true, "agent": true, "resource": true, "tools": true, "mode": true,
+	"model": true, "exec_exe": true, "exec_args": true, "spawn_role": true,
+	"spawn_workflow": true, "accept": true,
+}
+
+// grantBodyShape is the pre-pass over the raw body, run before any decode
+// into a struct: it must be ONE top-level JSON object, with no duplicate key,
+// no key in a different case (encoding/json would case-fold it onto a field
+// and keep the last of any duplicates: a parser differential), no unknown
+// key, and nothing after the closing brace.
+func grantBodyShape(body []byte) string {
+	const bad = "malformed request body"
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return "request body must be a JSON object"
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return bad
+		}
+		key, _ := t.(string)
+		if !grantBodyKeys[key] {
+			return "unknown or mis-cased field in request body"
+		}
+		if seen[key] {
+			return "duplicate field in request body: " + key
+		}
+		seen[key] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return bad
+		}
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return bad
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "request body has data after the JSON object"
+	}
+	return ""
+}
+
 // grantIfMatch reads the optional If-Match baseline: absent is "" (a dry run,
 // or a commit the host will refuse as half-specified); present must be one
 // sha256:<hex> value, optionally quoted, lowercase hex.
@@ -295,9 +342,13 @@ func (s *Server) grantConfig(verb string) authedHandler {
 			apiclient.GrantRequest
 			Accept string `json:"accept,omitempty"`
 		}
+		if problem := grantBodyShape(body); problem != "" {
+			http.Error(w, problem, http.StatusBadRequest)
+			return
+		}
 		dec := json.NewDecoder(bytes.NewReader(body))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&gb); err != nil || dec.More() {
+		if err := dec.Decode(&gb); err != nil {
 			http.Error(w, "malformed request body", http.StatusBadRequest)
 			return
 		}
@@ -353,7 +404,7 @@ func (s *Server) answerGrant(w http.ResponseWriter, inv identity.Invoker, verb s
 		if res.ConfigHash != "" {
 			w.Header().Set("ETag", `"`+res.ConfigHash+`"`)
 		}
-		res.Message = apiclient.ReasonNotRecorded
+		res = apiclient.GrantResult{Outcome: apiclient.GrantInstalledNotRecorded, Message: apiclient.ReasonNotRecorded, ConfigHash: res.ConfigHash, Head: res.Head}
 	case apiclient.GrantError:
 		// The host's text can name store paths; only its fixed reason codes
 		// pass through, anything else is the generic one.

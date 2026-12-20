@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -64,24 +65,32 @@ func TestGrantStatusMatrix(t *testing.T) {
 		{"500 unknown outcome", apiclient.GrantResult{Outcome: "weird"}, 500, "", "", apiclient.GrantError},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
-			ts.config.grant = c.res
-			resp, body := ts.postGrant(t, "grant", goodToken, []byte(toolBody), nil)
-			if resp.StatusCode != c.code || resp.Header.Get("ETag") != c.etag || resp.Header.Get("Retry-After") != c.retry {
-				t.Fatalf("%d etag %q retry %q: %s", resp.StatusCode, resp.Header.Get("ETag"), resp.Header.Get("Retry-After"), body)
-			}
-			got := decode[apiclient.GrantResult](t, body)
-			if got.Outcome != c.outcome {
-				t.Fatalf("outcome %q: %s", got.Outcome, body)
-			}
-			if strings.Contains(string(body), "/secret/path") {
-				t.Fatalf("internal text leaked: %s", body)
-			}
-			if c.name == "500 not recorded" && (got.ConfigHash != otherHash || got.Head == nil || got.Head.Count != 3) {
-				t.Fatalf("hash/head lost: %s", body)
-			}
-		})
+		for _, verb := range []string{"grant", "revoke"} {
+			t.Run(verb+"/"+c.name, func(t *testing.T) {
+				ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
+				ts.config.grant = c.res
+				resp, body := ts.postGrant(t, verb, goodToken, []byte(toolBody), nil)
+				if resp.StatusCode != c.code || resp.Header.Get("ETag") != c.etag || resp.Header.Get("Retry-After") != c.retry {
+					t.Fatalf("%d etag %q retry %q: %s", resp.StatusCode, resp.Header.Get("ETag"), resp.Header.Get("Retry-After"), body)
+				}
+				got := decode[apiclient.GrantResult](t, body)
+				if got.Outcome != c.outcome {
+					t.Fatalf("outcome %q: %s", got.Outcome, body)
+				}
+				if strings.Contains(string(body), "/secret/path") {
+					t.Fatalf("internal text leaked: %s", body)
+				}
+				if c.name == "500 not recorded" && (got.ConfigHash != otherHash || got.Head == nil || got.Head.Count != 3) {
+					t.Fatalf("hash/head lost: %s", body)
+				}
+				if c.code == 412 && got.CurrentHash != otherHash {
+					t.Fatalf("412 body lost current_hash: %s", body)
+				}
+				if c.name == "500 not recorded" && (got.Message != apiclient.ReasonNotRecorded || got.Change != nil || got.Digest != "") {
+					t.Fatalf("not-recorded shape: %s", body)
+				}
+			})
+		}
 	}
 }
 
@@ -90,22 +99,36 @@ func TestGrant400Cases(t *testing.T) {
 		name string
 		body string
 		hdr  map[string]string
+		msg  string
 	}{
-		{"invalid utf8", "{\"kind\":\"tool\",\"agent\":\"a\xff\"}", nil},
-		{"unknown field", `{"kind":"tool","agent":"a","verb":"revoke"}`, nil},
-		{"malformed", `{"kind":`, nil},
-		{"trailing data", toolBody + ` {}`, nil},
-		{"empty kind", `{"agent":"a"}`, nil},
-		{"unknown kind", `{"kind":"banana","agent":"a"}`, nil},
-		{"empty agent", `{"kind":"tool"}`, nil},
-		{"tools on model", `{"kind":"model","agent":"a","model":"m","tools":["x"]}`, nil},
-		{"mode on model", `{"kind":"model","agent":"a","model":"m","mode":"read-only"}`, nil},
-		{"exec_args on tool", `{"kind":"tool","agent":"a","exec_args":["x"]}`, nil},
-		{"model on exec", `{"kind":"exec","agent":"a","model":"m"}`, nil},
-		{"spawn_workflow on tool", `{"kind":"tool","agent":"a","spawn_workflow":"w"}`, nil},
-		{"spawn_role with slash", `{"kind":"spawn","agent":"a","spawn_role":"x/y"}`, nil},
-		{"bad if-match", toolBody, map[string]string{"If-Match": "nope"}},
-		{"uppercase if-match", toolBody, map[string]string{"If-Match": "sha256:" + strings.Repeat("A", 64)}},
+		{"invalid utf8", "{\"kind\":\"tool\",\"agent\":\"a\xff\"}", nil, "not valid UTF-8"},
+		{"unknown field", `{"kind":"tool","agent":"a","verb":"revoke"}`, nil, "unknown or mis-cased"},
+		{"malformed", `{"kind":`, nil, "malformed request body"},
+		{"trailing object", toolBody + ` {}`, nil, "after the JSON object"},
+		{"trailing bracket", toolBody + `]` + toolBody, nil, "after the JSON object"},
+		{"trailing brace", toolBody + `}`, nil, "after the JSON object"},
+		{"null body", `null`, nil, "must be a JSON object"},
+		{"array body", `[]`, nil, "must be a JSON object"},
+		{"duplicate key", `{"kind":"tool","agent":"a","agent":"b"}`, nil, "duplicate field"},
+		{"case-variant key", `{"kind":"tool","KIND":"model","agent":"a"}`, nil, "unknown or mis-cased"},
+		{"empty kind", `{"agent":"a"}`, nil, "kind is required"},
+		{"unknown kind", `{"kind":"banana","agent":"a"}`, nil, "kind must be"},
+		{"empty agent", `{"kind":"tool"}`, nil, "agent is required"},
+		{"tools on model", `{"kind":"model","agent":"a","model":"m","tools":["x"]}`, nil, "tools does not apply to kind model"},
+		{"mode on model", `{"kind":"model","agent":"a","model":"m","mode":"read-only"}`, nil, "mode does not apply to kind model"},
+		{"resource on exec", `{"kind":"exec","agent":"a","resource":"r"}`, nil, "resource does not apply to kind exec"},
+		{"exec_exe on tool", `{"kind":"tool","agent":"a","exec_exe":"x"}`, nil, "exec_exe does not apply to kind tool"},
+		{"exec_args on tool", `{"kind":"tool","agent":"a","exec_args":["x"]}`, nil, "exec_args does not apply to kind tool"},
+		{"model on exec", `{"kind":"exec","agent":"a","model":"m"}`, nil, "model does not apply to kind exec"},
+		{"spawn_role on tool", `{"kind":"tool","agent":"a","spawn_role":"r"}`, nil, "spawn_role does not apply to kind tool"},
+		{"spawn_workflow on tool", `{"kind":"tool","agent":"a","spawn_workflow":"w"}`, nil, "spawn_workflow does not apply to kind tool"},
+		{"tools on embedding", `{"kind":"embedding","agent":"a","model":"m","tools":["x"]}`, nil, "tools does not apply to kind embedding"},
+		{"exec_exe on embedding", `{"kind":"embedding","agent":"a","exec_exe":"x"}`, nil, "exec_exe does not apply to kind embedding"},
+		{"spawn_role on embedding", `{"kind":"embedding","agent":"a","spawn_role":"r"}`, nil, "spawn_role does not apply to kind embedding"},
+		{"spawn_role with slash", `{"kind":"spawn","agent":"a","spawn_role":"x/y"}`, nil, "must not contain /"},
+		{"bad if-match", toolBody, map[string]string{"If-Match": "nope"}, "If-Match must be"},
+		{"empty if-match", toolBody, map[string]string{"If-Match": ""}, "If-Match must be"},
+		{"uppercase if-match", toolBody, map[string]string{"If-Match": "sha256:" + strings.Repeat("A", 64)}, "If-Match must be"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -114,13 +137,48 @@ func TestGrant400Cases(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("%d: %s", resp.StatusCode, body)
 			}
-			if strings.Contains(string(body), "--") {
+			if !strings.Contains(string(body), c.msg) {
+				t.Fatalf("want message containing %q, got %q", c.msg, body)
+			}
+			if strings.Contains(string(body), "--") || strings.Contains(string(body), "usage:") {
 				t.Fatalf("CLI wording leaked: %s", body)
 			}
 			if len(ts.grantCalls()) != 0 {
 				t.Fatal("host must not be called")
 			}
 		})
+	}
+}
+
+func TestGrantMultiValueIfMatch400(t *testing.T) {
+	ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
+	req, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/v1/config/grant", strings.NewReader(toolBody))
+	req.Header.Set("Authorization", "Bearer "+goodToken)
+	req.Header.Add("If-Match", goodHash)
+	req.Header.Add("If-Match", otherHash)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || len(ts.grantCalls()) != 0 {
+		t.Fatalf("%d", resp.StatusCode)
+	}
+}
+
+func TestGrant503WhileDraining(t *testing.T) {
+	ts := newTestServer(t, &fakeHost{}, fakeAuth{}, 1)
+	if err := ts.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, verb := range []string{"grant", "revoke"} {
+		resp, _ := ts.postGrant(t, verb, goodToken, []byte(toolBody), nil)
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s: %d", verb, resp.StatusCode)
+		}
+	}
+	if len(ts.grantCalls()) != 0 {
+		t.Fatal("host must not be called")
 	}
 }
 
