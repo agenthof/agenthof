@@ -86,6 +86,86 @@ type grantProposal struct {
 	beforeSpawn []config.SpawnTarget
 }
 
+// grantUsageLine is the usage synopsis a malformed registry grant or revoke
+// invocation is shown.
+func grantUsageLine(verb string) string {
+	if verb == "revoke" {
+		return "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding | --exec <exe> [--exec-arg <token>]... | --may-spawn role/workflow)"
+	}
+	return "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m> | --exec <exe> [--exec-arg <token>]... | --may-spawn role/workflow) [--accept sha256:<hex>]"
+}
+
+// msgRevokeModelNeedsClear is the refusal for a revoke of a model kind that
+// names a value (or, on the flag path, omits the clearing flag).
+func msgRevokeModelNeedsClear(kind, agent string) string {
+	return fmt.Sprintf("revoke clears the model: use --%s without a value; to set one use `registry grant %s --%s <model>`", kind, origin.Clean(agent), kind)
+}
+
+// validateGrantRequest runs the checks on a grantRequest that need no
+// configuration: tool names, the mode rules, the exec argv limits, the
+// may_spawn shape and the model value, and applies the defaults of a new tool
+// grant (all tools, read-only). It returns the normalized request and a usage
+// message, "" when the request is valid. Checks that need the loaded
+// configuration stay with the edit. The caller has already ensured exactly
+// one kind is requested.
+func validateGrantRequest(req grantRequest) (grantRequest, string) {
+	verb, agent := req.verb, req.agent
+	usageLine := grantUsageLine(verb)
+	switch req.kind {
+	case "tool":
+		if req.resource == "" {
+			return req, "--tool needs a tool resource name\n" + usageLine
+		}
+		for _, t := range req.tools {
+			if t != "*" && !mcpToolNameRE.MatchString(t) {
+				return req, fmt.Sprintf("--tools: %q is not a valid tool name (letters, digits and _ . : / - only)", origin.Clean(t))
+			}
+		}
+		if verb == "grant" {
+			if len(req.tools) == 0 {
+				req.tools = []string{"*"}
+			}
+			if !req.modeSet {
+				req.mode = "read-only"
+			}
+			if req.mode != "read-only" && req.mode != "read-write" {
+				return req, "--mode must be read-only or read-write"
+			}
+		} else {
+			if req.modeSet && req.mode == "read-write" {
+				return req, fmt.Sprintf("revoke only narrows; to widen a grant to read-write use `registry grant %s --tool %s --mode read-write`", origin.Clean(agent), origin.Clean(req.resource))
+			}
+			if req.modeSet && req.mode != "read-only" {
+				return req, "--mode can only narrow to read-only"
+			}
+			if req.modeSet && len(req.tools) > 0 {
+				return req, "name --tools or --mode, not both"
+			}
+		}
+	case "exec":
+		if msg := checkExecArgv(req.execExe, req.execArgs); msg != "" {
+			return req, msg + "\n" + usageLine
+		}
+	case "spawn":
+		role, workflow := req.spawnRole, req.spawnWorkflow
+		if role == "" || workflow == "" || strings.Contains(workflow, "/") {
+			return req, "--may-spawn must be role/workflow (exactly one '/')\n" + usageLine
+		}
+		if !printableToken(role) || !printableToken(workflow) {
+			return req, "--may-spawn: role/workflow has a non-printable character"
+		}
+	case "model", "embedding":
+		if verb == "grant" {
+			if req.model == "" {
+				return req, fmt.Sprintf("grant sets a model: give a model name; to clear it use `registry revoke %s --%s`", origin.Clean(agent), req.kind)
+			}
+		} else if req.model != "" {
+			return req, msgRevokeModelNeedsClear(req.kind, agent)
+		}
+	}
+	return req, ""
+}
+
 // cmdRegistryGrant is `registry grant|revoke <agent> ...`: the verb is the
 // direction. grant only widens an agent's rights and always discloses the
 // widening and requires --accept sha256:<digest> of the post-edit agent file;
@@ -141,10 +221,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
-	usageLine := "usage: agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m> | --exec <exe> [--exec-arg <token>]... | --may-spawn role/workflow) [--accept sha256:<hex>]"
-	if verb == "revoke" {
-		usageLine = "usage: agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding | --exec <exe> [--exec-arg <token>]... | --may-spawn role/workflow)"
-	}
+	usageLine := grantUsageLine(verb)
 	usage := func(format string, a ...any) int {
 		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)
 		return 2
@@ -165,36 +242,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	switch {
 	case set["tool"]:
 		req.kind, req.resource = "tool", *tool
-		if req.resource == "" {
-			return usage("--tool needs a tool resource name\n%s", usageLine)
-		}
 		req.tools = splitList(*toolsFlag)
-		for _, t := range req.tools {
-			if t != "*" && !mcpToolNameRE.MatchString(t) {
-				return usage("--tools: %q is not a valid tool name (letters, digits and _ . : / - only)", origin.Clean(t))
-			}
-		}
-		if verb == "grant" {
-			if len(req.tools) == 0 {
-				req.tools = []string{"*"}
-			}
-			if !req.modeSet {
-				req.mode = "read-only"
-			}
-			if req.mode != "read-only" && req.mode != "read-write" {
-				return usage("--mode must be read-only or read-write")
-			}
-		} else {
-			if req.modeSet && req.mode == "read-write" {
-				return usage("revoke only narrows; to widen a grant to read-write use `registry grant %s --tool %s --mode read-write`", origin.Clean(agent), origin.Clean(req.resource))
-			}
-			if req.modeSet && req.mode != "read-only" {
-				return usage("--mode can only narrow to read-only")
-			}
-			if req.modeSet && len(req.tools) > 0 {
-				return usage("name --tools or --mode, not both")
-			}
-		}
 	case set["exec"]:
 		if set["tools"] || set["mode"] {
 			return usage("--tools and --mode go with --tool")
@@ -203,25 +251,13 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		if len(execArgs) > 0 {
 			req.execArgs = []string(execArgs)
 		}
-		if msg := checkExecArgv(req.execExe, req.execArgs); msg != "" {
-			return usage("%s\n%s", msg, usageLine)
-		}
-		if strings.ContainsFunc(req.execExe, unicode.IsSpace) {
-			_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
-		}
 	case set["may-spawn"]:
 		if set["tools"] || set["mode"] {
 			return usage("--tools and --mode go with --tool")
 		}
 		req.kind = "spawn"
-		role, workflow, ok := strings.Cut(*maySpawn, "/")
-		if !ok || role == "" || workflow == "" || strings.Contains(workflow, "/") {
-			return usage("--may-spawn must be role/workflow (exactly one '/')\n%s", usageLine)
-		}
-		if !printableToken(role) || !printableToken(workflow) {
-			return usage("--may-spawn: role/workflow has a non-printable character")
-		}
-		req.spawnRole, req.spawnWorkflow = role, workflow
+		// A missing "/" leaves workflow empty, which validateGrantRequest refuses.
+		req.spawnRole, req.spawnWorkflow, _ = strings.Cut(*maySpawn, "/")
 	default:
 		if set["tools"] || set["mode"] {
 			return usage("--tools and --mode go with --tool")
@@ -236,18 +272,22 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			if req.kind == "embedding" {
 				req.model = *embedVal
 			}
-			if req.model == "" {
-				return usage("grant sets a model: give a model name; to clear it use `registry revoke %s --%s`", origin.Clean(agent), req.kind)
-			}
 		} else {
 			clear := *modelClear
 			if req.kind == "embedding" {
 				clear = *embedClear
 			}
 			if !clear {
-				return usage("revoke clears the model: use --%s without a value; to set one use `registry grant %s --%s <model>`", req.kind, origin.Clean(agent), req.kind)
+				return usage("%s", msgRevokeModelNeedsClear(req.kind, agent))
 			}
 		}
+	}
+	req, msg := validateGrantRequest(req)
+	if msg != "" {
+		return usage("%s", msg)
+	}
+	if req.kind == "exec" && strings.ContainsFunc(req.execExe, unicode.IsSpace) {
+		_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
 	}
 	var acceptDigest string
 	if verb == "grant" && *accept != "" {
