@@ -47,6 +47,10 @@ func grantRequestFromWire(verb string, w apiclient.GrantRequest) grantRequest {
 	return r
 }
 
+// grantBeforeApply is a test seam between the snapshot read (lock released)
+// and the apply; nil in production.
+var grantBeforeApply func()
+
 // grantCall is one Grant invocation's fixed inputs.
 type grantCall struct {
 	h      *configHost
@@ -54,7 +58,7 @@ type grantCall struct {
 	verb   string
 	req    grantRequest
 	via    *engine.Origin
-	commit bool // the committing phase: refusals are recorded
+	commit bool // the committing phase
 }
 
 // Grant is serve.ConfigHost's registry grant/revoke: the shared editing core
@@ -74,6 +78,17 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	}
 	if verb != "grant" && verb != "revoke" {
 		return bad("the verb must be grant or revoke")
+	}
+	// The agent name reaches the ledger on a recorded refusal, from callers who
+	// may hold no rights: refuse anything that is not a short printable token
+	// before anything is read or recorded. An unknown kind is the same class.
+	if wire.Agent == "" || len(wire.Agent) > maxEnrollName || !printableToken(wire.Agent) {
+		return bad("agent must be a non-empty printable name of at most 64 bytes")
+	}
+	switch wire.Kind {
+	case "tool", "model", "embedding", "exec", "spawn":
+	default:
+		return bad("kind must be tool, model, embedding, exec or spawn")
 	}
 	req, msg := validateGrantRequest(grantRequestFromWire(verb, wire))
 	if msg != "" {
@@ -119,7 +134,7 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	}, baselineTolerance(snap.work))
 	switch o.kind {
 	case outcomeRefusal:
-		return c.refuseReason(o.reason, nil)
+		return c.refuseReason(o.reason)
 	case outcomeNoop:
 		return apiclient.GrantResult{Outcome: apiclient.GrantNoop, InstalledHash: snap.hash}
 	case outcomeDisclosure:
@@ -138,7 +153,7 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	// wrong or forged digest (the edit is a function of Hs and the request),
 	// declined and recorded, nothing installed.
 	if acceptHex != o.digest {
-		return c.refuse(control.CodeConsentDeclined, msgGrantDeclined, nil, toControlGrant(grantProposal{change: o.change, def: o.def}, ""))
+		return c.govRefuse(control.CodeConsentDeclined, msgGrantDeclined, nil, toControlGrant(grantProposal{change: o.change, def: o.def}, ""))
 	}
 
 	sf := o.def.SourceFile
@@ -171,6 +186,9 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 		return apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonStoreUnusable}
 	}
 
+	if grantBeforeApply != nil {
+		grantBeforeApply()
+	}
 	out := h.runApply(applyRequest{
 		ControlLog:       h.controlLog,
 		Invoker:          inv,
@@ -184,25 +202,13 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	return grantApplyResult(out, res.Change)
 }
 
-// baselineTolerance drops, from a candidate's validation findings, those the
-// installed configuration (base) already carries and apply's allow-list
-// tolerates (only the kill switch's disabled-agent-ref): the disclose-time twin
-// of applyRequest.TolerateBaseline, so an incident-time edit is judged on what
-// it introduces. Every other finding still refuses.
+// baselineTolerance is the disclose-time twin of applyRequest.TolerateBaseline:
+// it drops the candidate findings the installed configuration (base) already
+// carries and the allow-list tolerates, via the one shared filter.
 func baselineTolerance(base config.Config) func([]registry.ValidationError) []registry.ValidationError {
 	_, baseErrs := registry.Build(base)
-	known := map[[3]string]bool{}
-	for _, e := range baseErrs {
-		known[findingKey(e)] = true
-	}
 	return func(cand []registry.ValidationError) []registry.ValidationError {
-		var out []registry.ValidationError
-		for _, e := range cand {
-			if !known[findingKey(e)] || !tolerableCodes[e.Code] {
-				out = append(out, e)
-			}
-		}
-		return out
+		return filterIntroduced(cand, baseErrs)
 	}
 }
 
@@ -241,7 +247,7 @@ func (c *grantCall) readSnapshot(ifMatch string) (grantSnapshot, *apiclient.Gran
 		return fail(apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonStoreUnusable})
 	}
 	if !installed {
-		return fail(c.refuse(control.CodeNotAuthorized, msgNothingInstalled, nil, nil))
+		return fail(c.govRefuse(control.CodeNotAuthorized, msgNothingInstalled, nil, nil))
 	}
 	if _, _, rf := vouchInstalled(h.controlLog, hs); rf != nil {
 		switch {
@@ -251,7 +257,7 @@ func (c *grantCall) readSnapshot(ifMatch string) (grantSnapshot, *apiclient.Gran
 			h.logger.Error("control ledger damaged; run: agenthof audit repair control --control-log "+h.controlLog, "err", rf.Error())
 			return fail(apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonLedgerDamaged})
 		}
-		return fail(c.refuse(control.CodeNotOnRecord, apiclient.ReasonNotOnRecord, nil, nil))
+		return fail(c.govRefuse(control.CodeNotOnRecord, apiclient.ReasonNotOnRecord, nil, nil))
 	}
 	// Authorization BEFORE anything of the configuration is read for the
 	// caller: the editing op AND apply (this installs). Either missing is one
@@ -260,14 +266,17 @@ func (c *grantCall) readSnapshot(ifMatch string) (grantSnapshot, *apiclient.Gran
 	for _, op := range []string{c.verb, "apply"} {
 		if !authz.ControlAllows(roles, c.inv, op) {
 			r := control.NotAuthorized(op)
-			return fail(c.refuse(r.Code, r.Message, nil, nil))
+			return fail(c.govRefuse(r.Code, r.Message, nil, nil))
 		}
 	}
 	if ifMatch != "" && ifMatch != hs {
 		return fail(apiclient.GrantResult{Outcome: apiclient.GrantPreconditionFailed, CurrentHash: hs})
 	}
 
-	inst, _, _, instErrs := config.LoadInstalled(store)
+	inst, ih, _, instErrs := config.LoadInstalled(store)
+	if len(instErrs) == 0 && ih != hs {
+		instErrs = []error{errors.New("installed pointer moved under the lock")}
+	}
 	if len(instErrs) > 0 {
 		h.logger.Error("grant: installed configuration does not load", "err", instErrs[0])
 		return fail(apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonStoreUnusable})
@@ -291,24 +300,26 @@ func (c *grantCall) readSnapshot(ifMatch string) (grantSnapshot, *apiclient.Gran
 		for _, e := range loadErrs {
 			errs = append(errs, origin.Clean(strings.ReplaceAll(e.Error(), temp, "")))
 		}
-		return fail(c.refuse(reasonInstalledInvalid, msgInstalledInvalid, errs, nil))
+		return fail(editRefuse(reasonInstalledInvalid, msgInstalledInvalid, errs))
 	}
 	return grantSnapshot{hash: hs, inst: inst, work: work, files: files}, nil
 }
 
-// refuse answers a governed refusal. In the commit phase it is also recorded
-// as one refused grant/revoke event (the channel's origin, no edit payload
-// unless one is given); a dry run records nothing. A refusal that cannot be
+// editRefuse answers a refusal of the edit itself (the 422 class). It is
+// never recorded — as native registry grant records no edit refusals — and its
+// fine-grained code travels on the wire only.
+func editRefuse(code, message string, errs []string) apiclient.GrantResult {
+	return apiclient.GrantResult{Outcome: apiclient.GrantRefused, Reason: code, Message: origin.Clean(message), Errors: errs}
+}
+
+// govRefuse answers a governance refusal (not authorized, nothing installed,
+// not on record, consent declined) and records it as one refused grant/revoke
+// event under the existing control reason vocabulary, in BOTH phases, so a
+// caller cannot probe the door by dry run untraced. A refusal that cannot be
 // recorded is a server error, not a quiet refusal.
-func (c *grantCall) refuse(code, message string, errs []string, payload *control.GrantChange) apiclient.GrantResult {
-	res := apiclient.GrantResult{Outcome: apiclient.GrantRefused, Reason: code, Message: origin.Clean(message), Errors: errs}
-	if !c.commit {
-		return res
-	}
+func (c *grantCall) govRefuse(code, message string, errs []string, payload *control.GrantChange) apiclient.GrantResult {
+	res := editRefuse(code, message, errs)
 	msg := res.Message
-	if len(msg) > maxRecordedErrLen {
-		msg = msg[:maxRecordedErrLen]
-	}
 	head, err := registryGrantAppend(c.h.controlLog, control.Event{
 		Action:  c.verb,
 		Agent:   c.req.agent,
@@ -329,12 +340,12 @@ func (c *grantCall) refuse(code, message string, errs []string, payload *control
 
 // refuseReason answers a proposeEdit refusal: the machine reason is the core's
 // code, the text is built from the code alone (no path, no front-end phrasing).
-func (c *grantCall) refuseReason(r grantReason, payload *control.GrantChange) apiclient.GrantResult {
+func (c *grantCall) refuseReason(r grantReason) apiclient.GrantResult {
 	var errs []string
 	for _, e := range r.errs {
 		errs = append(errs, origin.Clean(e))
 	}
-	return c.refuse(string(r.code), grantReasonMessage(r), errs, payload)
+	return editRefuse(string(r.code), grantReasonMessage(r), errs)
 }
 
 // grantReasonMessage is the path-free, wire-appropriate text of a refusal.

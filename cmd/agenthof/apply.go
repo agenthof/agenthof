@@ -451,6 +451,13 @@ func introducedFindings(candidate []registry.ValidationError, store, installedHa
 	}
 	_, baseErrs := registry.Build(base)
 	baseErrs = append(baseErrs, applyFloorErrors(base)...)
+	return filterIntroduced(candidate, baseErrs)
+}
+
+// filterIntroduced returns the candidate findings that are not an
+// allow-listed finding already present in the baseline: the one tolerance rule
+// shared by apply and the grant door's disclose.
+func filterIntroduced(candidate, baseErrs []registry.ValidationError) []registry.ValidationError {
 	known := map[[3]string]bool{}
 	for _, e := range baseErrs {
 		known[findingKey(e)] = true

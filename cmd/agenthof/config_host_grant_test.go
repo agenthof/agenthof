@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -88,7 +90,7 @@ func TestGrantCommitInstallsThenRecordsGrant(t *testing.T) {
 	if inst.Action != "apply" || inst.Outcome != "success" || inst.ConfigHash != res.ConfigHash || inst.Origin == nil || inst.Origin.Via != "api" {
 		t.Fatalf("install record: %+v", inst)
 	}
-	if grant.Action != "grant" || grant.Outcome != "success" || grant.Agent != "orch" || grant.Origin == nil || grant.Origin.Via != "api" || grant.Grant == nil || !grant.Grant.Widened || "sha256:"+grant.Grant.AcceptSHA256 != d.Digest {
+	if grant.Invoker.Subject != grantOps.Subject || inst.Invoker.Subject != grantOps.Subject || grant.Action != "grant" || grant.Outcome != "success" || grant.Agent != "orch" || grant.Origin == nil || grant.Origin.Via != "api" || grant.Grant == nil || !grant.Grant.Widened || "sha256:"+grant.Grant.AcceptSHA256 != d.Digest {
 		t.Fatalf("grant record must carry the consented digest: %+v", grant)
 	}
 	if res.Head.Count != grant.Seq {
@@ -132,22 +134,25 @@ func TestGrantAuthzRequiresVerbAndApplyBothPhases(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundle["roles/granter.yaml"] = []byte("name: granter\nworkflows: [main]\nallowed_groups: [granters]\ncontrol: [grant, revoke]\n")
+	bundle["roles/revoker.yaml"] = []byte("name: revoker\nworkflows: [main]\nallowed_groups: [revokers]\ncontrol: [apply, revoke]\n")
 	bundle["roles/applier.yaml"] = []byte("name: applier\nworkflows: [main]\nallowed_groups: [appliers]\ncontrol: [apply]\n")
 	if r := h.Apply(grantOps, bundle, apiclient.Precondition{ExpectInstalled: readPointer(t, ctl)}, apiVia()); r.Status != apiclient.ApplyInstalled {
 		t.Fatalf("%+v", r)
 	}
 	granter := identity.Invoker{Subject: "g@example.com", Issuer: "https://idp.test", Method: "oidc", Groups: []string{"granters"}}
 	applier := identity.Invoker{Subject: "a@example.com", Issuer: "https://idp.test", Method: "oidc", Groups: []string{"appliers"}}
-	for name, inv := range map[string]identity.Invoker{"grant-only": granter, "apply-only": applier} {
+	revoker := identity.Invoker{Subject: "r@example.com", Issuer: "https://idp.test", Method: "oidc", Groups: []string{"revokers"}}
+	for name, inv := range map[string]identity.Invoker{"grant-only": granter, "apply-only": applier, "revoke-only": revoker} {
 		hs := readPointer(t, ctl)
 		before := len(controlEvents(t, ctl))
 		d := h.Grant(inv, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
-		if d.Outcome != apiclient.GrantRefused || d.Reason != control.CodeNotAuthorized || d.Change != nil || d.Before != "" || d.After != "" || d.Digest != "" || d.Head != nil {
+		if d.Outcome != apiclient.GrantRefused || d.Reason != control.CodeNotAuthorized || d.Change != nil || d.Before != "" || d.After != "" || d.Digest != "" {
 			t.Fatalf("%s disclose: %+v", name, d)
 		}
-		if len(controlEvents(t, ctl)) != before {
-			t.Fatalf("%s: a refused disclose records nothing", name)
+		if ev := controlEvents(t, ctl); len(ev) != before+1 || ev[len(ev)-1].Outcome != "refused" || ev[len(ev)-1].Reason.Code != control.CodeNotAuthorized || ev[len(ev)-1].Invoker.Subject != inv.Subject {
+			t.Fatalf("%s: a refused disclose is recorded too (no untraced probing): %+v", name, ev[len(ev)-1])
 		}
+		before++
 		c := h.Grant(inv, "grant", toolReq("orch", "docs", "read"), "sha256:"+strings.Repeat("a", 64), hs, apiVia())
 		if c.Outcome != apiclient.GrantRefused || c.Reason != control.CodeNotAuthorized || c.Head == nil {
 			t.Fatalf("%s commit: %+v", name, c)
@@ -215,35 +220,68 @@ func TestGrantMalformedCommitSignalsAreBadRequests(t *testing.T) {
 	if res := h.Grant(grantOps, "grant", apiclient.GrantRequest{Kind: "tool", Agent: "orch"}, "", "", apiVia()); res.Outcome != apiclient.GrantBadRequest {
 		t.Fatalf("a request that fails the core's own validation is a bad request: %+v", res)
 	}
+	before := len(controlEvents(t, ctl))
+	for name, r := range map[string]apiclient.GrantRequest{
+		"empty agent":    toolReq("", "docs"),
+		"control runes":  toolReq("or\x1b[2Jch\u202e", "docs"),
+		"overlong agent": toolReq(strings.Repeat("a", 65), "docs"),
+		"unknown kind":   {Kind: "frob", Agent: "orch"},
+		"empty kind":     {Agent: "orch"},
+	} {
+		// Even an unauthorized caller must not reach the ledger with these.
+		for _, inv := range []identity.Invoker{grantOps, {Subject: "x@example.com", Issuer: "https://idp.test", Method: "oidc"}} {
+			if res := h.Grant(inv, "grant", r, "", "", apiVia()); res.Outcome != apiclient.GrantBadRequest {
+				t.Fatalf("%s: %+v", name, res)
+			}
+		}
+	}
+	if len(controlEvents(t, ctl)) != before {
+		t.Fatal("a malformed request records nothing")
+	}
 	if res := h.Grant(grantOps, "frob", toolReq("orch", "docs"), "", "", apiVia()); res.Outcome != apiclient.GrantBadRequest {
 		t.Fatalf("%+v", res)
 	}
 }
 
-// A refusal of the edit itself (here an agent that is not installed) is a
-// reason code with path-free text, in both phases.
-func TestGrantEditRefusalIsPathFree(t *testing.T) {
+// Edit refusals (the 422 class) carry their fine-grained code on the wire,
+// are path-free, and are NEVER recorded, in either phase.
+func TestGrantEditRefusalIsPathFreeAndUnrecorded(t *testing.T) {
 	h, ctl, _ := grantHost(t, "", "")
 	hs := readPointer(t, ctl)
-	res := h.Grant(grantOps, "grant", toolReq("ghost", "docs", "read"), "", "", apiVia())
-	if res.Outcome != apiclient.GrantRefused || res.Reason != string(reasonUnknownAgent) {
-		t.Fatalf("%+v", res)
-	}
-	// A candidate that would not validate: wiki is fine, an unknown model is not.
-	res = h.Grant(grantOps, "grant", apiclient.GrantRequest{Kind: "model", Agent: "orch", Model: "nope"}, "", "", apiVia())
-	if res.Outcome != apiclient.GrantRefused || res.Reason != string(reasonModelUndefined) {
-		t.Fatalf("%+v", res)
-	}
-	for _, r := range []apiclient.GrantResult{res} {
-		if strings.Contains(r.Message, os.TempDir()) || strings.Contains(r.Message, filepath.Dir(ctl)) || strings.Contains(r.Message, ".staging") {
-			t.Fatalf("a refusal must name no path: %q", r.Message)
+	before := len(controlEvents(t, ctl))
+	noPath := func(r apiclient.GrantResult) {
+		t.Helper()
+		for _, m := range append([]string{r.Message}, r.Errors...) {
+			if strings.Contains(m, os.TempDir()) || strings.Contains(m, filepath.Dir(ctl)) || strings.Contains(m, ".staging") {
+				t.Fatalf("a refusal must name no path: %q", m)
+			}
 		}
 	}
-	// Commit phase records the refusal.
-	before := len(controlEvents(t, ctl))
-	c := h.Grant(grantOps, "grant", toolReq("ghost", "docs", "read"), "sha256:"+strings.Repeat("a", 64), hs, apiVia())
-	if c.Outcome != apiclient.GrantRefused || c.Head == nil || len(controlEvents(t, ctl)) != before+1 {
-		t.Fatalf("%+v", c)
+	cases := map[string]struct {
+		req  apiclient.GrantRequest
+		want grantReasonCode
+	}{
+		"unknown agent":     {toolReq("ghost", "docs", "read"), reasonUnknownAgent},
+		"undefined model":   {apiclient.GrantRequest{Kind: "model", Agent: "orch", Model: "nope"}, reasonModelUndefined},
+		"candidate invalid": {toolReq("orch", "nosuchresource", "x"), reasonCandidateInvalid},
+	}
+	for name, c := range cases {
+		for _, phase := range []string{"disclose", "commit"} {
+			accept, ifm := "", ""
+			if phase == "commit" {
+				accept, ifm = "sha256:"+strings.Repeat("a", 64), hs
+			}
+			r := h.Grant(grantOps, "grant", c.req, accept, ifm, apiVia())
+			if r.Outcome != apiclient.GrantRefused || r.Reason != string(c.want) || r.Head != nil {
+				t.Fatalf("%s/%s: %+v", name, phase, r)
+			}
+			noPath(r)
+		}
+	}
+	// A reason that carries a source file (a second document in the agent
+	// file) is also path-free.
+	if len(controlEvents(t, ctl)) != before {
+		t.Fatal("edit refusals must never be recorded")
 	}
 }
 
@@ -260,9 +298,7 @@ func TestGrantStrayInInstalledConfigRefusedAtDisclose(t *testing.T) {
 	}
 	bundle["agents/other.yaml"] = []byte("name: other\nendpoint: http://localhost:9\nmodel: fast\n---\nname: second\n")
 	if r := h.Apply(grantOps, bundle, apiclient.Precondition{ExpectInstalled: readPointer(t, ctl)}, apiVia()); r.Status == apiclient.ApplyInstalled {
-		// The strict stage admits nothing of the kind; if this loader ever
-		// admits it, the test premise is gone.
-		t.Skip("apply admits the stray; premise gone")
+		t.Fatal("test premise: apply must reject the stray")
 	}
 	// Plant it by hand as a pre-upgrade snapshot would hold it: rewrite the
 	// installed snapshot and its pointer to the new content hash.
@@ -282,6 +318,10 @@ func TestGrantStrayInInstalledConfigRefusedAtDisclose(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(controlEvents(t, ctl))
+	cres := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), "sha256:"+strings.Repeat("a", 64), hash, apiVia())
+	if cres.Outcome != apiclient.GrantRefused || cres.Reason != reasonInstalledInvalid {
+		t.Fatalf("commit phase: %+v", cres)
+	}
 	res := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
 	if res.Outcome != apiclient.GrantRefused || res.Reason != reasonInstalledInvalid || res.Message != msgInstalledInvalid {
 		t.Fatalf("%+v", res)
@@ -343,5 +383,114 @@ func TestGrantCompanionFailureIsDistinct(t *testing.T) {
 	}
 	if strings.Contains(res.Message, "permission") || !strings.Contains(logs.String(), "permission") {
 		t.Fatalf("cause must be logged, not returned: %q / %s", res.Message, logs.String())
+	}
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// The committed install is exactly the installed snapshot with the one agent
+// file replaced by the bytes the accepted digest names.
+func TestGrantCommitBindsDigestAndKeepsEverythingElse(t *testing.T) {
+	h, ctl, _ := grantHost(t, "", "")
+	oldHash := readPointer(t, ctl)
+	old, err := config.SnapshotBundle(installedStore(ctl), oldHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
+	res := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), d.Digest, d.InstalledHash, apiVia())
+	if res.Outcome != apiclient.GrantInstalled {
+		t.Fatalf("%+v", res)
+	}
+	now, err := config.SnapshotBundle(installedStore(ctl), res.ConfigHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(now) != len(old) {
+		t.Fatalf("key set changed: %d -> %d", len(old), len(now))
+	}
+	for k, v := range old {
+		got, ok := now[k]
+		if !ok {
+			t.Fatalf("file %s vanished", k)
+		}
+		if k == "agents/orch.yaml" {
+			if "sha256:"+sha256Hex(got) != d.Digest {
+				t.Fatalf("the installed agent file must hash as the accepted digest")
+			}
+			continue
+		}
+		if !bytes.Equal(got, v) {
+			t.Fatalf("%s changed", k)
+		}
+	}
+}
+
+// The digest disclosed for one request is no consent for another.
+func TestGrantCrossRequestDigestRefused(t *testing.T) {
+	h, ctl, _ := grantHost(t, "", "")
+	hs := readPointer(t, ctl)
+	a := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
+	res := h.Grant(grantOps, "grant", toolReq("orch", "wiki", "find"), a.Digest, hs, apiVia())
+	if res.Outcome != apiclient.GrantRefused || res.Reason != control.CodeConsentDeclined || readPointer(t, ctl) != hs {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestGrantRevokeWrongDigestRefused(t *testing.T) {
+	h, ctl, _ := grantHost(t, "", "")
+	hs := readPointer(t, ctl)
+	req := apiclient.GrantRequest{Kind: "tool", Agent: "orch", Resource: "docs"}
+	res := h.Grant(grantOps, "revoke", req, "sha256:"+strings.Repeat("c", 64), hs, apiVia())
+	if res.Outcome != apiclient.GrantRefused || res.Reason != control.CodeConsentDeclined || readPointer(t, ctl) != hs {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// The compare-and-swap on Hs is the guard: an install landing between the
+// snapshot read and the apply must yield precondition_failed with nothing
+// installed over it. Removing ExpectInstalled makes this test fail.
+func TestGrantInstallLandingBeforeApplyIsPreconditionFailed(t *testing.T) {
+	h, ctl, _ := grantHost(t, "", "")
+	hs := readPointer(t, ctl)
+	d := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
+	var landed string
+	grantBeforeApply = func() {
+		b, err := config.SnapshotBundle(installedStore(ctl), hs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b["agents/orch.yaml"] = append(b["agents/orch.yaml"], []byte("description: raced\n")...)
+		r := h.Apply(grantOps, b, apiclient.Precondition{ExpectInstalled: hs}, apiVia())
+		if r.Status != apiclient.ApplyInstalled {
+			t.Fatalf("racing install: %+v", r)
+		}
+		landed = r.ConfigHash
+	}
+	defer func() { grantBeforeApply = nil }()
+	res := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), d.Digest, hs, apiVia())
+	if res.Outcome != apiclient.GrantPreconditionFailed || res.CurrentHash != landed || readPointer(t, ctl) != landed {
+		t.Fatalf("%+v (landed %s)", res, landed)
+	}
+	ev := controlEvents(t, ctl)
+	if last := ev[len(ev)-1]; last.Action == "grant" {
+		t.Fatalf("no grant record may follow a failed install: %+v", last)
+	}
+}
+
+// A refusal that cannot be recorded is a server error, not a quiet refusal.
+func TestGrantUnrecordableRefusalIsServerError(t *testing.T) {
+	h, ctl, _ := grantHost(t, "", "")
+	old := registryGrantAppend
+	registryGrantAppend = func(string, control.Event) (ledger.Head, error) { return ledger.Head{}, os.ErrPermission }
+	defer func() { registryGrantAppend = old }()
+	nobody := identity.Invoker{Subject: "x@example.com", Issuer: "https://idp.test", Method: "oidc"}
+	before := len(controlEvents(t, ctl))
+	res := h.Grant(nobody, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
+	if res.Outcome != apiclient.GrantError || res.Message != apiclient.ReasonNotRecorded || len(controlEvents(t, ctl)) != before {
+		t.Fatalf("%+v", res)
 	}
 }
