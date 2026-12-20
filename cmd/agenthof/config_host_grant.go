@@ -417,8 +417,8 @@ func disclosureResult(verb, agent string, o grantOutcome, hs string) apiclient.G
 	case "spawn":
 		ch.Target = origin.Clean(c.SpawnRole) + "/" + origin.Clean(c.SpawnWorkflow)
 	}
-	switch {
-	case c.Kind == "exec" || c.Kind == "spawn":
+	switch c.Kind {
+	case "exec", "spawn":
 		ch.Effect = map[bool]string{true: "added", false: "removed"}[c.Widened]
 	default:
 		ch.Effect = map[bool]string{true: "widened", false: "narrowed"}[c.Widened]
