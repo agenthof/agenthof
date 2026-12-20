@@ -135,6 +135,13 @@ type ConfigHost interface {
 	// of the install and, when the host signs, the operator's signature
 	// over it. An outcome, never an error, and never recorded.
 	Pull(inv identity.Invoker) PullResult
+	// Grant is the two-phase registry grant/revoke over the installed
+	// configuration. verb is "grant" or "revoke". With accept and ifMatch both
+	// empty it is a dry-run disclosure that writes and records nothing; with
+	// both set (accept = the disclosed digest, ifMatch = the disclosed
+	// installed hash) it commits through the one apply path. An outcome, never
+	// an error.
+	Grant(inv identity.Invoker, verb string, req apiclient.GrantRequest, accept, ifMatch string, via *engine.Origin) apiclient.GrantResult
 }
 
 // PullResult is the host's answer to Pull; Status is one of the Pull*

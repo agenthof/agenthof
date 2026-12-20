@@ -368,6 +368,10 @@ const (
 	GrantPreconditionFailed = "precondition_failed" // 412: the installed hash moved
 	GrantBusy               = "busy"                // 409: another change in flight
 	GrantBadRequest         = "bad_request"         // 400: malformed
+	// Server-side outcomes the host reports and the door maps to a 5xx; the
+	// client never derives them from a status.
+	GrantError                = "error"                  // 500: nothing was changed; the host logged the cause
+	GrantInstalledNotRecorded = "installed_not_recorded" // 500: installed, but the grant/revoke event is NOT on record
 )
 
 // GrantResult answers POST /v1/config/grant and /v1/config/revoke. Before and

@@ -169,6 +169,10 @@ func (h *fakeConfigHost) last() fakeApplyCall {
 	return h.calls[len(h.calls)-1]
 }
 
+func (h *fakeConfigHost) Grant(inv identity.Invoker, verb string, req apiclient.GrantRequest, accept, ifMatch string, via *engine.Origin) apiclient.GrantResult {
+	return apiclient.GrantResult{Outcome: apiclient.GrantNoop}
+}
+
 func (h *fakeConfigHost) Pull(inv identity.Invoker) PullResult {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -942,6 +942,15 @@ type grantOutcome struct {
 // nothing and never exits. Everything after the mutation (direction, consent
 // digest, validation candidate) derives from the bytes the node serializes to.
 func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
+	return proposeEditTolerating(req, workCfg, instCfg, readAgentFile, nil)
+}
+
+// proposeEditTolerating is proposeEdit with an optional filter over the
+// candidate's validation findings: the serve door passes one that drops the
+// findings the installed baseline already carries (a kill-switch
+// disabled-agent-ref), so an edit made during an incident is judged on what it
+// introduces. nil is the native behaviour: every finding refuses.
+func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), tolerate func([]registry.ValidationError) []registry.ValidationError) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
 	verb, agent := req.verb, req.agent
 	// Fail closed: only the two known verbs have a direction; any other value
@@ -1084,7 +1093,11 @@ func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile
 	cand := workCfg
 	cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
 	cand.Agents[idx] = out.def
-	if _, verrs := registry.Build(cand); len(verrs) > 0 {
+	_, verrs := registry.Build(cand)
+	if tolerate != nil {
+		verrs = tolerate(verrs)
+	}
+	if len(verrs) > 0 {
 		errs := make([]string, len(verrs))
 		for i, e := range verrs {
 			errs[i] = e.Error()
