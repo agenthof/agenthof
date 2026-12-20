@@ -381,11 +381,9 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		return record("refused", reason, nil, 1)
 	}
 
-	// propose loads the working configuration afresh and makes the one
-	// in-memory mutation: the node mutator edits the agent file's yaml.Node,
-	// and everything after (the direction check, the consent digest, the
-	// validation candidate) is derived from the bytes that node serializes to.
-	// It is run once to decide and again under the lock before writing.
+	// propose loads the working configuration afresh, decides the edit with
+	// proposeEdit, and renders the outcome for the terminal. It is run once
+	// to decide and again under the lock before writing.
 	propose := func() (p grantProposal, noop bool, code int) {
 		workCfg, loadErrs := config.LoadDir(*cfgDir)
 		if len(loadErrs) > 0 {
@@ -394,151 +392,23 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			}
 			return p, false, refuse("the configuration in %s does not load; fix it before editing", *cfgDir)
 		}
-		idx := slices.IndexFunc(workCfg.Agents, func(a config.AgentDef) bool { return a.Name == agent })
-		if idx < 0 {
-			return p, false, refuse("%q is not an agent in %s; nothing written", origin.Clean(agent), *cfgDir)
+		o := proposeEdit(verb, req, workCfg, instCfg, func(sf string) ([]byte, error) {
+			return os.ReadFile(filepath.Join(*cfgDir, filepath.FromSlash(sf)))
+		})
+		if o.kind == outcomeRefusal {
+			return p, false, renderGrantRefusal(out, verb, *cfgDir, o.reason)
 		}
-		cur := workCfg.Agents[idx]
-		p.path = filepath.Join(*cfgDir, filepath.FromSlash(cur.SourceFile))
-		// A spawn-only (enrolled) agent can never hold exec: refuse up front,
-		// before any mutation, with the reason.
-		if req.kind == "exec" && cur.SpawnOnly() {
-			return p, false, refuse("%q is a spawn-only agent (enrolled with provenance) and can never hold exec; nothing written", origin.Clean(agent))
+		p = grantProposal{
+			path:        filepath.Join(*cfgDir, filepath.FromSlash(o.def.SourceFile)),
+			newBytes:    o.newBytes,
+			change:      o.change,
+			digest:      o.digest,
+			def:         o.def,
+			before:      o.before,
+			beforeExec:  o.beforeExec,
+			beforeSpawn: o.beforeSpawn,
 		}
-		// An explicit read-only on a grant the agent already holds read-write
-		// is a narrowing, whatever else the request adds: wrong verb.
-		if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
-			for _, g := range cur.Tools {
-				if g.Resource == req.resource && g.Mode == "read-write" {
-					return p, false, refuse("grant only widens; %q holds %q read-write, to narrow it use `registry revoke %s --tool %s --mode read-only`; nothing written",
-						origin.Clean(agent), origin.Clean(req.resource), origin.Clean(agent), origin.Clean(req.resource))
-				}
-			}
-		}
-		raw, err := os.ReadFile(p.path)
-		if err != nil {
-			return p, false, refuse("%v; nothing written", err)
-		}
-		// The bytes just read must pass the same byte-level rules the loader
-		// applies (plain keys, no binary or null-element scalars, one document),
-		// so the node the mutator edits reads the same through the decoder and
-		// the node view, and no second document is dropped by the rewrite.
-		if err := config.CheckPlainKeys(raw); err != nil {
-			return p, false, refuse("%s: %v; edit the file by hand; nothing written", cur.SourceFile, err)
-		}
-		var doc yaml.Node
-		if err := yaml.Unmarshal(raw, &doc); err != nil {
-			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
-		}
-		// The decoded before-state of the very bytes the mutator edits.
-		var was config.AgentDef
-		if err := yaml.Unmarshal(raw, &was); err != nil {
-			return p, false, refuse("%s: %v; nothing written", cur.SourceFile, err)
-		}
-		was.SourceFile = cur.SourceFile
-		p.before = was.Tools
-		p.beforeExec = was.Exec.Allow
-		p.beforeSpawn = was.MaySpawn
-		if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
-			return p, false, refuse("%s: top level is not a mapping; nothing written", cur.SourceFile)
-		}
-		root := doc.Content[0]
-		switch {
-		case req.kind == "tool" && verb == "grant":
-			p.change, err = config.GrantTool(root, req.resource, req.tools, req.mode)
-		case req.kind == "tool":
-			p.change, err = config.RevokeTool(root, req.resource, req.tools, ifModeSet(req))
-		case req.kind == "exec" && verb == "grant":
-			p.change, err = config.GrantExec(root, req.execExe, req.execArgs)
-		case req.kind == "exec":
-			p.change, err = config.RevokeExec(root, req.execExe, req.execArgs)
-		case req.kind == "spawn" && verb == "grant":
-			p.change, err = config.GrantSpawn(root, req.spawnRole, req.spawnWorkflow)
-		case req.kind == "spawn":
-			p.change, err = config.RevokeSpawn(root, req.spawnRole, req.spawnWorkflow)
-		case req.kind == "model" || req.kind == "embedding":
-			model := req.model // "" under revoke: clear
-			if verb == "grant" && !validModel(instCfg, model) {
-				return p, false, refuse("model %q is not defined in the installed configuration; nothing written", origin.Clean(model))
-			}
-			p.change, err = config.SetAgentModel(root, req.kind == "embedding", model)
-		default:
-			return p, false, refuse("internal error: unknown change kind %q; nothing written", req.kind)
-		}
-		if err != nil {
-			return p, false, refuse("%v; nothing written", err)
-		}
-		if p.change.NoOp() {
-			// Before reporting "nothing to do", confirm the decoded agent
-			// genuinely holds nothing the node view missed.
-			if err := noopHeldNothing(req, was); err != nil {
-				return p, false, refuse("%v; edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
-			}
-			return p, true, 0
-		}
-		if p.change.Widened != (verb == "grant") {
-			return p, false, refuse("that request would %s the agent's rights: use `registry %s` for it; nothing written",
-				map[bool]string{true: "widen", false: "narrow"}[p.change.Widened], map[bool]string{true: "grant", false: "revoke"}[p.change.Widened])
-		}
-		// Clearing a field whose value node carries a YAML anchor that is
-		// aliased elsewhere in the file removes the anchor and leaves a dangling
-		// alias. That is caught here with a clear message, before the encode
-		// that would otherwise fail to re-parse with an opaque anchor error.
-		if danglingAlias(&doc) {
-			return p, false, refuse("that edit would remove a YAML anchor that an alias elsewhere in %s still points to; edit the file by hand; nothing written", origin.Clean(cur.SourceFile))
-		}
-		encoded, err := config.EncodeConfigDoc(&doc)
-		if err != nil {
-			return p, false, refuse("%v; nothing written", err)
-		}
-		p.newBytes = encoded
-		sum := sha256.Sum256(p.newBytes)
-		p.digest = hex.EncodeToString(sum[:])
-		if err := yaml.Unmarshal(p.newBytes, &p.def); err != nil {
-			return p, false, refuse("the edited agent file does not parse: %v; nothing written", err)
-		}
-		p.def.SourceFile = cur.SourceFile
-		// The edit may change only the targeted field. A YAML anchor or merge
-		// can make one rewritten node also supply another field (an anchored
-		// value aliased elsewhere, a merged-in model); that second change
-		// would be neither disclosed nor recorded, so it is refused.
-		if !onlyTargetChanged(was, p.def, req) {
-			return p, false, refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
-		}
-		switch req.kind {
-		case "exec":
-			// exec has its own post-check (the decoded allowlist is the before
-			// set plus/minus exactly the one entry, the rest of the block
-			// unchanged); the general net below does not model the exec kind.
-			if !execEditExact(was, p.def, req) {
-				return p, false, refuse("the edit changed the exec block beyond the one entry; edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
-			}
-		case "spawn":
-			// spawn's post-check: the decoded may_spawn list is the before set
-			// plus/minus exactly the one target.
-			if !spawnEditExact(was, p.def, req) {
-				return p, false, refuse("the edit changed may_spawn beyond the one target; edit %s by hand; nothing written", origin.Clean(cur.SourceFile))
-			}
-		default:
-			if err := editTookEffect(req, p.change, was, p.def); err != nil {
-				return p, false, refuse("the edit did not take effect as claimed (%v); edit %s by hand; nothing written", err, origin.Clean(cur.SourceFile))
-			}
-		}
-		if err := control.ValidateGrant(toControlGrant(p, "")); err != nil {
-			return p, false, refuse("%v; nothing written", err)
-		}
-		// Validate the proposed state with the registry's own checks, in
-		// memory: nothing is written unless it passes.
-		cand := workCfg
-		cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
-		cand.Agents[idx] = p.def
-		if _, verrs := registry.Build(cand); len(verrs) > 0 {
-			for _, e := range verrs {
-				_, _ = fmt.Fprintln(out, origin.Clean(e.Error()))
-			}
-			return p, false, refuse("the edited agent would not pass validation in %s; nothing was written", *cfgDir)
-		}
-		return p, false, 0
+		return p, o.kind == outcomeNoop, 0
 	}
 	p, noop, code := propose()
 	if code != 0 {
@@ -1007,6 +877,281 @@ func danglingAlias(n *yaml.Node) bool {
 		return false
 	}
 	return walk(n)
+}
+
+// grantReasonCode names one cause a proposed edit is refused. The set is
+// closed: every refusal of proposeEdit is exactly one of these.
+type grantReasonCode string
+
+const (
+	reasonUnknownAgent     grantReasonCode = "unknown-agent"
+	reasonSpawnOnlyExec    grantReasonCode = "spawn-only-exec"
+	reasonGrantOnlyWidens  grantReasonCode = "grant-only-widens"
+	reasonReadFile         grantReasonCode = "read-file"
+	reasonPlainKeys        grantReasonCode = "plain-keys"
+	reasonYAMLParse        grantReasonCode = "yaml-parse"
+	reasonNotMapping       grantReasonCode = "not-mapping"
+	reasonModelUndefined   grantReasonCode = "model-undefined"
+	reasonUnknownKind      grantReasonCode = "unknown-kind"
+	reasonMutator          grantReasonCode = "mutator"
+	reasonNoopCrossCheck   grantReasonCode = "noop-cross-check"
+	reasonWrongDirection   grantReasonCode = "wrong-direction"
+	reasonDanglingAlias    grantReasonCode = "dangling-alias"
+	reasonEncode           grantReasonCode = "encode"
+	reasonEditNotParse     grantReasonCode = "edited-file-not-parse"
+	reasonOtherFieldChange grantReasonCode = "other-field-changed"
+	reasonExecBeyondEntry  grantReasonCode = "exec-beyond-entry"
+	reasonSpawnBeyondEntry grantReasonCode = "spawn-beyond-target"
+	reasonNoEffect         grantReasonCode = "edit-no-effect"
+	reasonInvalidGrant     grantReasonCode = "invalid-grant"
+	reasonCandidateInvalid grantReasonCode = "candidate-invalid"
+)
+
+// grantReason is why an edit was refused. It carries data only: no path, no
+// directory, no front-end phrasing, so the native renderer and a serve door
+// each build their own message from it.
+type grantReason struct {
+	code       grantReasonCode
+	agent      string   // unknown-agent, spawn-only-exec, grant-only-widens
+	resource   string   // grant-only-widens
+	sourceFile string   // the agent file (config-relative): plain-keys, yaml-parse, not-mapping, noop-cross-check, dangling-alias, other-field-changed, exec/spawn-beyond, edit-no-effect
+	model      string   // model-undefined
+	kind       string   // unknown-kind
+	widened    bool     // wrong-direction: the request would widen (true) or narrow (false)
+	errText    string   // wrapped error text, where the cause wraps one
+	errs       []string // candidate-invalid: the validation errors, one per entry
+}
+
+type grantOutcomeKind int
+
+const (
+	outcomeDisclosure grantOutcomeKind = iota // a valid edit, proposed
+	outcomeNoop                               // the request changes nothing
+	outcomeRefusal                            // refused; reason says why
+)
+
+// grantOutcome is the result of proposeEdit: a disclosure (the edit, its
+// bytes and digest), a no-op, or a refusal with its reason.
+type grantOutcome struct {
+	kind        grantOutcomeKind
+	change      config.GrantChange
+	def         config.AgentDef
+	newBytes    []byte
+	digest      string // lowercase hex sha256 of newBytes (disclosure)
+	before      []config.ToolGrant
+	beforeExec  []config.ExecEntry
+	beforeSpawn []config.SpawnTarget
+	reason      grantReason // refusal only
+}
+
+// proposeEdit is the one in-memory mutation of an agent file, decided against
+// the loaded working and installed configurations. It does no I/O of its own:
+// the agent file's bytes come from readAgentFile (the caller's), and it writes
+// nothing and never exits. Everything after the mutation (direction, consent
+// digest, validation candidate) derives from the bytes the node serializes to.
+func proposeEdit(verb string, req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
+	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
+	agent := req.agent
+	idx := slices.IndexFunc(workCfg.Agents, func(a config.AgentDef) bool { return a.Name == agent })
+	if idx < 0 {
+		return refuse(grantReason{code: reasonUnknownAgent, agent: agent})
+	}
+	cur := workCfg.Agents[idx]
+	sf := cur.SourceFile
+	// A spawn-only (enrolled) agent can never hold exec: refuse up front,
+	// before any mutation, with the reason.
+	if req.kind == "exec" && cur.SpawnOnly() {
+		return refuse(grantReason{code: reasonSpawnOnlyExec, agent: agent})
+	}
+	// An explicit read-only on a grant the agent already holds read-write
+	// is a narrowing, whatever else the request adds: wrong verb.
+	if verb == "grant" && req.kind == "tool" && req.modeSet && req.mode == "read-only" {
+		for _, g := range cur.Tools {
+			if g.Resource == req.resource && g.Mode == "read-write" {
+				return refuse(grantReason{code: reasonGrantOnlyWidens, agent: agent, resource: req.resource})
+			}
+		}
+	}
+	raw, err := readAgentFile(sf)
+	if err != nil {
+		return refuse(grantReason{code: reasonReadFile, errText: err.Error()})
+	}
+	// The bytes just read must pass the same byte-level rules the loader
+	// applies (plain keys, no binary or null-element scalars, one document),
+	// so the node the mutator edits reads the same through the decoder and
+	// the node view, and no second document is dropped by the rewrite.
+	if err := config.CheckPlainKeys(raw); err != nil {
+		return refuse(grantReason{code: reasonPlainKeys, sourceFile: sf, errText: err.Error()})
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return refuse(grantReason{code: reasonYAMLParse, sourceFile: sf, errText: err.Error()})
+	}
+	// The decoded before-state of the very bytes the mutator edits.
+	var was config.AgentDef
+	if err := yaml.Unmarshal(raw, &was); err != nil {
+		return refuse(grantReason{code: reasonYAMLParse, sourceFile: sf, errText: err.Error()})
+	}
+	was.SourceFile = sf
+	out := grantOutcome{before: was.Tools, beforeExec: was.Exec.Allow, beforeSpawn: was.MaySpawn}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return refuse(grantReason{code: reasonNotMapping, sourceFile: sf})
+	}
+	root := doc.Content[0]
+	switch {
+	case req.kind == "tool" && verb == "grant":
+		out.change, err = config.GrantTool(root, req.resource, req.tools, req.mode)
+	case req.kind == "tool":
+		out.change, err = config.RevokeTool(root, req.resource, req.tools, ifModeSet(req))
+	case req.kind == "exec" && verb == "grant":
+		out.change, err = config.GrantExec(root, req.execExe, req.execArgs)
+	case req.kind == "exec":
+		out.change, err = config.RevokeExec(root, req.execExe, req.execArgs)
+	case req.kind == "spawn" && verb == "grant":
+		out.change, err = config.GrantSpawn(root, req.spawnRole, req.spawnWorkflow)
+	case req.kind == "spawn":
+		out.change, err = config.RevokeSpawn(root, req.spawnRole, req.spawnWorkflow)
+	case req.kind == "model" || req.kind == "embedding":
+		model := req.model // "" under revoke: clear
+		if verb == "grant" && !validModel(instCfg, model) {
+			return refuse(grantReason{code: reasonModelUndefined, model: model})
+		}
+		out.change, err = config.SetAgentModel(root, req.kind == "embedding", model)
+	default:
+		return refuse(grantReason{code: reasonUnknownKind, kind: req.kind})
+	}
+	if err != nil {
+		return refuse(grantReason{code: reasonMutator, errText: err.Error()})
+	}
+	if out.change.NoOp() {
+		// Before reporting "nothing to do", confirm the decoded agent
+		// genuinely holds nothing the node view missed.
+		if err := noopHeldNothing(req, was); err != nil {
+			return refuse(grantReason{code: reasonNoopCrossCheck, sourceFile: sf, errText: err.Error()})
+		}
+		out.kind = outcomeNoop
+		return out
+	}
+	if out.change.Widened != (verb == "grant") {
+		return refuse(grantReason{code: reasonWrongDirection, widened: out.change.Widened})
+	}
+	// Clearing a field whose value node carries a YAML anchor that is
+	// aliased elsewhere in the file removes the anchor and leaves a dangling
+	// alias. That is caught here with a clear message, before the encode
+	// that would otherwise fail to re-parse with an opaque anchor error.
+	if danglingAlias(&doc) {
+		return refuse(grantReason{code: reasonDanglingAlias, sourceFile: sf})
+	}
+	encoded, err := config.EncodeConfigDoc(&doc)
+	if err != nil {
+		return refuse(grantReason{code: reasonEncode, errText: err.Error()})
+	}
+	out.newBytes = encoded
+	sum := sha256.Sum256(out.newBytes)
+	out.digest = hex.EncodeToString(sum[:])
+	if err := yaml.Unmarshal(out.newBytes, &out.def); err != nil {
+		return refuse(grantReason{code: reasonEditNotParse, errText: err.Error()})
+	}
+	out.def.SourceFile = sf
+	// The edit may change only the targeted field. A YAML anchor or merge
+	// can make one rewritten node also supply another field (an anchored
+	// value aliased elsewhere, a merged-in model); that second change
+	// would be neither disclosed nor recorded, so it is refused.
+	if !onlyTargetChanged(was, out.def, req) {
+		return refuse(grantReason{code: reasonOtherFieldChange, sourceFile: sf})
+	}
+	switch req.kind {
+	case "exec":
+		// exec has its own post-check (the decoded allowlist is the before
+		// set plus/minus exactly the one entry, the rest of the block
+		// unchanged); the general net below does not model the exec kind.
+		if !execEditExact(was, out.def, req) {
+			return refuse(grantReason{code: reasonExecBeyondEntry, sourceFile: sf})
+		}
+	case "spawn":
+		// spawn's post-check: the decoded may_spawn list is the before set
+		// plus/minus exactly the one target.
+		if !spawnEditExact(was, out.def, req) {
+			return refuse(grantReason{code: reasonSpawnBeyondEntry, sourceFile: sf})
+		}
+	default:
+		if err := editTookEffect(req, out.change, was, out.def); err != nil {
+			return refuse(grantReason{code: reasonNoEffect, sourceFile: sf, errText: err.Error()})
+		}
+	}
+	if err := control.ValidateGrant(toControlGrant(grantProposal{change: out.change, def: out.def}, "")); err != nil {
+		return refuse(grantReason{code: reasonInvalidGrant, errText: err.Error()})
+	}
+	// Validate the proposed state with the registry's own checks, in
+	// memory: nothing is written unless it passes.
+	cand := workCfg
+	cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
+	cand.Agents[idx] = out.def
+	if _, verrs := registry.Build(cand); len(verrs) > 0 {
+		errs := make([]string, len(verrs))
+		for i, e := range verrs {
+			errs[i] = e.Error()
+		}
+		return refuse(grantReason{code: reasonCandidateInvalid, errs: errs})
+	}
+	out.kind = outcomeDisclosure
+	return out
+}
+
+// renderGrantRefusal prints a refusal for the terminal exactly as the CLI
+// always has and returns the exit code. It is the only place that knows the
+// configuration directory and the CLI suffixes.
+func renderGrantRefusal(out io.Writer, verb, cfgDir string, r grantReason) int {
+	refuse := func(format string, a ...any) int {
+		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)
+		return 1
+	}
+	agent := origin.Clean(r.agent)
+	sf := origin.Clean(r.sourceFile)
+	switch r.code {
+	case reasonUnknownAgent:
+		return refuse("%q is not an agent in %s; nothing written", agent, cfgDir)
+	case reasonSpawnOnlyExec:
+		return refuse("%q is a spawn-only agent (enrolled with provenance) and can never hold exec; nothing written", agent)
+	case reasonGrantOnlyWidens:
+		return refuse("grant only widens; %q holds %q read-write, to narrow it use `registry revoke %s --tool %s --mode read-only`; nothing written",
+			agent, origin.Clean(r.resource), agent, origin.Clean(r.resource))
+	case reasonPlainKeys:
+		return refuse("%s: %s; edit the file by hand; nothing written", r.sourceFile, r.errText)
+	case reasonYAMLParse:
+		return refuse("%s: %s; nothing written", r.sourceFile, r.errText)
+	case reasonNotMapping:
+		return refuse("%s: top level is not a mapping; nothing written", r.sourceFile)
+	case reasonModelUndefined:
+		return refuse("model %q is not defined in the installed configuration; nothing written", origin.Clean(r.model))
+	case reasonUnknownKind:
+		return refuse("internal error: unknown change kind %q; nothing written", r.kind)
+	case reasonReadFile, reasonMutator, reasonEncode, reasonInvalidGrant:
+		return refuse("%s; nothing written", r.errText)
+	case reasonNoopCrossCheck:
+		return refuse("%s; edit %s by hand; nothing written", r.errText, sf)
+	case reasonWrongDirection:
+		return refuse("that request would %s the agent's rights: use `registry %s` for it; nothing written",
+			map[bool]string{true: "widen", false: "narrow"}[r.widened], map[bool]string{true: "grant", false: "revoke"}[r.widened])
+	case reasonDanglingAlias:
+		return refuse("that edit would remove a YAML anchor that an alias elsewhere in %s still points to; edit the file by hand; nothing written", sf)
+	case reasonEditNotParse:
+		return refuse("the edited agent file does not parse: %s; nothing written", r.errText)
+	case reasonOtherFieldChange:
+		return refuse("the edit would also change another field through a YAML anchor or merge key (<<); edit %s by hand; nothing written", sf)
+	case reasonExecBeyondEntry:
+		return refuse("the edit changed the exec block beyond the one entry; edit %s by hand; nothing written", sf)
+	case reasonSpawnBeyondEntry:
+		return refuse("the edit changed may_spawn beyond the one target; edit %s by hand; nothing written", sf)
+	case reasonNoEffect:
+		return refuse("the edit did not take effect as claimed (%s); edit %s by hand; nothing written", r.errText, sf)
+	case reasonCandidateInvalid:
+		for _, e := range r.errs {
+			_, _ = fmt.Fprintln(out, origin.Clean(e))
+		}
+		return refuse("the edited agent would not pass validation in %s; nothing was written", cfgDir)
+	}
+	return refuse("internal error: unknown refusal %q; nothing written", string(r.code))
 }
 
 // ifModeSet is the narrowing mode a revoke asks for: empty unless --mode was
