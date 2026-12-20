@@ -333,3 +333,26 @@ const (
 	PullBodyBusy          = "control ledger busy; retry"
 	PullBodyNotSigned     = "installed configuration is not yet signed; retry"
 )
+
+// GrantRequest is the body of a registry grant/revoke request. The verb
+// (grant or revoke) is not a field: over HTTP it is the path, and the CLI
+// already holds it. Kind selects which of the remaining fields apply:
+// "tool" (Resource, Tools, Mode), "model" or "embedding" (Model), "exec"
+// (ExecExe, ExecArgs) or "spawn" (SpawnRole, SpawnWorkflow).
+//
+// Mode is a pointer so "absent" (nil) stays distinct from an explicit value
+// (including "read-only") across the wire; omitempty on a pointer drops only
+// nil, never a set value. Tools and ExecArgs carry no omitempty so a
+// nil/empty list round-trips as written rather than being erased.
+type GrantRequest struct {
+	Kind          string   `json:"kind"`
+	Agent         string   `json:"agent"`
+	Resource      string   `json:"resource,omitempty"`
+	Tools         []string `json:"tools"`
+	Mode          *string  `json:"mode,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	ExecExe       string   `json:"exec_exe,omitempty"`
+	ExecArgs      []string `json:"exec_args"`
+	SpawnRole     string   `json:"spawn_role,omitempty"`
+	SpawnWorkflow string   `json:"spawn_workflow,omitempty"`
+}

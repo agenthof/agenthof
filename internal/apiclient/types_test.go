@@ -148,3 +148,39 @@ func TestActivePredicate(t *testing.T) {
 		}
 	}
 }
+
+func TestGrantRequestRoundTripPerKind(t *testing.T) {
+	ro := "read-only"
+	for _, in := range []GrantRequest{
+		{Kind: "tool", Agent: "a", Resource: "fs", Tools: []string{"read", "list"}, Mode: &ro},
+		{Kind: "model", Agent: "a", Model: "m1"},
+		{Kind: "embedding", Agent: "a", Model: "e1"},
+		{Kind: "exec", Agent: "a", ExecExe: "/bin/ls", ExecArgs: []string{"-l"}},
+		{Kind: "spawn", Agent: "a", SpawnRole: "r", SpawnWorkflow: "w"},
+	} {
+		if got := roundTrip(t, in); !reflect.DeepEqual(got, in) {
+			t.Errorf("%s: got %+v, want %+v", in.Kind, got, in)
+		}
+	}
+}
+
+func TestGrantRequestModeTriState(t *testing.T) {
+	absent := roundTrip(t, GrantRequest{Kind: "tool", Agent: "a"})
+	if absent.Mode != nil {
+		t.Fatalf("absent mode became %q", *absent.Mode)
+	}
+	ro := "read-only"
+	set := roundTrip(t, GrantRequest{Kind: "tool", Agent: "a", Mode: &ro})
+	if set.Mode == nil || *set.Mode != "read-only" {
+		t.Fatalf("explicit read-only lost: %v", set.Mode)
+	}
+	empty := ""
+	e := roundTrip(t, GrantRequest{Kind: "tool", Agent: "a", Mode: &empty})
+	if e.Mode == nil {
+		t.Fatal("explicit empty mode collapsed to absent")
+	}
+	data, _ := json.Marshal(GrantRequest{Kind: "tool", Agent: "a"})
+	if strings.Contains(string(data), `"mode"`) {
+		t.Errorf("absent mode was serialised: %s", data)
+	}
+}
