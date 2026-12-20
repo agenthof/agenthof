@@ -36,6 +36,14 @@ const msgInstalledNotRecorded = "installed; event NOT recorded"
 // answers "not yet signed" until config sign repairs it.
 const msgInstalledNotSigned = "installed; signature NOT written"
 
+// msgInstalledCompanionNotRecorded: the install is recorded but the companion
+// (grant/revoke) event is not; the caller must not treat it as a clean success.
+const msgInstalledCompanionNotRecorded = "installed; companion event NOT recorded"
+
+// applyCompanionAppend appends the Companion event; a variable so a test can
+// force its failure after a real install append.
+var applyCompanionAppend = control.Append
+
 // msgLockBusy is printed, after the command's own prefix, when another
 // process holds the installed-configuration writer lock (or, at the
 // ledger-writable check, the ledger's own flock) past the lock timeout.
@@ -120,23 +128,34 @@ type applyRequest struct {
 	AllowBootstrap bool
 	// Origin is nil on the CLI; via:"api" from the server.
 	Origin *origin.Origin
+	// TolerateBaseline (door-only, default off) rejects the candidate only on
+	// validation findings the edit INTRODUCES: findings already present in the
+	// installed configuration (a kill-switch disabled-agent-ref) are tolerated.
+	// With nothing installed there is no baseline and the apply is unchanged.
+	TolerateBaseline bool
+	// Companion (door-only, default nil) is one extra event — a grant/revoke
+	// record — appended inside the writer lock straight after the install
+	// event, so nothing can land between them. Its append failing yields
+	// applyInstalledCompanionFailed, never a clean success.
+	Companion *control.Event
 }
 
 // applyKind is the terminal outcome of applyConfig.
 type applyKind int
 
 const (
-	applyInstalled            applyKind = iota // success recorded (Bootstrap when nothing was installed)
-	applyLedgerDamaged                         // control.Writable failed; nothing recorded; the caller prints the repair hint
-	applyBusy                                  // the writer lock (or the ledger flock) is held elsewhere; nothing recorded
-	applyRotationIncomplete                    // the active segment is sealed and not yet rotated; nothing recorded; the caller prints the completion hint
-	applyRefused                               // recorded refused/not_authorized
-	applyPreconditionFailed                    // CAS mismatch; nothing recorded
-	applyRejected                              // recorded rejected/validation_failed
-	applyError                                 // recorded error/io_error
-	applyAppendFailed                          // a terminal append itself failed (printed, exit 1)
-	applyInstalledNotRecorded                  // committed; the success append failed
-	applyInstalledNotSigned                    // committed and recorded; signing is configured and the signature could not be written
+	applyInstalled                applyKind = iota // success recorded (Bootstrap when nothing was installed)
+	applyLedgerDamaged                             // control.Writable failed; nothing recorded; the caller prints the repair hint
+	applyBusy                                      // the writer lock (or the ledger flock) is held elsewhere; nothing recorded
+	applyRotationIncomplete                        // the active segment is sealed and not yet rotated; nothing recorded; the caller prints the completion hint
+	applyRefused                                   // recorded refused/not_authorized
+	applyPreconditionFailed                        // CAS mismatch; nothing recorded
+	applyRejected                                  // recorded rejected/validation_failed
+	applyError                                     // recorded error/io_error
+	applyAppendFailed                              // a terminal append itself failed (printed, exit 1)
+	applyInstalledNotRecorded                      // committed; the success append failed
+	applyInstalledNotSigned                        // committed and recorded; signing is configured and the signature could not be written
+	applyInstalledCompanionFailed                  // committed and recorded, but the Companion event's append failed (it is NOT recorded)
 )
 
 // applyOutcome is what both callers read; every line the CLI prints was
@@ -314,6 +333,9 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	// 8. Build + the no-apply floor.
 	_, valErrs := registry.Build(cfg)
 	valErrs = append(valErrs, applyFloorErrors(cfg)...)
+	if req.TolerateBaseline && installed && len(valErrs) > 0 {
+		valErrs = introducedFindings(valErrs, store, currentHash)
+	}
 	for _, e := range valErrs {
 		_, _ = fmt.Fprintln(out, e.Error())
 		a.res.Errors = append(a.res.Errors, e)
@@ -368,12 +390,51 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	if res.Kind != applyInstalled {
 		return res
 	}
+	// 11b. The companion event, in the same lock, directly after the install.
+	if c := req.Companion; c != nil {
+		if _, err := applyCompanionAppend(req.ControlLog, *c); err != nil {
+			_, _ = fmt.Fprintln(out, err)
+			_, _ = fmt.Fprintln(out, msgInstalledCompanionNotRecorded)
+			// The install stands recorded, so it is still signed; the kind
+			// stays the companion failure whatever the sign step reports.
+			signed := a.sign()
+			signed.Kind = applyInstalledCompanionFailed
+			return signed
+		}
+	}
 	// 12. Sign — only a RECORDED install: the payload binds the record's seq
 	// and time, so an install whose append failed stays
 	// installed_not_recorded and is never relabelled. Opt-in: with no key
 	// file this is the unsigned success. Configured and failing, the install
 	// stands recorded; only the signature is missing, and the remedy is named.
 	return a.sign()
+}
+
+// findingKey identifies a validation finding by code, entity and message —
+// not file, so a finding that merely moved files is still the same finding.
+func findingKey(e registry.ValidationError) [3]string { return [3]string{e.Code, e.Entity, e.Msg} }
+
+// introducedFindings returns the candidate findings absent from the installed
+// baseline's own findings (same Build + apply-floor validation). A baseline
+// that cannot be loaded tolerates nothing.
+func introducedFindings(candidate []registry.ValidationError, store, installedHash string) []registry.ValidationError {
+	base, loadErrs := config.LoadDir(config.SnapshotDir(store, installedHash))
+	if len(loadErrs) > 0 {
+		return candidate
+	}
+	_, baseErrs := registry.Build(base)
+	baseErrs = append(baseErrs, applyFloorErrors(base)...)
+	known := map[[3]string]bool{}
+	for _, e := range baseErrs {
+		known[findingKey(e)] = true
+	}
+	var out []registry.ValidationError
+	for _, e := range candidate {
+		if !known[findingKey(e)] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // sign is step 12. The crash hook fires only once signing is known to be

@@ -420,3 +420,105 @@ func TestApplyConfigStressSmoke(t *testing.T) {
 }
 
 func TestNothing(t *testing.T) {}
+
+// disabledBaseline bootstraps the sample, then disables coder through the
+// kill switch, so the installed configuration carries a disabled-agent-ref
+// that a plain apply of the same directory would reject.
+func disabledBaseline(t *testing.T) (root, ctl string) {
+	t.Helper()
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root = writeSample(t)
+	ctl, _ = bootstrapped(t, root)
+	var out bytes.Buffer
+	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "platform-eng"}, &out); code != 0 {
+		t.Fatalf("disable: %d\n%s", code, out.String())
+	}
+	return root, ctl
+}
+
+func TestApplyTolerateBaseline(t *testing.T) {
+	root, ctl := disabledBaseline(t)
+	writeFileIn(t, root, "agents/planner.yaml", "name: planner\nmodel: fast\ninstruction: plan harder\noutput: plan\nendpoint: http://127.0.0.1:1\n")
+	coder := filepath.Join(root, "agents", "coder.yaml")
+	data, _ := os.ReadFile(coder)
+	if err := os.WriteFile(coder, append(data, []byte("enabled: false\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req := applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root)}
+
+	if res := applyConfig(req, io.Discard); res.Kind != applyRejected {
+		t.Fatalf("without tolerance the pre-existing finding rejects: %+v", res)
+	}
+	req.TolerateBaseline = true
+	if res := applyConfig(req, io.Discard); res.Kind != applyInstalled {
+		t.Fatalf("pre-existing finding must be tolerated: %+v", res)
+	}
+
+	// A NEW finding is still rejected under tolerance.
+	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
+	var out bytes.Buffer
+	res := applyConfig(req, &out)
+	if res.Kind != applyRejected || !strings.Contains(out.String(), "ghost") {
+		t.Fatalf("introduced finding must reject: %+v\n%s", res, out.String())
+	}
+	if strings.Contains(out.String(), "disabled in the registry") {
+		t.Fatalf("tolerated finding must not be printed: %s", out.String())
+	}
+}
+
+func TestApplyTolerateBaselineNothingInstalledIsUnchanged(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := writeSample(t)
+	coder := filepath.Join(root, "agents", "coder.yaml")
+	data, _ := os.ReadFile(coder)
+	if err := os.WriteFile(coder, append(data, []byte("enabled: false\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true, TolerateBaseline: true}, io.Discard)
+	if res.Kind != applyRejected {
+		t.Fatalf("no baseline, no tolerance: %+v", res)
+	}
+}
+
+func TestApplyCompanionRecordedInOrder(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := writeSample(t)
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	var out bytes.Buffer
+	comp := &control.Event{Action: "grant", Agent: "planner", Outcome: "success", Invoker: admin, Witness: control.CaptureWitness(), Grant: &control.GrantChange{Kind: "model", To: "fast", Widened: true, AcceptSHA256: strings.Repeat("a", 64)}}
+	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true, Companion: comp}, &out)
+	if res.Kind != applyInstalled {
+		t.Fatalf("%+v\n%s", res, out.String())
+	}
+	ev := controlEvents(t, ctl)
+	if len(ev) != 2 || ev[0].Action != "apply" || ev[1].Action != "grant" {
+		t.Fatalf("want apply then grant: %+v", ev)
+	}
+}
+
+func TestApplyCompanionAppendFailureIsDistinct(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := writeSample(t)
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	old := applyCompanionAppend
+	t.Cleanup(func() { applyCompanionAppend = old })
+	applyCompanionAppend = func(string, control.Event) (ledger.Head, error) { return ledger.Head{}, errors.New("boom") }
+	var out bytes.Buffer
+	comp := &control.Event{Action: "grant", Outcome: "success", Invoker: admin, Witness: control.CaptureWitness(), Grant: &control.GrantChange{Kind: "model", To: "fast", Widened: true, AcceptSHA256: strings.Repeat("a", 64)}}
+	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true, Companion: comp}, &out)
+	if res.Kind != applyInstalledCompanionFailed || res.ConfigHash == "" || !strings.Contains(out.String(), msgInstalledCompanionNotRecorded) {
+		t.Fatalf("%+v\n%s", res, out.String())
+	}
+	if ev := controlEvents(t, ctl); len(ev) != 1 || ev[0].Action != "apply" {
+		t.Fatalf("install recorded, companion not: %+v", ev)
+	}
+}
+
+func TestApplyDefaultHasNoCompanion(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	ctl, _ := bootstrapped(t, writeSample(t))
+	if ev := controlEvents(t, ctl); len(ev) != 1 {
+		t.Fatalf("default apply appends exactly one event: %+v", ev)
+	}
+}
