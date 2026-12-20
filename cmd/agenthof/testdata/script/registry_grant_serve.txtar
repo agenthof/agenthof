@@ -30,7 +30,7 @@ unchanged disclosed installed control.jsonl
 
 # --accept without the installed hash is a usage error (exit 2)
 ! exec agenthof registry grant orch --tool docs --tools read --server $SERVER --accept sha256:$DIGEST
-stdout '--accept with --server needs --if-installed'
+stdout '--accept against a server needs --if-installed'
 
 # the committing phase installs: the edit is the disclosed one, the record
 # carries the way in

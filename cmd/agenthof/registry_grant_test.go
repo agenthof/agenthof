@@ -34,6 +34,10 @@ tools:
 func grantEnv(t *testing.T, role string, agentYAML string) (cfgDir, controlLog string) {
 	t.Helper()
 	t.Setenv("AGENTHOF_TOKEN", "")
+	// grant/revoke now honour AGENTHOF_SERVER (as apply/run/ask do), so a
+	// developer's exported variable would reroute a local case to a server.
+	// Clear it; tests that exercise the env set it themselves.
+	t.Setenv("AGENTHOF_SERVER", "")
 	if role == "" {
 		role = "control: [apply, grant, revoke]"
 	}
@@ -1253,6 +1257,9 @@ func TestGrantExecAuthorizedByVerb(t *testing.T) {
 func spawnEnv(t *testing.T) (cfgDir, controlLog string) {
 	t.Helper()
 	t.Setenv("AGENTHOF_TOKEN", "")
+	// grant/revoke honour AGENTHOF_SERVER; clear it so a developer's exported
+	// variable cannot reroute these local cases to a server (see grantEnv).
+	t.Setenv("AGENTHOF_SERVER", "")
 	cfgDir = t.TempDir()
 	writeTree(t, cfgDir, map[string]string{
 		"agents/orch.yaml":      "name: orch\nmodel: fast\ninstruction: route\noutput: text\nendpoint: http://127.0.0.1:8080/\nmay_spawn:\n  - {role: builder, workflow: build}\n",
