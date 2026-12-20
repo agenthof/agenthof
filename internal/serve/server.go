@@ -303,6 +303,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/runs/{id}/resume", s.authed(s.resumeRun))
 	s.mux.HandleFunc("GET /v1/investigate", s.authed(s.investigate))
 	s.mux.HandleFunc("POST /v1/config/apply", s.authed(s.applyConfig))
+	s.mux.HandleFunc("POST /v1/config/grant", s.authed(s.grantConfig("grant")))
+	s.mux.HandleFunc("POST /v1/config/revoke", s.authed(s.grantConfig("revoke")))
 	s.mux.HandleFunc("GET /v1/config", s.authed(s.getConfig))
 	s.mux.HandleFunc("GET /v1/config/hash", s.authed(s.getConfigHash))
 }

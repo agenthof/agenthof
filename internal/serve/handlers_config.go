@@ -1,17 +1,20 @@
 package serve
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/config"
+	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/origin"
 )
@@ -184,6 +187,189 @@ func (s *Server) answerApply(w http.ResponseWriter, inv identity.Invoker, res ap
 		s.logger.Info("config apply", "invoker", inv.Subject, "status", res.Status, "config_hash", res.ConfigHash)
 	} else {
 		s.logger.Warn("config apply", "invoker", inv.Subject, "status", res.Status, "config_hash", res.ConfigHash)
+	}
+	writeJSON(w, code, res)
+}
+
+// grantKinds is the closed set of kinds the door accepts; grantWireProblem
+// rejects, per kind, every field that does not belong to it.
+var grantKinds = map[string]bool{"tool": true, "model": true, "embedding": true, "exec": true, "spawn": true}
+
+// grantWireProblem validates the wire request's shape and returns the first
+// problem, in wire vocabulary (field names, not CLI flags). The host
+// re-validates semantics; this is the untrusted-input gate. An empty list is
+// the same as an absent one, as the host treats it.
+func grantWireProblem(req apiclient.GrantRequest) string {
+	if req.Agent == "" {
+		return "agent is required"
+	}
+	if req.Kind == "" {
+		return "kind is required"
+	}
+	if !grantKinds[req.Kind] {
+		return "kind must be tool, model, embedding, exec or spawn"
+	}
+	stray := func(field string) string { return field + " does not apply to kind " + req.Kind }
+	if req.Kind != "tool" {
+		switch {
+		case req.Resource != "":
+			return stray("resource")
+		case len(req.Tools) > 0:
+			return stray("tools")
+		case req.Mode != nil:
+			return stray("mode")
+		}
+	}
+	if req.Kind != "model" && req.Kind != "embedding" && req.Model != "" {
+		return stray("model")
+	}
+	if req.Kind != "exec" {
+		switch {
+		case req.ExecExe != "":
+			return stray("exec_exe")
+		case len(req.ExecArgs) > 0:
+			return stray("exec_args")
+		}
+	}
+	if req.Kind != "spawn" {
+		switch {
+		case req.SpawnRole != "":
+			return stray("spawn_role")
+		case req.SpawnWorkflow != "":
+			return stray("spawn_workflow")
+		}
+	}
+	if strings.Contains(req.SpawnRole, "/") {
+		return "spawn_role must not contain /"
+	}
+	return ""
+}
+
+// grantIfMatch reads the optional If-Match baseline: absent is "" (a dry run,
+// or a commit the host will refuse as half-specified); present must be one
+// sha256:<hex> value, optionally quoted, lowercase hex.
+func grantIfMatch(h http.Header) (string, string) {
+	vals := h.Values("If-Match")
+	if len(vals) == 0 {
+		return "", ""
+	}
+	v := strings.TrimSpace(vals[0])
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	if len(vals) != 1 || !ifMatchPattern.MatchString(v) {
+		return "", "If-Match must be a single sha256: followed by 64 lowercase hex digits"
+	}
+	return v, ""
+}
+
+// grantConfig returns the handler for POST /v1/config/{grant,revoke}; the
+// verb is the route, never the body. The two phases are the host's call: a
+// dry-run disclosure carries neither accept nor If-Match, a commit carries
+// both (accept = the disclosed digest, in the body; If-Match = the disclosed
+// installed hash), and exactly one is a bad_request the host reports.
+func (s *Server) grantConfig(verb string) authedHandler {
+	return func(w http.ResponseWriter, r *http.Request, inv identity.Invoker, _ string) {
+		release, ok := s.admit()
+		if !ok {
+			http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		defer release()
+
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, apiclient.MaxApplyBody))
+		if err != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "malformed request body", http.StatusBadRequest)
+			return
+		}
+		if !utf8.Valid(body) {
+			http.Error(w, "request body is not valid UTF-8", http.StatusBadRequest)
+			return
+		}
+		var gb struct {
+			apiclient.GrantRequest
+			Accept string `json:"accept,omitempty"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&gb); err != nil || dec.More() {
+			http.Error(w, "malformed request body", http.StatusBadRequest)
+			return
+		}
+		if problem := grantWireProblem(gb.GrantRequest); problem != "" {
+			http.Error(w, problem, http.StatusBadRequest)
+			return
+		}
+		ifMatch, problem := grantIfMatch(r.Header)
+		if problem != "" {
+			http.Error(w, problem, http.StatusBadRequest)
+			return
+		}
+
+		via := originFrom(r, s.cfg.ServerHost)
+		res := s.cfg.Config.Grant(inv, verb, gb.GrantRequest, gb.Accept, ifMatch, via)
+		s.answerGrant(w, inv, verb, res)
+	}
+}
+
+// answerGrant maps a host outcome to its status, headers and body. 412 (the
+// installed config moved) and 409 (busy) are distinct and never conflated.
+func (s *Server) answerGrant(w http.ResponseWriter, inv identity.Invoker, verb string, res apiclient.GrantResult) {
+	code := http.StatusInternalServerError
+	switch res.Outcome {
+	case apiclient.GrantDisclosure, apiclient.GrantNoop:
+		code = http.StatusOK
+	case apiclient.GrantInstalled:
+		code = http.StatusOK
+		if res.ConfigHash != "" {
+			w.Header().Set("ETag", `"`+res.ConfigHash+`"`)
+		}
+	case apiclient.GrantPreconditionFailed:
+		code = http.StatusPreconditionFailed
+		if res.CurrentHash != "" {
+			w.Header().Set("ETag", `"`+res.CurrentHash+`"`)
+		}
+	case apiclient.GrantBusy:
+		ra := res.RetryAfter
+		if ra <= 0 {
+			ra = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(ra))
+		code = http.StatusConflict
+	case apiclient.GrantRefused:
+		code = http.StatusUnprocessableEntity
+		if res.Reason == control.CodeNotAuthorized || res.Reason == control.CodeNotOnRecord {
+			code = http.StatusForbidden
+		}
+	case apiclient.GrantBadRequest:
+		code = http.StatusBadRequest
+	case apiclient.GrantInstalledNotRecorded:
+		// the install stands: the client must learn the hash and head
+		if res.ConfigHash != "" {
+			w.Header().Set("ETag", `"`+res.ConfigHash+`"`)
+		}
+		res.Message = apiclient.ReasonNotRecorded
+	case apiclient.GrantError:
+		// The host's text can name store paths; only its fixed reason codes
+		// pass through, anything else is the generic one.
+		switch res.Message {
+		case apiclient.ReasonLedgerDamaged, apiclient.ReasonRotationIncomplete, apiclient.ReasonNotRecorded:
+		default:
+			res.Message = apiclient.ReasonStoreUnusable
+		}
+		res = apiclient.GrantResult{Outcome: apiclient.GrantError, Message: res.Message}
+	default:
+		res = apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonStoreUnusable}
+	}
+	if code == http.StatusOK || code == http.StatusPreconditionFailed || code == http.StatusConflict {
+		s.logger.Info("config "+verb, "invoker", inv.Subject, "outcome", res.Outcome)
+	} else {
+		s.logger.Warn("config "+verb, "invoker", inv.Subject, "outcome", res.Outcome, "status", code)
 	}
 	writeJSON(w, code, res)
 }
