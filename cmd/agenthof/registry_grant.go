@@ -381,42 +381,23 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		return record("refused", reason, nil, 1)
 	}
 
-	// propose loads the working configuration afresh, decides the edit with
-	// proposeEdit, and renders the outcome for the terminal. It is run once
-	// to decide and again under the lock before writing.
-	propose := func() (p grantProposal, noop bool, code int) {
+	// The caller does the I/O: it reads agent files from the config directory
+	// and loads the working configuration afresh for each of the two passes
+	// (decide, then again under the lock before writing).
+	readAgentFile := func(sf string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(*cfgDir, filepath.FromSlash(sf)))
+	}
+	decide := func() (grantProposal, bool, int) {
 		workCfg, loadErrs := config.LoadDir(*cfgDir)
 		if len(loadErrs) > 0 {
 			for _, e := range loadErrs {
 				_, _ = fmt.Fprintln(out, origin.Clean(e.Error()))
 			}
-			return p, false, refuse("the configuration in %s does not load; fix it before editing", *cfgDir)
+			return grantProposal{}, false, refuse("the configuration in %s does not load; fix it before editing", *cfgDir)
 		}
-		o := proposeEdit(req, workCfg, instCfg, func(sf string) ([]byte, error) {
-			return os.ReadFile(filepath.Join(*cfgDir, filepath.FromSlash(sf)))
-		})
-		switch o.kind {
-		case outcomeRefusal:
-			return p, false, renderGrantRefusal(out, verb, *cfgDir, o.reason)
-		case outcomeNoop:
-			p.beforeExec = o.beforeExec
-			return p, true, 0
-		case outcomeDisclosure:
-			p = grantProposal{
-				path:        filepath.Join(*cfgDir, filepath.FromSlash(o.def.SourceFile)),
-				newBytes:    o.newBytes,
-				change:      o.change,
-				digest:      o.digest,
-				def:         o.def,
-				before:      o.before,
-				beforeExec:  o.beforeExec,
-				beforeSpawn: o.beforeSpawn,
-			}
-			return p, false, 0
-		}
-		return p, false, refuse("internal error: unknown outcome kind %d; nothing written", int(o.kind))
+		return renderGrantOutcome(out, *cfgDir, verb, req, proposeEdit(req, workCfg, instCfg, readAgentFile))
 	}
-	p, noop, code := propose()
+	p, noop, code := decide()
 	if code != 0 {
 		return code
 	}
@@ -471,7 +452,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		return refuse("the installed configuration changed while editing; nothing written; run again")
 	}
 	// Judge the write against the files as they are now.
-	p2, noop, code := propose()
+	p2, noop, code := decide()
 	if code != 0 {
 		return code
 	}
@@ -1105,9 +1086,37 @@ func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile
 	return out
 }
 
+// renderGrantOutcome turns a proposeEdit outcome into what the terminal needs:
+// a refusal is printed exactly as the CLI always has and yields its exit code;
+// a no-op yields noop (the caller reports it); a disclosure yields the proposal
+// to disclose or write. It is the only place that knows the configuration
+// directory and the CLI suffixes.
+func renderGrantOutcome(out io.Writer, cfgDir, verb string, _ grantRequest, o grantOutcome) (p grantProposal, noop bool, code int) {
+	switch o.kind {
+	case outcomeRefusal:
+		return p, false, renderGrantRefusal(out, verb, cfgDir, o.reason)
+	case outcomeNoop:
+		p.beforeExec = o.beforeExec
+		return p, true, 0
+	case outcomeDisclosure:
+		p = grantProposal{
+			path:        filepath.Join(cfgDir, filepath.FromSlash(o.def.SourceFile)),
+			newBytes:    o.newBytes,
+			change:      o.change,
+			digest:      o.digest,
+			def:         o.def,
+			before:      o.before,
+			beforeExec:  o.beforeExec,
+			beforeSpawn: o.beforeSpawn,
+		}
+		return p, false, 0
+	}
+	_, _ = fmt.Fprintf(out, "registry %s: internal error: unknown outcome kind %d; nothing written\n", verb, int(o.kind))
+	return p, false, 1
+}
+
 // renderGrantRefusal prints a refusal for the terminal exactly as the CLI
-// always has and returns the exit code. It is the only place that knows the
-// configuration directory and the CLI suffixes.
+// always has and returns the exit code.
 func renderGrantRefusal(out io.Writer, verb, cfgDir string, r grantReason) int {
 	refuse := func(format string, a ...any) int {
 		_, _ = fmt.Fprintf(out, "registry "+verb+": "+format+"\n", a...)

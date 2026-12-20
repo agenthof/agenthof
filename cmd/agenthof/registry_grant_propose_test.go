@@ -7,8 +7,9 @@ import (
 	"github.com/agenthof/agenthof/internal/config"
 )
 
-// proposeFixture is a loaded working configuration plus the raw agent file,
-// (written to a temp dir and loaded; the agent file is served from memory): the shape proposeEdit takes.
+// proposeFixture builds the inputs proposeEdit takes: a working configuration
+// loaded from a temp dir, an installed configuration, and a reader that serves
+// the raw agent file from memory.
 func proposeFixture(t *testing.T, agentYAML string) (work, inst config.Config, read func(string) ([]byte, error)) {
 	t.Helper()
 	dir := t.TempDir()
