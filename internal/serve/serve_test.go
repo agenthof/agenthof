@@ -137,6 +137,16 @@ type fakeConfigHost struct {
 	result apiclient.ApplyResult
 	pull   PullResult
 	block  chan struct{}
+	grants []fakeGrantCall
+	grant  apiclient.GrantResult // Grant's answer; zero = noop
+}
+
+type fakeGrantCall struct {
+	inv             identity.Invoker
+	verb            string
+	req             apiclient.GrantRequest
+	accept, ifMatch string
+	via             *engine.Origin
 }
 
 type fakeApplyCall struct {
@@ -167,6 +177,16 @@ func (h *fakeConfigHost) last() fakeApplyCall {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.calls[len(h.calls)-1]
+}
+
+func (h *fakeConfigHost) Grant(inv identity.Invoker, verb string, req apiclient.GrantRequest, accept, ifMatch string, via *engine.Origin) apiclient.GrantResult {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.grants = append(h.grants, fakeGrantCall{inv, verb, req, accept, ifMatch, via})
+	if h.grant.Outcome == "" {
+		return apiclient.GrantResult{Outcome: apiclient.GrantNoop}
+	}
+	return h.grant
 }
 
 func (h *fakeConfigHost) Pull(inv identity.Invoker) PullResult {

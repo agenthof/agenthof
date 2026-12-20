@@ -616,12 +616,14 @@ bytes are not; a removed grant takes the comment written above it with it). It t
 re-validates the written configuration, and only then records the event. Any
 failure before that reverts the edit.
 
-**Propose, not install.** Like `enroll`, these verbs write the working
+**Propose, not install (natively).** Like `enroll`, these verbs write the working
 configuration and ledger the decision; they install nothing. What they write
 is a **request**: configuration that is law only once `apply` installs it, and
 that the four doors then enforce. Neither verb gives an agent a capability by
 itself, and a widened grant changes nothing at run time until a recorded
 `apply`.
+Over `serve` there is no working copy, so a committed edit installs: see
+"Over `serve`" below.
 
 ### The record
 
@@ -653,6 +655,84 @@ door only the routes it names; a revoked grant is simply no longer there to
 be used, and `apply` is also what makes that true for the next run. The
 calls are ledgered like any other ([`lifecycle.md`](lifecycle.md)).
 
+### Over `serve`
+
+The same two verbs reach a running `agenthof serve` with an explicit
+`--server <url>` and a token (`--token` or `AGENTHOF_TOKEN`). Unlike `apply`,
+these two verbs do not read `AGENTHOF_SERVER`: with the variable exported and no
+`--server`, they edit the local working copy as always, so
+`registry revoke … && apply --if-installed …` keeps its meaning. The token is
+the caller's identity; `--config`, `--control-log`, `--as` and `--groups` are
+ignored. The edit is made to the server's **installed** configuration, not to
+any working copy.
+
+```
+  client                  serve                                   installed config     control ledger
+    | grant|revoke --server ... (no --accept)                          |                    |
+    |                       |-- caller holds the verb AND apply? -- no -----------------> refused (not_authorized)
+    |                       |-- edit a copy of the installed config   |                    |
+    |  <-- before/after, accept-digest, installed hash (nothing installed, nothing recorded)
+    | ... --accept <digest> --if-installed <hash>                      |                    |
+    |                       |-- installed hash still <hash>? -- no --> 412 (not recorded)
+    |                       |-- recomputed digest == <digest>? -- no --------------------> refused (consent_declined)
+    |                       |-- install the one edited agent file ---->| replaced           |
+    |                       |-- record the install, then the change ------------------------> config applied; grant|revoke
+```
+
+- **Two phases, and the server keeps nothing between them.** A bare
+  invocation only **discloses**: it shows the effective before and after, the
+  `accept-digest` of the edited agent file and the installed configuration's
+  hash, and says nothing was changed. It installs nothing and records
+  nothing of its own. The commit re-runs with `--accept sha256:<digest>
+  --if-installed sha256:<hash>`, both copied from the disclosure; the server
+  re-derives the edit from the installed configuration and refuses a digest
+  that is not the one it just computed. This holds for `revoke` too: over
+  `serve`, a revoke is also disclosed first and committed second, so a bare
+  `revoke --server <url>` changes nothing. (Natively, `revoke` never
+  prompts.)
+- **A commit installs.** The native verbs edit a working copy and leave
+  `apply` to you. Over `serve` there is no working copy: the commit installs
+  the edited configuration through the same path `apply` uses, so the
+  ledger gets the usual `config applied` record followed by the `grant` or
+  `revoke` record, each with the way in (`origin`, via the API). If the
+  server signs installs, the new install is signed; if signing fails the
+  change stands and the client exits 1, naming the remedy.
+- **Authorized twice over.** Because a commit installs, the caller's role must
+  grant both the editing operation (`grant` or `revoke`) and `apply`, judged
+  against the installed roles, and in the disclosure phase as well as the
+  commit, so a caller who may not install is never shown the before and
+  after. A caller lacking either gets `403`, recorded as a refusal.
+- **A moved configuration is `412`.** If the installed configuration changed
+  after the disclosure, the commit is refused with the current hash, nothing is
+  installed and nothing is recorded; run again without `--accept` to see the
+  change against the new configuration. A busy writer lock is `409`. A wrong
+  digest is recorded as `consent_declined`; other refusals (an unknown agent,
+  an edit that would not validate, one a YAML anchor would spread) print and
+  are not recorded, as natively.
+- **A disabled agent does not block an edit.** While the kill switch holds an
+  agent disabled, the installed configuration carries a finding that a
+  workflow still references it. An edit over `serve` is judged on what it
+  introduces: that one inherited finding is tolerated, the agent stays
+  disabled, and every other validation finding (each compliance floor
+  included) still refuses the edit.
+- **Exit codes.** `0` for a disclosure, a no-op, or an installed change; `1`
+  for a refusal, a failed precondition, or a rejected token; `2` for a usage
+  error (a commit needs both `--accept` and `--if-installed`); `13` when the
+  change is installed but its `grant` or `revoke` record is **not** on the
+  ledger — the install stands, so check the server's control ledger rather
+  than retrying blindly.
+
+Two things follow from editing the server's configuration:
+
+- **Your local copy goes stale.** A grant or revoke made over `serve` changes
+  the installed configuration only. A `--config` directory you keep locally is
+  not updated, and a later `apply` from it would install the older
+  rights, undoing the change. Pull the installed configuration
+  (`config pull --server`) before editing locally again.
+- **The witness is the server's.** As for `apply` over the API, the record's
+  witness is the serving host's OS user and hostname; it corroborates nothing
+  about the caller, and the token is the evidence of who asked.
+
 ### What is enforced today, and what is reserved
 
 Only what ships is a guarantee.
@@ -662,8 +742,13 @@ Only what ships is a guarantee.
   and `may_spawn` targets; the per-verb authorization; disclosure and
   digest-bound consent for `grant`; the in-place, validated,
   reverted-on-failure edit; the record.
-- **Reserved, not shipped:** the same edits over `serve`'s HTTP door, so a
-  client reaches them without file access.
+- **Today, over `serve`:** the same edits through an explicit
+  `--server <url>`, so a client reaches them without file access, as a
+  two-phase disclose-then-commit against the server's installed
+  configuration (see "Over `serve`" above). Unlike the native commands, a
+  committed edit over `serve` **installs**.
+- **Reserved, not shipped:** the native-only advisory listed under "Limits"
+  below, as an additive field on the `serve` answer.
 
 ### Limits, stated plainly
 
@@ -673,6 +758,21 @@ Only what ships is a guarantee.
 - **The edit does nothing until applied.** Between the edit and `apply`, the
   working configuration and the installed one differ; the ledger records the
   request, not that it is in force.
+- **Over `serve`, one native advisory is not shown.** The native disclosure
+  notes when revoking an exec entry leaves another entry that still covers the
+  same command. The `serve` answer carries the structured change and the
+  before and after lists, but not that note, and an unsigned install is
+  recognized by its message text rather than a field. Read the before and after
+  lists; adding these as structured fields is reserved.
+- **A crash can leave an install without its grant record.** Over `serve`, if
+  the process dies after the install is recorded but before the `grant` or
+  `revoke` record is appended, the install stands with only its `config
+  applied` record; re-running the same request then finds nothing to change.
+  In the ledger it shows as a `config applied` event via the API with no
+  `grant` or `revoke` after it — the same shape a plain `apply --server`
+  leaves, so compare the before and after snapshots to tell them apart.
+  The ledger is the limited, not-tamper-proof evidence described in
+  [`concepts.md`](concepts.md).
 - **A crash can split the write from the record.** If the process dies after
   the file is edited but before the event is appended, the file is changed
   with no record. And if the append reaches disk but returns an error, the

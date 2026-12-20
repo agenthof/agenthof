@@ -135,6 +135,14 @@ type ConfigHost interface {
 	// of the install and, when the host signs, the operator's signature
 	// over it. An outcome, never an error, and never recorded.
 	Pull(inv identity.Invoker) PullResult
+	// Grant is the two-phase registry grant/revoke over the installed
+	// configuration. verb is "grant" or "revoke". With accept and ifMatch both
+	// empty it is a dry-run disclosure that installs nothing (only a governance
+	// refusal is recorded, in either phase); with
+	// both set (accept = the disclosed digest, ifMatch = the disclosed
+	// installed hash) it commits through the one apply path. An outcome, never
+	// an error.
+	Grant(inv identity.Invoker, verb string, req apiclient.GrantRequest, accept, ifMatch string, via *engine.Origin) apiclient.GrantResult
 }
 
 // PullResult is the host's answer to Pull; Status is one of the Pull*
@@ -295,6 +303,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/runs/{id}/resume", s.authed(s.resumeRun))
 	s.mux.HandleFunc("GET /v1/investigate", s.authed(s.investigate))
 	s.mux.HandleFunc("POST /v1/config/apply", s.authed(s.applyConfig))
+	s.mux.HandleFunc("POST /v1/config/grant", s.authed(s.grantConfig("grant")))
+	s.mux.HandleFunc("POST /v1/config/revoke", s.authed(s.grantConfig("revoke")))
 	s.mux.HandleFunc("GET /v1/config", s.authed(s.getConfig))
 	s.mux.HandleFunc("GET /v1/config/hash", s.authed(s.getConfigHash))
 }

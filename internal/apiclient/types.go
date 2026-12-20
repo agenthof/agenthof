@@ -356,3 +356,63 @@ type GrantRequest struct {
 	SpawnRole     string   `json:"spawn_role,omitempty"`
 	SpawnWorkflow string   `json:"spawn_workflow,omitempty"`
 }
+
+// Grant outcomes: the discriminator of GrantResult. The server names them in
+// the body; the client fills one in from the HTTP status when the body does not
+// carry it (a 412 or 409 body may be empty), and a non-200 status always wins
+// over the body, with the one exception of a 500 body that says
+// installed_not_recorded.
+const (
+	GrantDisclosure         = "disclosure"          // dry run: what would change
+	GrantNoop               = "noop"                // nothing to change
+	GrantInstalled          = "installed"           // committed and recorded
+	GrantRefused            = "refused"             // 403 not authorized, 422 would not validate
+	GrantPreconditionFailed = "precondition_failed" // 412: the installed hash moved
+	GrantBusy               = "busy"                // 409: another change in flight
+	GrantBadRequest         = "bad_request"         // 400: malformed
+	// Server-side outcomes the host reports and the door maps to a 5xx. A 500
+	// is read as error unless its body says installed_not_recorded.
+	GrantError                = "error"                  // 500: nothing was changed; the host logged the cause
+	GrantInstalledNotRecorded = "installed_not_recorded" // 500: installed, but the grant/revoke event is NOT on record
+)
+
+// GrantResult answers POST /v1/config/grant and /v1/config/revoke. Before and
+// After are the rendered disclosure text; Change carries the same facts as
+// structured fields so a GUI can render its own. Digest is sha256:<hex> of
+// the proposed agent file: the value a commit sends back as its accept.
+type GrantResult struct {
+	Outcome       string       `json:"outcome"`
+	HTTPStatus    int          `json:"-"` // set by the client from the response
+	Change        *GrantChange `json:"change,omitempty"`
+	Before        string       `json:"before,omitempty"`
+	After         string       `json:"after,omitempty"`
+	Digest        string       `json:"digest,omitempty"`
+	InstalledHash string       `json:"installed_hash,omitempty"`
+	CurrentHash   string       `json:"current_hash,omitempty"` // 412: the ETag; the hash now installed
+	RetryAfter    int          `json:"-"`                      // 409: Retry-After seconds, from the header
+	Reason        string       `json:"reason,omitempty"`       // refused: machine code
+	Message       string       `json:"message,omitempty"`      // refused / error: human text
+	Errors        []string     `json:"errors,omitempty"`       // 422: validation errors
+	ConfigHash    string       `json:"config_hash,omitempty"`  // installed: hash now installed
+	Head          *Head        `json:"head,omitempty"`         // installed: control head after the record
+}
+
+// GrantChange is the structured form of one grant/revoke edit: the verb, the
+// kind (as GrantRequest.Kind), the agent, and the added or removed entries.
+type GrantChange struct {
+	Verb   string   `json:"verb"`
+	Kind   string   `json:"kind"`
+	Agent  string   `json:"agent"`
+	Target string   `json:"target,omitempty"` // resource, model, exec exe or spawn role/workflow
+	Tools  []string `json:"tools,omitempty"`  // tool kind: tools affected
+	Mode   string   `json:"mode,omitempty"`   // tool kind: resulting mode
+	Args   []string `json:"args,omitempty"`   // exec kind: argument list
+	Effect string   `json:"effect,omitempty"` // "added", "removed", "widened", "narrowed", "unchanged"
+}
+
+// grantBody is the wire body of a grant/revoke POST: the request plus, on a
+// commit, the digest the caller accepted.
+type grantBody struct {
+	GrantRequest
+	Accept string `json:"accept,omitempty"`
+}

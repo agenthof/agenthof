@@ -447,6 +447,40 @@ func checkAnchorCoverage(a *Anchor, count int) error {
 	return nil
 }
 
+// checkShape is every structural permit Append applies before it touches the
+// chain, in Append's order, including the non-success-needs-a-reason rule.
+func checkShape(e Event) error {
+	for _, check := range []func(Event) error{
+		checkAnchorShape, checkSealShape, checkRestoreShape, checkEnrollShape,
+		checkEnrollMCPShape, checkGrantShape,
+	} {
+		if err := check(e); err != nil {
+			return err
+		}
+	}
+	if e.Outcome != "success" && e.Reason == nil {
+		return fmt.Errorf("control: outcome %q requires a reason", e.Outcome)
+	}
+	return nil
+}
+
+// ValidateCompanion reports whether e is a grant or revoke record Append
+// would accept, so a caller that appends it after another action can refuse
+// BEFORE doing that action. It must be a success record. Any other action is refused: a companion must
+// never be able to write an installing record.
+func ValidateCompanion(e *Event) error {
+	if e == nil {
+		return errors.New("control: no companion event")
+	}
+	if e.Action != "grant" && e.Action != "revoke" {
+		return fmt.Errorf("control: a companion must be a grant or revoke record, not %q", e.Action)
+	}
+	if e.Outcome != "success" {
+		return fmt.Errorf("control: a companion records a committed change; outcome must be success, not %q", e.Outcome)
+	}
+	return checkShape(*e)
+}
+
 // Append admits an anchor record only through checkAnchorShape and
 // checkAnchorCoverage, a seal record only through checkSealShape and
 // checkSealPlacement (seal.go), a restore record only through
@@ -458,26 +492,8 @@ func checkAnchorCoverage(a *Anchor, count int) error {
 // refuses), appends on the chain's logical position (appendOn), and closes.
 // It returns the chain's new Head, whose Count is the global seq.
 func Append(path string, e Event) (ledger.Head, error) {
-	if err := checkAnchorShape(e); err != nil {
+	if err := checkShape(e); err != nil {
 		return ledger.Head{}, err
-	}
-	if err := checkSealShape(e); err != nil {
-		return ledger.Head{}, err
-	}
-	if err := checkRestoreShape(e); err != nil {
-		return ledger.Head{}, err
-	}
-	if err := checkEnrollShape(e); err != nil {
-		return ledger.Head{}, err
-	}
-	if err := checkEnrollMCPShape(e); err != nil {
-		return ledger.Head{}, err
-	}
-	if err := checkGrantShape(e); err != nil {
-		return ledger.Head{}, err
-	}
-	if e.Outcome != "success" && e.Reason == nil {
-		return ledger.Head{}, fmt.Errorf("control: outcome %q requires a reason", e.Outcome)
 	}
 	c, view, err := openActive(path)
 	if err != nil {

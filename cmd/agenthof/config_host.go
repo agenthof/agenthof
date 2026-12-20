@@ -27,14 +27,21 @@ type configHost struct {
 }
 
 func (h *configHost) Apply(inv identity.Invoker, files map[string][]byte, pre apiclient.Precondition, via *engine.Origin) apiclient.ApplyResult {
-	out := applyConfig(applyRequest{
+	return applyResult(h.runApply(applyRequest{
 		ControlLog:     h.controlLog,
 		Invoker:        inv,
 		Source:         bundleSource(files),
 		Precondition:   &applyPrecondition{ExpectInstalled: pre.ExpectInstalled, ExpectNone: pre.ExpectNone},
 		AllowBootstrap: h.allowBootstrap,
 		Origin:         via,
-	}, io.Discard)
+	}))
+}
+
+// runApply is the one apply on the API path, shared by Apply and Grant: the
+// CLI's printed lines go to io.Discard, and the causes a client must never see
+// are logged here, where the operator who has the host reads them.
+func (h *configHost) runApply(req applyRequest) applyOutcome {
+	out := applyConfig(req, io.Discard)
 	if out.Kind == applyLedgerDamaged {
 		h.logger.Error("control ledger damaged; run: agenthof audit repair control --control-log " + h.controlLog)
 	}
@@ -45,7 +52,13 @@ func (h *configHost) Apply(inv identity.Invoker, files map[string][]byte, pre ap
 		// The cause can name paths: logged here for the operator, never returned.
 		h.logger.Warn(msgInstalledNotSigned+"; "+signRemedy(h.controlLog, out.SignCause), "config_hash", out.ConfigHash, "err", out.SignCause)
 	}
-	return applyResult(out)
+	if out.Kind == applyInstalledCompanionFailed {
+		h.logger.Error(msgInstalledCompanionNotRecorded, "config_hash", out.ConfigHash, "err", out.CompanionCause)
+		if out.SignCause != nil {
+			h.logger.Warn(msgInstalledNotSigned+"; "+signRemedy(h.controlLog, out.SignCause), "config_hash", out.ConfigHash, "err", out.SignCause)
+		}
+	}
+	return out
 }
 
 // applyResult maps an applyOutcome to the wire shape, carrying the signing
@@ -95,6 +108,11 @@ func applyResult(o applyOutcome) apiclient.ApplyResult {
 		res.Status = apiclient.ApplyInstalledNotRecorded
 	case applyInstalledNotSigned:
 		res.Status = apiclient.ApplyInstalledNotSigned
+	case applyInstalledCompanionFailed:
+		// Only a door that sets a Companion can reach this (Grant, which maps
+		// it itself); on the apply wire it is a recorded-install the record
+		// of which is incomplete: the not-recorded status, never an empty one.
+		res.Status = apiclient.ApplyInstalledNotRecorded
 	}
 	return res
 }

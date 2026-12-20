@@ -203,6 +203,111 @@ func (c *Client) Apply(ctx context.Context, req ApplyRequest, pre Precondition) 
 	}
 }
 
+// Grant posts a registry grant or revoke (verb is "grant" or "revoke") in two
+// phases. With accept and ifMatch both empty it is a dry-run disclose. To
+// commit, pass the disclosed digest as accept and the disclosed installed
+// hash as ifMatch; the server refuses a commit whose digest or hash moved.
+// Every governed answer — 200, 400, 403, 409, 412, 422, and a 500 with a JSON body — decodes into a
+// GrantResult whose Outcome tells them apart (412 and 409 are distinct: the
+// first means the installed config moved, the second that the server is
+// busy). A 500 is GrantError, except a body that says exactly
+// installed_not_recorded, which keeps its hash and head; an empty or
+// unparseable 500 is a StatusError. 401 is ErrUnauthorized and any other
+// status is a StatusError.
+func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accept, ifMatch string) (GrantResult, error) {
+	if verb != "grant" && verb != "revoke" {
+		return GrantResult{}, fmt.Errorf("server: unknown verb %q", verb)
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/v1/config/"+verb, grantBody{GrantRequest: req, Accept: accept}, func(r *http.Request) {
+		if ifMatch != "" {
+			r.Header.Set("If-Match", ifMatch)
+		}
+	})
+	if err != nil {
+		return GrantResult{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return GrantResult{}, err
+	}
+	var fallback string
+	switch resp.StatusCode {
+	case http.StatusOK:
+		fallback = GrantDisclosure
+	case http.StatusBadRequest:
+		fallback = GrantBadRequest
+	case http.StatusForbidden, http.StatusUnprocessableEntity:
+		fallback = GrantRefused
+	case http.StatusPreconditionFailed:
+		fallback = GrantPreconditionFailed
+	case http.StatusConflict:
+		fallback = GrantBusy
+	case http.StatusInternalServerError:
+		fallback = GrantError
+	default:
+		return GrantResult{}, statusError(resp, body)
+	}
+	var res GrantResult
+	parseErr := error(nil)
+	if len(bytes.TrimSpace(body)) > 0 {
+		parseErr = json.Unmarshal(body, &res)
+	}
+	// A 500 is the one non-200 whose body is read for more than a message: the
+	// install-then-record gap must reach the caller with its hash and head. An
+	// unparseable 500 stays the plain StatusError it always was.
+	if resp.StatusCode == http.StatusInternalServerError && (parseErr != nil || len(bytes.TrimSpace(body)) == 0) {
+		return GrantResult{}, statusError(resp, body)
+	}
+	if resp.StatusCode == http.StatusOK {
+		if parseErr != nil {
+			return GrantResult{}, fmt.Errorf("server: malformed answer: %w", parseErr)
+		}
+		if res.Outcome == "" {
+			res.Outcome = fallback
+		}
+		switch res.Outcome {
+		case GrantDisclosure, GrantNoop, GrantInstalled:
+		default:
+			return GrantResult{}, fmt.Errorf("server: malformed answer: outcome %q on a 200", res.Outcome)
+		}
+	} else {
+		// The status is authoritative: an unparseable or hostile body can
+		// neither discard the outcome nor make a failure look like an install.
+		msg := res.Message
+		if parseErr != nil {
+			res = GrantResult{}
+			msg = ""
+			if t := strings.TrimSpace(string(body)); t != "" {
+				if utf8.RuneCountInString(t) > 200 {
+					t = string([]rune(t)[:200])
+				}
+				msg = t
+			}
+		}
+		// The one carve-out: a 500 whose body says exactly installed_not_recorded
+		// keeps the hash and head of the install that stands. Any other 500
+		// (including a body claiming "installed") is a plain error, and every
+		// other status zeroes the install-looking fields as before.
+		keepHash, keepHead := res.ConfigHash, res.Head
+		keep := resp.StatusCode == http.StatusInternalServerError && parseErr == nil && res.Outcome == GrantInstalledNotRecorded
+		res.Outcome = fallback
+		res.Message = msg
+		res.Head, res.ConfigHash, res.Change = nil, "", nil
+		res.Digest, res.InstalledHash = "", ""
+		if keep {
+			res.Outcome, res.ConfigHash, res.Head = GrantInstalledNotRecorded, keepHash, keepHead
+		}
+	}
+	res.HTTPStatus = resp.StatusCode
+	if et := strings.Trim(resp.Header.Get("ETag"), `"`); et != "" && (resp.StatusCode == http.StatusPreconditionFailed || res.CurrentHash == "") {
+		res.CurrentHash = et
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		_, _ = fmt.Sscanf(ra, "%d", &res.RetryAfter)
+	}
+	return res, nil
+}
+
 // GetRun fetches a run's status.
 func (c *Client) GetRun(ctx context.Context, id string) (RunStatus, error) {
 	resp, err := c.do(ctx, http.MethodGet, "/v1/runs/"+id, nil)

@@ -101,27 +101,78 @@ func msgRevokeModelNeedsClear(kind, agent string) string {
 	return fmt.Sprintf("revoke clears the model: use --%s without a value; to set one use `registry grant %s --%s <model>`", kind, origin.Clean(agent), kind)
 }
 
-// validateGrantRequest runs the checks on a grantRequest that need no
+// grantProblemCode names one config-independent defect of a grant request.
+// The set is closed: each front end renders a code in its own vocabulary (the
+// native CLI in flags, the serve door in wire fields).
+type grantProblemCode string
+
+const (
+	probBadVerb             grantProblemCode = "bad-verb"
+	probToolNeedsResource   grantProblemCode = "tool-needs-resource"
+	probToolName            grantProblemCode = "tool-name"
+	probModeInvalid         grantProblemCode = "mode-invalid"
+	probRevokeWriteMode     grantProblemCode = "revoke-write-mode"
+	probRevokeModeNarrow    grantProblemCode = "revoke-mode-narrows-only"
+	probRevokeModeAndTools  grantProblemCode = "revoke-mode-and-tools"
+	probExecNeedsExe        grantProblemCode = "exec-needs-exe"
+	probExecExeNotPrintable grantProblemCode = "exec-exe-not-printable"
+	probExecExeTooLong      grantProblemCode = "exec-exe-too-long"
+	probExecTooManyArgs     grantProblemCode = "exec-too-many-args"
+	probExecArgNotPrintable grantProblemCode = "exec-arg-not-printable"
+	probExecArgTooLong      grantProblemCode = "exec-arg-too-long"
+	probSpawnShape          grantProblemCode = "spawn-shape"
+	probSpawnNotPrintable   grantProblemCode = "spawn-not-printable"
+	probModelGrantEmpty     grantProblemCode = "model-grant-empty"
+	probModelRevokeValue    grantProblemCode = "model-revoke-value"
+)
+
+// grantProblem is a code plus the facts a renderer needs. It carries data
+// only: no flag, no usage line, no path.
+type grantProblem struct {
+	code     grantProblemCode
+	verb     string
+	agent    string
+	kind     string
+	resource string
+	token    string
+	n, limit int
+}
+
+// validateGrantRequest is checkGrantRequest rendered for the native CLI: the
+// normalized request and a usage message, "" when the request is valid.
+func validateGrantRequest(req grantRequest) (grantRequest, string) {
+	req, p := checkGrantRequest(req)
+	if p == nil {
+		return req, ""
+	}
+	return req, cliGrantProblem(*p)
+}
+
+// checkGrantRequest runs the checks on a grantRequest that need no
 // configuration: tool names, the mode rules, the exec argv limits, the
 // may_spawn shape and the model value, and applies the defaults of a new tool
-// grant (all tools, read-only). It returns the normalized request and a usage
-// message, "" when the request is valid. Checks that need the loaded
+// grant (all tools, read-only). It returns the normalized request and the
+// first problem, nil when the request is valid. Checks that need the loaded
 // configuration stay with the edit. The caller has already ensured exactly
 // one kind is requested.
-func validateGrantRequest(req grantRequest) (grantRequest, string) {
+func checkGrantRequest(req grantRequest) (grantRequest, *grantProblem) {
 	verb, agent := req.verb, req.agent
-	if verb != "grant" && verb != "revoke" {
-		return req, fmt.Sprintf("the verb must be grant or revoke, not %q", origin.Clean(verb))
+	prob := func(code grantProblemCode) (grantRequest, *grantProblem) {
+		return req, &grantProblem{code: code, verb: verb, agent: agent, kind: req.kind, resource: req.resource}
 	}
-	usageLine := grantUsageLine(verb)
+	if verb != "grant" && verb != "revoke" {
+		return prob(probBadVerb)
+	}
 	switch req.kind {
 	case "tool":
 		if req.resource == "" {
-			return req, "--tool needs a tool resource name\n" + usageLine
+			return prob(probToolNeedsResource)
 		}
 		for _, t := range req.tools {
 			if t != "*" && !mcpToolNameRE.MatchString(t) {
-				return req, fmt.Sprintf("--tools: %q is not a valid tool name (letters, digits and _ . : / - only)", origin.Clean(t))
+				r, p := prob(probToolName)
+				p.token = t
+				return r, p
 			}
 		}
 		if verb == "grant" {
@@ -132,41 +183,86 @@ func validateGrantRequest(req grantRequest) (grantRequest, string) {
 				req.mode = "read-only"
 			}
 			if req.mode != "read-only" && req.mode != "read-write" {
-				return req, "--mode must be read-only or read-write"
+				return prob(probModeInvalid)
 			}
 		} else {
 			if req.modeSet && req.mode == "read-write" {
-				return req, fmt.Sprintf("revoke only narrows; to widen a grant to read-write use `registry grant %s --tool %s --mode read-write`", origin.Clean(agent), origin.Clean(req.resource))
+				return prob(probRevokeWriteMode)
 			}
 			if req.modeSet && req.mode != "read-only" {
-				return req, "--mode can only narrow to read-only"
+				return prob(probRevokeModeNarrow)
 			}
 			if req.modeSet && len(req.tools) > 0 {
-				return req, "name --tools or --mode, not both"
+				return prob(probRevokeModeAndTools)
 			}
 		}
 	case "exec":
-		if msg := checkExecArgv(req.execExe, req.execArgs); msg != "" {
-			return req, msg + "\n" + usageLine
+		if p := checkExecArgv(req.execExe, req.execArgs); p != nil {
+			p.verb = verb
+			return req, p
 		}
 	case "spawn":
 		role, workflow := req.spawnRole, req.spawnWorkflow
-		if role == "" || workflow == "" || strings.Contains(workflow, "/") {
-			return req, "--may-spawn must be role/workflow (exactly one '/')\n" + usageLine
+		if role == "" || workflow == "" || strings.Contains(role, "/") || strings.Contains(workflow, "/") {
+			return prob(probSpawnShape)
 		}
 		if !printableToken(role) || !printableToken(workflow) {
-			return req, "--may-spawn: role/workflow has a non-printable character"
+			return prob(probSpawnNotPrintable)
 		}
 	case "model", "embedding":
 		if verb == "grant" {
 			if req.model == "" {
-				return req, fmt.Sprintf("grant sets a model: give a model name; to clear it use `registry revoke %s --%s`", origin.Clean(agent), req.kind)
+				return prob(probModelGrantEmpty)
 			}
 		} else if req.model != "" {
-			return req, msgRevokeModelNeedsClear(req.kind, agent)
+			return prob(probModelRevokeValue)
 		}
 	}
-	return req, ""
+	return req, nil
+}
+
+// cliGrantProblem renders a problem as the native CLI always has: in flags,
+// with the usage line where it always followed.
+func cliGrantProblem(p grantProblem) string {
+	usageLine := grantUsageLine(p.verb)
+	agent, res := origin.Clean(p.agent), origin.Clean(p.resource)
+	switch p.code {
+	case probBadVerb:
+		return fmt.Sprintf("the verb must be grant or revoke, not %q", origin.Clean(p.verb))
+	case probToolNeedsResource:
+		return "--tool needs a tool resource name\n" + usageLine
+	case probToolName:
+		return fmt.Sprintf("--tools: %q is not a valid tool name (letters, digits and _ . : / - only)", origin.Clean(p.token))
+	case probModeInvalid:
+		return "--mode must be read-only or read-write"
+	case probRevokeWriteMode:
+		return fmt.Sprintf("revoke only narrows; to widen a grant to read-write use `registry grant %s --tool %s --mode read-write`", agent, res)
+	case probRevokeModeNarrow:
+		return "--mode can only narrow to read-only"
+	case probRevokeModeAndTools:
+		return "name --tools or --mode, not both"
+	case probExecNeedsExe:
+		return "--exec needs an executable name\n" + usageLine
+	case probExecExeNotPrintable:
+		return "--exec: the executable has a non-printable character\n" + usageLine
+	case probExecExeTooLong:
+		return fmt.Sprintf("--exec: the executable is %d bytes; the cap is %d\n%s", p.n, p.limit, usageLine)
+	case probExecTooManyArgs:
+		return fmt.Sprintf("--exec-arg: %d arguments; the cap is %d\n%s", p.n, p.limit, usageLine)
+	case probExecArgNotPrintable:
+		return "--exec-arg: an argument has a non-printable character\n" + usageLine
+	case probExecArgTooLong:
+		return fmt.Sprintf("--exec-arg: an argument is %d bytes; the cap is %d\n%s", p.n, p.limit, usageLine)
+	case probSpawnShape:
+		return "--may-spawn must be role/workflow (exactly one '/')\n" + usageLine
+	case probSpawnNotPrintable:
+		return "--may-spawn: role/workflow has a non-printable character"
+	case probModelGrantEmpty:
+		return fmt.Sprintf("grant sets a model: give a model name; to clear it use `registry revoke %s --%s`", agent, p.kind)
+	case probModelRevokeValue:
+		return msgRevokeModelNeedsClear(p.kind, p.agent)
+	}
+	return "invalid request"
 }
 
 // cmdRegistryGrant is `registry grant|revoke <agent> ...`: the verb is the
@@ -199,6 +295,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		embedVal = fs.String("embedding", "", "set or change the agent's embedding model")
 		accept = fs.String("accept", "", "consent: proceed only if the proposed agent file's digest is this sha256:<hex>, as disclosed by a run without --accept")
 	} else {
+		accept = fs.String("accept", "", "with --server: commit the disclosed narrowing whose digest is this sha256:<hex>, as disclosed by a run without --accept")
 		modelClear = fs.Bool("model", false, "clear the agent's chat model")
 		embedClear = fs.Bool("embedding", false, "clear the agent's embedding model")
 	}
@@ -211,6 +308,8 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
 	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
+	server := fs.String("server", "", verb+" over an agenthof serve API at this base URL (explicit flag only; AGENTHOF_SERVER is not consulted); needs --token/AGENTHOF_TOKEN; edits the server's installed configuration, not --config")
+	ifInstalled := fs.String("if-installed", "", "with --server and --accept: the installed configuration hash the disclosure reported (sha256:<hex>)")
 	fs.SetOutput(out)
 	if err := fs.Parse(argv); err != nil {
 		return 2
@@ -291,6 +390,37 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	}
 	if req.kind == "exec" && strings.ContainsFunc(req.execExe, unicode.IsSpace) {
 		_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
+	}
+	if base := *server; base != "" {
+		tok := serverToken(*token)
+		if tok == "" {
+			return usage("--server needs --token or AGENTHOF_TOKEN")
+		}
+		var d string
+		if set["accept"] {
+			var ok bool
+			if d, ok = parseAccept(*accept); !ok {
+				return usage("--accept must be sha256:<64 lowercase hex digits>")
+			}
+			if !ifInstalledRE.MatchString(*ifInstalled) {
+				return usage("--accept with --server needs --if-installed sha256:<64 lowercase hex digits> (the installed hash the disclosure printed)")
+			}
+		} else if set["if-installed"] {
+			return usage("--if-installed goes with --accept")
+		}
+		if set["as"] || set["groups"] {
+			_, _ = fmt.Fprintln(os.Stderr, "registry "+verb+": --as/--groups are ignored with --server; the server authenticates your --token")
+		}
+		if set["config"] || set["control-log"] {
+			_, _ = fmt.Fprintln(os.Stderr, "registry "+verb+": --config/--control-log are ignored with --server; the change is made to the server's installed configuration")
+		}
+		return grantViaServer(base, tok, req, d, *ifInstalled, out)
+	}
+	if set["if-installed"] {
+		return usage("--if-installed needs --server")
+	}
+	if verb == "revoke" && set["accept"] {
+		return usage("--accept needs --server (a local revoke never prompts)")
 	}
 	var acceptDigest string
 	if verb == "grant" && *accept != "" {
@@ -757,32 +887,31 @@ func printableToken(s string) bool {
 	return true
 }
 
-// checkExecArgv validates an --exec request before anything is read or
-// mutated, returning a usage message or "". The tokens are stored verbatim, so
-// they must be printable and within the ledger's argv bounds.
-func checkExecArgv(exe string, args []string) string {
+// checkExecArgv validates an exec request before anything is read or
+// mutated, returning the first problem or nil. The tokens are stored verbatim,
+// so they must be printable and within the ledger's argv bounds.
+func checkExecArgv(exe string, args []string) *grantProblem {
 	if exe == "" {
-		return "--exec needs an executable name"
+		return &grantProblem{code: probExecNeedsExe}
 	}
-	printable := printableToken
-	if !printable(exe) {
-		return "--exec: the executable has a non-printable character"
+	if !printableToken(exe) {
+		return &grantProblem{code: probExecExeNotPrintable}
 	}
 	if len(exe) > control.MaxEnrollArgLen {
-		return fmt.Sprintf("--exec: the executable is %d bytes; the cap is %d", len(exe), control.MaxEnrollArgLen)
+		return &grantProblem{code: probExecExeTooLong, n: len(exe), limit: control.MaxEnrollArgLen}
 	}
 	if len(args) > control.MaxEnrollCommand {
-		return fmt.Sprintf("--exec-arg: %d arguments; the cap is %d", len(args), control.MaxEnrollCommand)
+		return &grantProblem{code: probExecTooManyArgs, n: len(args), limit: control.MaxEnrollCommand}
 	}
 	for _, a := range args {
-		if !printable(a) {
-			return "--exec-arg: an argument has a non-printable character"
+		if !printableToken(a) {
+			return &grantProblem{code: probExecArgNotPrintable}
 		}
 		if len(a) > control.MaxEnrollArgLen {
-			return fmt.Sprintf("--exec-arg: an argument is %d bytes; the cap is %d", len(a), control.MaxEnrollArgLen)
+			return &grantProblem{code: probExecArgTooLong, n: len(a), limit: control.MaxEnrollArgLen}
 		}
 	}
-	return ""
+	return nil
 }
 
 // execEditExact is the semantic check on an exec edit, over the DECODED
@@ -942,6 +1071,16 @@ type grantOutcome struct {
 // nothing and never exits. Everything after the mutation (direction, consent
 // digest, validation candidate) derives from the bytes the node serializes to.
 func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
+	return proposeEditTolerating(req, workCfg, instCfg, readAgentFile, nil)
+}
+
+// proposeEditTolerating is proposeEdit with an optional validator that returns
+// the findings which should refuse the candidate: the serve door passes one
+// that drops the findings the installed baseline already carries (a kill-switch
+// disabled-agent-ref), so an edit made during an incident is judged on what it
+// introduces. nil is the native behaviour: registry.Build alone, every finding
+// refuses.
+func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), validate func(config.Config) []registry.ValidationError) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
 	verb, agent := req.verb, req.agent
 	// Fail closed: only the two known verbs have a direction; any other value
@@ -1084,7 +1223,13 @@ func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile
 	cand := workCfg
 	cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
 	cand.Agents[idx] = out.def
-	if _, verrs := registry.Build(cand); len(verrs) > 0 {
+	var verrs []registry.ValidationError
+	if validate != nil {
+		verrs = validate(cand)
+	} else {
+		_, verrs = registry.Build(cand)
+	}
+	if len(verrs) > 0 {
 		errs := make([]string, len(verrs))
 		for i, e := range verrs {
 			errs[i] = e.Error()

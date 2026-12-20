@@ -283,6 +283,20 @@ func TestScript(t *testing.T) {
 				}
 				ts.Setenv("SIG", config.SignaturePath(store, hash))
 			},
+			// installedpath <control-log>: exports the directory of the CURRENT
+			// installed snapshot beside the control log as $SNAP.
+			"installedpath": func(ts *testscript.TestScript, neg bool, args []string) {
+				if len(args) != 1 {
+					ts.Fatalf("usage: installedpath <control-log>")
+				}
+				store := installedStore(ts.MkAbs(args[0]))
+				hash, installed, err := config.InstalledHash(store)
+				ts.Check(err)
+				if !installed {
+					ts.Fatalf("nothing installed under %s", args[0])
+				}
+				ts.Setenv("SNAP", config.SnapshotDir(store, hash))
+			},
 			// tamper <control-log> <rel> <text>: appends text to the file at
 			// <rel> inside the installed snapshot beside <control-log> — an
 			// in-place edit under installed/<hex>/, the thing verify-on-read
