@@ -66,6 +66,40 @@ func TestLoadDirMissingRoot(t *testing.T) {
 	}
 }
 
+// LoadInstalledDir is LoadDir's lenient sibling: a second YAML document (a
+// stray an older binary admitted) fails the strict admission loader but must
+// load cleanly here, so re-reading an already-verified snapshot under a
+// stricter binary never locks out operations the kill switch relies on.
+func TestLoadInstalledDirAcceptsStrayStrictRejects(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/planner.yaml", "name: planner\nmodel: fast\ninstruction: plan\noutput: plan\n---\nstray: true\n")
+	writeCfg(t, root, "roles/se.yaml", "name: software-engineer\nworkflows: [fix-bug]\n")
+
+	if _, errs := LoadDir(root); len(errs) == 0 {
+		t.Fatal("premise: strict LoadDir must reject the second document")
+	}
+	cfg, errs := LoadInstalledDir(root)
+	if len(errs) != 0 {
+		t.Fatalf("lenient load must accept the verified stray: %v", errs)
+	}
+	if len(cfg.Agents) != 1 || cfg.Agents[0].Name != "planner" {
+		t.Fatalf("first document must still parse: %+v", cfg.Agents)
+	}
+	if len(cfg.Roles) != 1 {
+		t.Fatalf("roles must load: %+v", cfg.Roles)
+	}
+}
+
+// Genuine damage — bytes that do not parse at all — must still error under the
+// lenient read; leniency is about admission rules, not broken YAML.
+func TestLoadInstalledDirStillReportsBrokenYAML(t *testing.T) {
+	root := t.TempDir()
+	writeCfg(t, root, "agents/bad.yaml", "name: [broken\n")
+	if _, errs := LoadInstalledDir(root); len(errs) == 0 {
+		t.Fatal("unparseable YAML must error even under the lenient read")
+	}
+}
+
 func TestLoadAgentEmbeddingModel(t *testing.T) {
 	for _, tc := range []struct{ name, yaml, want string }{
 		{"set", "name: a\nmodel: fast\nembedding_model: embed\n", "embed"},
