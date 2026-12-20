@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -685,7 +686,7 @@ func spawnAgent(role, workflow string) config.AgentDef {
 // construct that could shift the node view against the decoder before the
 // mutator runs (keys, binary and null-element scalars, multi-document files),
 // so the net is belt-and-suspenders; TestProposeConsultsPostConditionNet
-// proves propose() still consults it.
+// proves proposeEdit still consults it.
 func TestEditTookEffectRefusesDisagreement(t *testing.T) {
 	agent := func(model string, tools ...config.ToolGrant) config.AgentDef {
 		return config.AgentDef{Model: model, Tools: tools}
@@ -851,7 +852,7 @@ func TestDivergentWorkingFileRefusedAtLoad(t *testing.T) {
 }
 
 // With every divergent construct refused at load, the post-condition net can
-// no longer be reached by a crafted file. These seams prove propose() still
+// no longer be reached by a crafted file. These seams prove proposeEdit still
 // consults it: each forces its check to fail on an otherwise-valid edit and
 // asserts the command refuses and records nothing. Deleting either call site
 // makes the matching case go green on a write, so the test guards the wiring.
@@ -1367,5 +1368,138 @@ func TestSpawnEditExactIsFullyChecked(t *testing.T) {
 		if got := spawnEditExact(c.before, c.after, c.req); got != c.ok {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.ok)
 		}
+	}
+}
+
+func TestValidateGrantRequest(t *testing.T) {
+	grantLine := grantUsageLine("grant")
+	revokeLine := grantUsageLine("revoke")
+	tests := []struct {
+		name    string
+		req     grantRequest
+		want    grantRequest
+		wantMsg string
+	}{
+		{
+			name: "grant tool defaults",
+			req:  grantRequest{verb: "grant", agent: "a", kind: "tool", resource: "docs"},
+			want: grantRequest{verb: "grant", agent: "a", kind: "tool", resource: "docs", tools: []string{"*"}, mode: "read-only"},
+		},
+		{
+			name: "grant tool explicit",
+			req:  grantRequest{verb: "grant", agent: "a", kind: "tool", resource: "docs", tools: []string{"search"}, mode: "read-write", modeSet: true},
+			want: grantRequest{verb: "grant", agent: "a", kind: "tool", resource: "docs", tools: []string{"search"}, mode: "read-write", modeSet: true},
+		},
+		{
+			name:    "tool needs resource",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "tool"},
+			wantMsg: "--tool needs a tool resource name\n" + grantLine,
+		},
+		{
+			name:    "bad tool name",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "tool", resource: "docs", tools: []string{"bad name"}},
+			wantMsg: `--tools: "bad name" is not a valid tool name (letters, digits and _ . : / - only)`,
+		},
+		{
+			name:    "grant bad mode",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "tool", resource: "docs", mode: "rw", modeSet: true},
+			wantMsg: "--mode must be read-only or read-write",
+		},
+		{
+			name: "revoke tools",
+			req:  grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", tools: []string{"search"}},
+			want: grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", tools: []string{"search"}},
+		},
+		{
+			name: "revoke narrow to read-only",
+			req:  grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", mode: "read-only", modeSet: true},
+			want: grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", mode: "read-only", modeSet: true},
+		},
+		{
+			name:    "revoke read-write is wrong direction",
+			req:     grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", mode: "read-write", modeSet: true},
+			wantMsg: "revoke only narrows; to widen a grant to read-write use `registry grant a --tool docs --mode read-write`",
+		},
+		{
+			name:    "revoke bad mode",
+			req:     grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", mode: "x", modeSet: true},
+			wantMsg: "--mode can only narrow to read-only",
+		},
+		{
+			name:    "revoke tools and mode",
+			req:     grantRequest{verb: "revoke", agent: "a", kind: "tool", resource: "docs", tools: []string{"s"}, mode: "read-only", modeSet: true},
+			wantMsg: "name --tools or --mode, not both",
+		},
+		{
+			name: "exec ok",
+			req:  grantRequest{verb: "grant", agent: "a", kind: "exec", execExe: "/bin/ls", execArgs: []string{"-l"}},
+			want: grantRequest{verb: "grant", agent: "a", kind: "exec", execExe: "/bin/ls", execArgs: []string{"-l"}},
+		},
+		{
+			name:    "exec needs exe",
+			req:     grantRequest{verb: "revoke", agent: "a", kind: "exec"},
+			wantMsg: "--exec needs an executable name\n" + revokeLine,
+		},
+		{
+			name:    "exec arg non-printable",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "exec", execExe: "ls", execArgs: []string{"a\x00b"}},
+			wantMsg: "--exec-arg: an argument has a non-printable character\n" + grantLine,
+		},
+		{
+			name: "spawn ok",
+			req:  grantRequest{verb: "grant", agent: "a", kind: "spawn", spawnRole: "r", spawnWorkflow: "w"},
+			want: grantRequest{verb: "grant", agent: "a", kind: "spawn", spawnRole: "r", spawnWorkflow: "w"},
+		},
+		{
+			name:    "spawn empty role",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "spawn", spawnWorkflow: "w"},
+			wantMsg: "--may-spawn must be role/workflow (exactly one '/')\n" + grantLine,
+		},
+		{
+			name:    "spawn extra slash",
+			req:     grantRequest{verb: "revoke", agent: "a", kind: "spawn", spawnRole: "r", spawnWorkflow: "w/x"},
+			wantMsg: "--may-spawn must be role/workflow (exactly one '/')\n" + revokeLine,
+		},
+		{
+			name:    "spawn non-printable",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "spawn", spawnRole: "r\x00", spawnWorkflow: "w"},
+			wantMsg: "--may-spawn: role/workflow has a non-printable character",
+		},
+		{
+			name:    "empty verb",
+			req:     grantRequest{agent: "a", kind: "model", model: "fast"},
+			wantMsg: `the verb must be grant or revoke, not ""`,
+		},
+		{
+			name: "grant model ok",
+			req:  grantRequest{verb: "grant", agent: "a", kind: "model", model: "fast"},
+			want: grantRequest{verb: "grant", agent: "a", kind: "model", model: "fast"},
+		},
+		{
+			name:    "grant model empty",
+			req:     grantRequest{verb: "grant", agent: "a", kind: "embedding"},
+			wantMsg: "grant sets a model: give a model name; to clear it use `registry revoke a --embedding`",
+		},
+		{
+			name: "revoke model clears",
+			req:  grantRequest{verb: "revoke", agent: "a", kind: "model"},
+			want: grantRequest{verb: "revoke", agent: "a", kind: "model"},
+		},
+		{
+			name:    "revoke model with value",
+			req:     grantRequest{verb: "revoke", agent: "a", kind: "model", model: "fast"},
+			wantMsg: "revoke clears the model: use --model without a value; to set one use `registry grant a --model <model>`",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, msg := validateGrantRequest(tc.req)
+			if msg != tc.wantMsg {
+				t.Fatalf("msg = %q, want %q", msg, tc.wantMsg)
+			}
+			if tc.wantMsg == "" && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("req = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
