@@ -86,6 +86,10 @@ func safeJoin(ss []string, sep string) string {
 // exec entry.
 const msgExecWidening = "  this lets the agent have its declared exec runtime run that command on its own initiative; the runtime, not Agenthof, runs and confines it, and allowlisting an executable trusts that program's full capability surface\n"
 
+// msgSpawnWidening is the native may_spawn-widening advisory, shown with a
+// granted spawn target.
+const msgSpawnWidening = "  this lets the agent start that child run (role/workflow) through the spawn door\n"
+
 // printGrantResult renders the server's answer from its structured fields; a
 // refusal is mapped by its machine code, never by its text. commit says which
 // phase was asked: an answer that belongs to the other phase is unexpected and
@@ -233,29 +237,32 @@ func describeWireChange(verb string, res apiclient.GrantResult) string {
 		if mode == "" {
 			mode = "(unchanged)"
 		}
-		fmt.Fprintf(&b, "change %s: tool access on %q, tools: %s, mode: %s\n", safe(c.Effect), target, tools, mode)
+		_, _ = fmt.Fprintf(&b, "change %s: tool access on %q, tools: %s, mode: %s\n", safe(c.Effect), target, tools, mode)
 	case "exec":
 		entry := fmtExecEntry(config.ExecEntry{Exe: c.Target, ArgsPrefix: c.Args})
-		fmt.Fprintf(&b, "change %s: exec allowlist entry: %s\n", safe(c.Effect), entry)
+		_, _ = fmt.Fprintf(&b, "change %s: exec allowlist entry: %s\n", safe(c.Effect), entry)
 		if verb == "grant" {
 			b.WriteString(msgExecWidening)
 		}
 	case "spawn":
-		fmt.Fprintf(&b, "change %s: may_spawn target %q\n", safe(c.Effect), target)
+		_, _ = fmt.Fprintf(&b, "change %s: may_spawn target %q\n", safe(c.Effect), target)
+		if verb == "grant" {
+			b.WriteString(msgSpawnWidening)
+		}
 	case "model", "embedding":
-		fmt.Fprintf(&b, "change: %s model -> %q\n", safe(c.Kind), target)
+		_, _ = fmt.Fprintf(&b, "change: %s model -> %q\n", safe(c.Kind), target)
 	default:
-		fmt.Fprintf(&b, "change: %s\n", safe(c.Kind))
+		_, _ = fmt.Fprintf(&b, "change: %s\n", safe(c.Kind))
 	}
 	side := func(label, text string) {
 		lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 		if len(lines) == 1 {
-			fmt.Fprintf(&b, "  %s %s\n", label, strings.TrimLeft(safe(lines[0]), " "))
+			_, _ = fmt.Fprintf(&b, "  %s %s\n", label, strings.TrimLeft(safe(lines[0]), " "))
 			return
 		}
-		fmt.Fprintf(&b, "  %s\n", label)
+		_, _ = fmt.Fprintf(&b, "  %s\n", label)
 		for _, l := range lines {
-			fmt.Fprintf(&b, "    %s\n", strings.TrimLeft(safe(l), " "))
+			_, _ = fmt.Fprintf(&b, "    %s\n", strings.TrimLeft(safe(l), " "))
 		}
 	}
 	if res.Before != "" || res.After != "" {

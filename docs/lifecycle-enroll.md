@@ -657,8 +657,11 @@ calls are ledgered like any other ([`lifecycle.md`](lifecycle.md)).
 
 ### Over `serve`
 
-The same two verbs reach a running `agenthof serve` with `--server <url>` (or
-`AGENTHOF_SERVER`) and a token (`--token` or `AGENTHOF_TOKEN`). The token is
+The same two verbs reach a running `agenthof serve` with an explicit
+`--server <url>` and a token (`--token` or `AGENTHOF_TOKEN`). Unlike `apply`,
+these two verbs do not read `AGENTHOF_SERVER`: with the variable exported and no
+`--server`, they edit the local working copy as always, so
+`registry revoke … && apply --if-installed …` keeps its meaning. The token is
 the caller's identity; `--config`, `--control-log`, `--as` and `--groups` are
 ignored. The edit is made to the server's **installed** configuration, not to
 any working copy.
@@ -685,7 +688,7 @@ any working copy.
   re-derives the edit from the installed configuration and refuses a digest
   that is not the one it just computed. This holds for `revoke` too: over
   `serve`, a revoke is also disclosed first and committed second, so a bare
-  `revoke` under `AGENTHOF_SERVER` changes nothing. (Natively, `revoke` never
+  `revoke --server <url>` changes nothing. (Natively, `revoke` never
   prompts.)
 - **A commit installs.** The native verbs edit a working copy and leave
   `apply` to you. Over `serve` there is no working copy: the commit installs
@@ -739,8 +742,8 @@ Only what ships is a guarantee.
   and `may_spawn` targets; the per-verb authorization; disclosure and
   digest-bound consent for `grant`; the in-place, validated,
   reverted-on-failure edit; the record.
-- **Today, over `serve`:** the same edits through `--server` (or
-  `AGENTHOF_SERVER`), so a client reaches them without file access, as a
+- **Today, over `serve`:** the same edits through an explicit
+  `--server <url>`, so a client reaches them without file access, as a
   two-phase disclose-then-commit against the server's installed
   configuration (see "Over `serve`" above). Unlike the native commands, a
   committed edit over `serve` **installs**.
@@ -755,18 +758,18 @@ Only what ships is a guarantee.
 - **The edit does nothing until applied.** Between the edit and `apply`, the
   working configuration and the installed one differ; the ledger records the
   request, not that it is in force.
-- **Over `serve`, some native advisories are not shown.** The native
-  disclosure notes when revoking an exec entry leaves another entry that still
-  covers the same command, and, for a widening `may_spawn` target, that the
-  agent may then start that child run. The `serve` answer carries the
-  structured change and the before and after lists, but not those two notes,
-  and an unsigned install is recognized by its message text rather than a
-  field. Read the before and after lists; adding these as structured fields
-  is reserved.
+- **Over `serve`, one native advisory is not shown.** The native disclosure
+  notes when revoking an exec entry leaves another entry that still covers the
+  same command. The `serve` answer carries the structured change and the
+  before and after lists, but not that note, and an unsigned install is
+  recognized by its message text rather than a field. Read the before and after
+  lists; adding these as structured fields is reserved.
 - **A crash can leave an install without its grant record.** Over `serve`, if
   the process dies after the install is recorded but before the `grant` or
   `revoke` record is appended, the install stands with only its `config
   applied` record; re-running the same request then finds nothing to change.
+  You can spot it in the ledger: a `config applied` event via the API with no
+  `grant` or `revoke` event after it.
   The ledger is the limited, not-tamper-proof evidence described in
   [`concepts.md`](concepts.md).
 - **A crash can split the write from the record.** If the process dies after

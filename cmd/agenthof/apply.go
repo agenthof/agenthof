@@ -349,8 +349,7 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	}
 
 	// 8. Build + the no-apply floor.
-	_, valErrs := registry.Build(cfg)
-	valErrs = append(valErrs, applyFloorErrors(cfg)...)
+	valErrs := configFindings(cfg)
 	if req.TolerateBaseline && installed && len(valErrs) > 0 {
 		valErrs = introducedFindings(valErrs, store, currentHash)
 	}
@@ -441,6 +440,15 @@ func findingKey(e registry.ValidationError) [3]string { return [3]string{e.Code,
 // the baseline carries it, so a floor can never be waived by omission.
 var tolerableCodes = map[string]bool{"disabled-agent-ref": true}
 
+// configFindings is the one validation an installed configuration must pass:
+// the registry's own checks plus the no-apply floor. apply and the grant
+// door's disclose both call it, so they cannot disagree about what a
+// configuration's findings are.
+func configFindings(cfg config.Config) []registry.ValidationError {
+	_, errs := registry.Build(cfg)
+	return append(errs, applyFloorErrors(cfg)...)
+}
+
 // introducedFindings returns the candidate findings absent from the installed
 // baseline's own findings (same Build + apply-floor validation). A baseline
 // that cannot be loaded tolerates nothing.
@@ -449,9 +457,7 @@ func introducedFindings(candidate []registry.ValidationError, store, installedHa
 	if len(loadErrs) > 0 {
 		return candidate
 	}
-	_, baseErrs := registry.Build(base)
-	baseErrs = append(baseErrs, applyFloorErrors(base)...)
-	return filterIntroduced(candidate, baseErrs)
+	return filterIntroduced(candidate, configFindings(base))
 }
 
 // filterIntroduced returns the candidate findings that are not an

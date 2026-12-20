@@ -308,7 +308,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
 	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
-	server := fs.String("server", "", verb+" over an agenthof serve API at this base URL (env AGENTHOF_SERVER); needs --token/AGENTHOF_TOKEN; edits the server's installed configuration, not --config")
+	server := fs.String("server", "", verb+" over an agenthof serve API at this base URL (explicit flag only; AGENTHOF_SERVER is not consulted); needs --token/AGENTHOF_TOKEN; edits the server's installed configuration, not --config")
 	ifInstalled := fs.String("if-installed", "", "with --server and --accept: the installed configuration hash the disclosure reported (sha256:<hex>)")
 	fs.SetOutput(out)
 	if err := fs.Parse(argv); err != nil {
@@ -391,7 +391,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	if req.kind == "exec" && strings.ContainsFunc(req.execExe, unicode.IsSpace) {
 		_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
 	}
-	if base := serverBase(*server); base != "" {
+	if base := *server; base != "" {
 		tok := serverToken(*token)
 		if tok == "" {
 			return usage("--server needs --token or AGENTHOF_TOKEN")
@@ -1079,7 +1079,7 @@ func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile
 // findings the installed baseline already carries (a kill-switch
 // disabled-agent-ref), so an edit made during an incident is judged on what it
 // introduces. nil is the native behaviour: every finding refuses.
-func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), tolerate func([]registry.ValidationError) []registry.ValidationError) grantOutcome {
+func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), validate func(config.Config) []registry.ValidationError) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
 	verb, agent := req.verb, req.agent
 	// Fail closed: only the two known verbs have a direction; any other value
@@ -1222,9 +1222,11 @@ func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, rea
 	cand := workCfg
 	cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
 	cand.Agents[idx] = out.def
-	_, verrs := registry.Build(cand)
-	if tolerate != nil {
-		verrs = tolerate(verrs)
+	var verrs []registry.ValidationError
+	if validate != nil {
+		verrs = validate(cand)
+	} else {
+		_, verrs = registry.Build(cand)
 	}
 	if len(verrs) > 0 {
 		errs := make([]string, len(verrs))

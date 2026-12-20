@@ -206,10 +206,10 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 // baselineTolerance is the disclose-time twin of applyRequest.TolerateBaseline:
 // it drops the candidate findings the installed configuration (base) already
 // carries and the allow-list tolerates, via the one shared filter.
-func baselineTolerance(base config.Config) func([]registry.ValidationError) []registry.ValidationError {
-	_, baseErrs := registry.Build(base)
-	return func(cand []registry.ValidationError) []registry.ValidationError {
-		return filterIntroduced(cand, baseErrs)
+func baselineTolerance(base config.Config) func(config.Config) []registry.ValidationError {
+	baseErrs := configFindings(base)
+	return func(cand config.Config) []registry.ValidationError {
+		return filterIntroduced(configFindings(cand), baseErrs)
 	}
 }
 

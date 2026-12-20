@@ -612,3 +612,33 @@ func TestGrantWireProblemsSpeakWireVocabulary(t *testing.T) {
 		t.Fatalf("default must be the generic message: %q", got)
 	}
 }
+
+// The door's disclose judges a candidate with the same findings apply does
+// (Build plus the no-apply floor), and never tolerates a floor finding even
+// when the baseline lacks it too: a floor-lacking baseline is refused at
+// disclose, not disclosed clean and rejected at commit.
+func TestBaselineToleranceRefusesFloorLackingBaseline(t *testing.T) {
+	noFloor := config.Config{Roles: []config.RoleDef{
+		{Name: "ops", AllowedGroups: []string{"*"}, Workflows: []string{"w"}},
+	}}
+	got := baselineTolerance(noFloor)(noFloor)
+	var floor bool
+	for _, e := range got {
+		if e.Code == "no-apply-floor" {
+			floor = true
+		}
+	}
+	if !floor {
+		t.Fatalf("a candidate lacking the apply floor must be refused at disclose, got %v", got)
+	}
+	// The same function apply uses yields the same finding.
+	var viaApply bool
+	for _, e := range configFindings(noFloor) {
+		if e.Code == "no-apply-floor" {
+			viaApply = true
+		}
+	}
+	if !viaApply {
+		t.Fatal("configFindings must carry the floor")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -422,5 +423,41 @@ func TestGrantServerNoControlBytesInAnyField(t *testing.T) {
 				t.Fatalf("%s commit=%v leaked a control byte: %q", name, commit, out)
 			}
 		}
+	}
+}
+
+// A granted may_spawn target carries the same widening advisory the native
+// disclosure prints; a revoke does not.
+func TestDescribeWireChangeSpawnWideningAdvisory(t *testing.T) {
+	res := apiclient.GrantResult{Change: &apiclient.GrantChange{Kind: "spawn", Target: "r/w", Effect: "widened"}}
+	if got := describeWireChange("grant", res); !strings.Contains(got, msgSpawnWidening) {
+		t.Fatalf("grant must carry the advisory:\n%s", got)
+	}
+	if got := describeWireChange("revoke", res); strings.Contains(got, msgSpawnWidening) {
+		t.Fatalf("revoke must not carry it:\n%s", got)
+	}
+}
+
+// AGENTHOF_SERVER alone never reroutes grant/revoke: a bare revoke edits the
+// local working copy exactly as it does without the variable, and --server
+// still drives the door.
+func TestGrantIgnoresServerEnv(t *testing.T) {
+	hit := false
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit = true }))
+	t.Cleanup(dead.Close)
+	cfg, ctl := grantEnv(t, "", "")
+	t.Setenv("AGENTHOF_SERVER", dead.URL)
+	code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs")
+	if code != 0 || hit {
+		t.Fatalf("exit %d, network hit=%v\n%s", code, hit, out)
+	}
+	if strings.Contains(readFile(t, filepath.Join(cfg, "agents/orch.yaml")), "docs") {
+		t.Fatalf("the local config was not edited:\n%s", out)
+	}
+	if strings.Contains(out, "NOTHING WAS CHANGED") {
+		t.Fatalf("rerouted to the server:\n%s", out)
+	}
+	if _, _ = runGrantServer(t, "revoke", "orch", "--tool", "docs", "--server", dead.URL, "--token", "tok"); !hit {
+		t.Fatal("--server must still reach the door")
 	}
 }
