@@ -17,6 +17,7 @@ import (
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
+	"github.com/agenthof/agenthof/internal/registry"
 )
 
 const zeroHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -520,5 +521,103 @@ func TestApplyDefaultHasNoCompanion(t *testing.T) {
 	ctl, _ := bootstrapped(t, writeSample(t))
 	if ev := controlEvents(t, ctl); len(ev) != 1 {
 		t.Fatalf("default apply appends exactly one event: %+v", ev)
+	}
+}
+
+func validCompanion() *control.Event {
+	return &control.Event{Action: "grant", Agent: "planner", Outcome: "success", Invoker: admin, Witness: control.CaptureWitness(),
+		Grant: &control.GrantChange{Kind: "model", To: "fast", Widened: true, AcceptSHA256: strings.Repeat("a", 64)}}
+}
+
+// A malformed companion is refused BEFORE anything installs: nothing in the
+// store, and the only record is the refusal.
+func TestApplyInvalidCompanionRefusedPreCommit(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	bad := map[string]*control.Event{
+		"not widening":     {Action: "grant", Outcome: "success", Invoker: admin, Grant: &control.GrantChange{Kind: "model", To: "fast", AcceptSHA256: strings.Repeat("a", 64)}},
+		"installing shape": {Action: "apply", Outcome: "success", Invoker: admin, ConfigHash: zeroHash},
+		"nil-able vouch":   {Action: "vouch", Outcome: "success", Invoker: admin, ConfigHash: zeroHash},
+	}
+	for name, comp := range bad {
+		t.Run(name, func(t *testing.T) {
+			root := writeSample(t)
+			ctl := filepath.Join(t.TempDir(), "control.jsonl")
+			res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true, Companion: comp}, io.Discard)
+			if res.Kind != applyRefused {
+				t.Fatalf("%+v", res)
+			}
+			if _, installed, _ := config.InstalledHash(installedStore(ctl)); installed {
+				t.Fatal("nothing may be installed")
+			}
+			if ev := controlEvents(t, ctl); len(ev) != 1 || ev[0].Outcome != "refused" {
+				t.Fatalf("only the refusal is recorded: %+v", ev)
+			}
+		})
+	}
+}
+
+// The companion is recorded iff the install committed.
+func TestApplyCompanionNotAppendedWithoutInstall(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := writeSample(t)
+	ctl, h := bootstrapped(t, root)
+	n := len(controlEvents(t, ctl))
+	cases := map[string]applyRequest{
+		"precondition": {ControlLog: ctl, Invoker: admin, Source: dirSource(root), Precondition: &applyPrecondition{ExpectNone: true}},
+		"unauthorized": {ControlLog: ctl, Invoker: identity.Invoker{Subject: "m@example.com", Issuer: "local", Method: "asserted", Groups: []string{"nobody"}}, Source: dirSource(root)},
+	}
+	for name, req := range cases {
+		req.Companion = validCompanion()
+		res := applyConfig(req, io.Discard)
+		if res.Kind == applyInstalled || res.CompanionHead != nil {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		for _, e := range controlEvents(t, ctl)[n:] {
+			if e.Action == "grant" {
+				t.Fatalf("%s: companion appended", name)
+			}
+		}
+	}
+	// rejected
+	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
+	n = len(controlEvents(t, ctl))
+	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), Companion: validCompanion()}, io.Discard)
+	if res.Kind != applyRejected || len(controlEvents(t, ctl)) != n+1 || readPointer(t, ctl) != h {
+		t.Fatalf("rejected: %+v", res)
+	}
+}
+
+func TestApplyCompanionHeadExposed(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(writeSample(t)), AllowBootstrap: true, Companion: validCompanion()}, io.Discard)
+	if res.Kind != applyInstalled || res.CompanionHead == nil || res.CompanionHead.Count != res.Head.Count+1 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// An unloadable baseline tolerates nothing.
+func TestIntroducedFindingsUnloadableBaselineToleratesNothing(t *testing.T) {
+	cand := []registry.ValidationError{{File: "f", Entity: "e", Code: "disabled-agent-ref", Msg: "m"}}
+	got := introducedFindings(cand, t.TempDir(), "sha256:"+strings.Repeat("0", 64))
+	if len(got) != 1 {
+		t.Fatalf("%v", got)
+	}
+}
+
+// Floor findings are never tolerated, even when the baseline had them.
+func TestIntroducedFindingsNeverToleratesFloors(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := writeSample(t)
+	ctl, h := bootstrapped(t, root)
+	store := installedStore(ctl)
+	// Make the installed snapshot itself violate the floor, in place.
+	writeFileIn(t, config.SnapshotDir(store, h), "roles/ops.yaml", "name: platform-admin\nallowed_groups: [platform-eng]\ncontrol: [disable]\n")
+	cand := []registry.ValidationError{
+		{File: "roles", Entity: "(config)", Code: "no-apply-floor", Msg: applyFloorErrors(config.Config{})[0].Msg},
+	}
+	got := introducedFindings(cand, store, h)
+	if len(got) != 1 || got[0].Code != "no-apply-floor" {
+		t.Fatalf("the floor finding must survive though the baseline had it: %v", got)
 	}
 }

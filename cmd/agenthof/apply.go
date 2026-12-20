@@ -134,9 +134,13 @@ type applyRequest struct {
 	// With nothing installed there is no baseline and the apply is unchanged.
 	TolerateBaseline bool
 	// Companion (door-only, default nil) is one extra event — a grant/revoke
-	// record — appended inside the writer lock straight after the install
-	// event, so nothing can land between them. Its append failing yields
-	// applyInstalledCompanionFailed, never a clean success.
+	// record — appended inside the writer lock after the install event, so no
+	// other install can land between them (unlocked refusal records may
+	// interleave; the two are not guaranteed seq-adjacent). It is validated
+	// BEFORE anything installs (control.ValidateCompanion); a malformed one is
+	// a recorded refusal with nothing installed. A genuine append failure
+	// after the install yields applyInstalledCompanionFailed, never a clean
+	// success.
 	Companion *control.Event
 }
 
@@ -165,14 +169,19 @@ type applyOutcome struct {
 	ConfigHash  string          // the hash recorded (installed / rejected / refused), else ""
 	CurrentHash string          // the pointer read under the lock; "" when nothing was installed
 	Installed   bool            // something was installed when the apply began
-	Head        ledger.Head     // the control head after the recorded event (zero when none)
+	Head        ledger.Head     // the control head after the apply's own recorded event (zero when none); a Companion's head is CompanionHead
 	Reason      *control.Reason // refused / rejected / error
 	Errors      []error         // rejected: every load error, then every validation error, in print order
 	Agents      int             // installed: the registry ok counts
 	Workflows   int
 	Roles       int
 	KeyID       string // installed: the signing key's id, when a signature was written
-	SignCause   error  // installed_not_signed: why; printed by the CLI, logged by the host, never served
+	SignCause   error  // the sign step's failure, set whenever it failed (also under installed_companion_failed); printed by the CLI, logged by the host, never served
+	// CompanionHead is the control head after the Companion event, set only
+	// when it was appended; CompanionCause is why it was not (kind
+	// applyInstalledCompanionFailed).
+	CompanionHead  *ledger.Head
+	CompanionCause error
 }
 
 // applyRun carries one apply's state through its recording helpers.
@@ -301,6 +310,15 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 		}
 	}
 
+	// 5b. A Companion is judged before anything installs: it may only be a
+	// well-formed grant/revoke record, so its later append cannot fail on shape
+	// and can never be an installing record.
+	if req.Companion != nil {
+		if err := control.ValidateCompanion(req.Companion); err != nil {
+			return a.refused(&control.Reason{Code: control.CodeValidationFailed, Message: truncateErr(err)})
+		}
+	}
+
 	// 6. Snapshot-first: one read of the proposed bytes into the store, then
 	// everything below — parse, validate, hash, install — is over the copy.
 	// A copy that cannot be made is a genuine I/O denial, recorded hash-less.
@@ -392,15 +410,18 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	}
 	// 11b. The companion event, in the same lock, directly after the install.
 	if c := req.Companion; c != nil {
-		if _, err := applyCompanionAppend(req.ControlLog, *c); err != nil {
+		head, err := applyCompanionAppend(req.ControlLog, *c)
+		if err != nil {
 			_, _ = fmt.Fprintln(out, err)
 			_, _ = fmt.Fprintln(out, msgInstalledCompanionNotRecorded)
 			// The install stands recorded, so it is still signed; the kind
-			// stays the companion failure whatever the sign step reports.
+			// stays the companion failure, and a sign failure stays visible
+			// in SignCause.
 			signed := a.sign()
-			signed.Kind = applyInstalledCompanionFailed
+			signed.Kind, signed.CompanionCause = applyInstalledCompanionFailed, err
 			return signed
 		}
+		a.res.CompanionHead = &head
 	}
 	// 12. Sign — only a RECORDED install: the payload binds the record's seq
 	// and time, so an install whose append failed stays
@@ -413,6 +434,14 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 // findingKey identifies a validation finding by code, entity and message —
 // not file, so a finding that merely moved files is still the same finding.
 func findingKey(e registry.ValidationError) [3]string { return [3]string{e.Code, e.Entity, e.Msg} }
+
+// neverTolerated are the compliance-floor finding codes (Article IV): a
+// candidate that violates one is rejected even if the baseline did too.
+var neverTolerated = map[string]bool{
+	"no-apply-floor":      true,
+	"public-control-role": true,
+	"no-access-floor":     true,
+}
 
 // introducedFindings returns the candidate findings absent from the installed
 // baseline's own findings (same Build + apply-floor validation). A baseline
@@ -430,7 +459,7 @@ func introducedFindings(candidate []registry.ValidationError, store, installedHa
 	}
 	var out []registry.ValidationError
 	for _, e := range candidate {
-		if !known[findingKey(e)] {
+		if !known[findingKey(e)] || neverTolerated[e.Code] {
 			out = append(out, e)
 		}
 	}
