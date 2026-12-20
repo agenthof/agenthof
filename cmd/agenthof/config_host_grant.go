@@ -63,8 +63,8 @@ type grantCall struct {
 
 // Grant is serve.ConfigHost's registry grant/revoke: the shared editing core
 // (proposeEdit) run over a copy of the INSTALLED snapshot, in two stateless
-// phases. A disclose (accept and ifMatch both empty) writes and records
-// nothing. A commit (both set: the disclosed digest and the disclosed
+// phases. A disclose (accept and ifMatch both empty) installs and records
+// nothing of its own (only a governance refusal is recorded, in either phase). A commit (both set: the disclosed digest and the disclosed
 // installed hash) re-derives the edit, requires the digest to be the one just
 // recomputed, and installs the one edited agent file through the one apply
 // path, with the grant/revoke event appended inside apply's writer lock.
@@ -79,11 +79,12 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	if verb != "grant" && verb != "revoke" {
 		return bad("the verb must be grant or revoke")
 	}
-	// The agent name reaches the ledger on a recorded refusal, from callers who
-	// may hold no rights: refuse anything that is not a short printable token
-	// before anything is read or recorded. An unknown kind is the same class.
-	if wire.Agent == "" || len(wire.Agent) > maxEnrollName || !printableToken(wire.Agent) {
-		return bad("agent must be a non-empty printable name of at most 64 bytes")
+	// An empty agent or an unknown kind is a structurally malformed request.
+	// Any other agent name is a legitimate installed name (the config rule is
+	// only non-empty and unique), so it is never rejected here; where it
+	// reaches the ledger on a refusal it is cleaned (govRefuse).
+	if wire.Agent == "" {
+		return bad("agent must be named")
 	}
 	switch wire.Kind {
 	case "tool", "model", "embedding", "exec", "spawn":
@@ -321,8 +322,10 @@ func (c *grantCall) govRefuse(code, message string, errs []string, payload *cont
 	res := editRefuse(code, message, errs)
 	msg := res.Message
 	head, err := registryGrantAppend(c.h.controlLog, control.Event{
-		Action:  c.verb,
-		Agent:   c.req.agent,
+		Action: c.verb,
+		// The caller may hold no rights and the name is unverified: record it
+		// cleaned and bounded, as the ledger treats every other untrusted field.
+		Agent:   origin.Clean(c.req.agent),
 		Outcome: "refused",
 		Reason:  &control.Reason{Code: code, Message: msg},
 		Invoker: c.inv,

@@ -16,6 +16,7 @@ import (
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
 	"github.com/agenthof/agenthof/internal/obs"
+	"github.com/agenthof/agenthof/internal/origin"
 )
 
 var grantOps = identity.Invoker{Subject: "ops@example.com", Issuer: "https://idp.test", Method: "oidc", Groups: []string{"ops"}}
@@ -124,8 +125,8 @@ func TestGrantRevokeCommitRecordsNoDigest(t *testing.T) {
 }
 
 // A role without the verb op, and a role without apply, are each refused in
-// BOTH phases; only the commit phase records, and a disclose never shows such
-// a caller the before/after.
+// BOTH phases, each recorded, and a disclose never shows such a caller the
+// before/after.
 func TestGrantAuthzRequiresVerbAndApplyBothPhases(t *testing.T) {
 	h, ctl, _ := grantHost(t, "", "")
 	// Add roles by re-applying: grant-only (no apply), apply-only (no grant).
@@ -222,13 +223,10 @@ func TestGrantMalformedCommitSignalsAreBadRequests(t *testing.T) {
 	}
 	before := len(controlEvents(t, ctl))
 	for name, r := range map[string]apiclient.GrantRequest{
-		"empty agent":    toolReq("", "docs"),
-		"control runes":  toolReq("or\x1b[2Jch\u202e", "docs"),
-		"overlong agent": toolReq(strings.Repeat("a", 65), "docs"),
-		"unknown kind":   {Kind: "frob", Agent: "orch"},
-		"empty kind":     {Agent: "orch"},
+		"empty agent":  toolReq("", "docs"),
+		"unknown kind": {Kind: "frob", Agent: "orch"},
+		"empty kind":   {Agent: "orch"},
 	} {
-		// Even an unauthorized caller must not reach the ledger with these.
 		for _, inv := range []identity.Invoker{grantOps, {Subject: "x@example.com", Issuer: "https://idp.test", Method: "oidc"}} {
 			if res := h.Grant(inv, "grant", r, "", "", apiVia()); res.Outcome != apiclient.GrantBadRequest {
 				t.Fatalf("%s: %+v", name, res)
@@ -278,8 +276,6 @@ func TestGrantEditRefusalIsPathFreeAndUnrecorded(t *testing.T) {
 			noPath(r)
 		}
 	}
-	// A reason that carries a source file (a second document in the agent
-	// file) is also path-free.
 	if len(controlEvents(t, ctl)) != before {
 		t.Fatal("edit refusals must never be recorded")
 	}
@@ -492,5 +488,78 @@ func TestGrantUnrecordableRefusalIsServerError(t *testing.T) {
 	res := h.Grant(nobody, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
 	if res.Outcome != apiclient.GrantError || res.Message != apiclient.ReasonNotRecorded || len(controlEvents(t, ctl)) != before {
 		t.Fatalf("%+v", res)
+	}
+}
+
+// A caller with no rights can put any agent string on the wire; where a
+// refusal records it, it lands cleaned and bounded, never raw.
+func TestGrantRecordedRefusalCleansTheAgent(t *testing.T) {
+	_, ctl, _ := grantHost(t, "", "")
+	h := &configHost{controlLog: ctl, logger: obs.New(&bytes.Buffer{}, slog.LevelDebug, obs.FormatText)}
+	nobody := identity.Invoker{Subject: "x@example.com", Issuer: "https://idp.test", Method: "oidc"}
+	for name, c := range map[string]struct{ raw, want string }{
+		"escape":   {"or\x1b[2Jch", "or[2Jch"},
+		"bidi":     {"or\u202ech", "orch"},
+		"overlong": {strings.Repeat("a", 5000), ""},
+	} {
+		before := len(controlEvents(t, ctl))
+		res := h.Grant(nobody, "grant", toolReq(c.raw, "docs", "read"), "", "", apiVia())
+		if res.Outcome != apiclient.GrantRefused || res.Reason != control.CodeNotAuthorized {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		ev := controlEvents(t, ctl)
+		if len(ev) != before+1 {
+			t.Fatalf("%s: the authz refusal is recorded", name)
+		}
+		got := ev[len(ev)-1].Agent
+		if got != origin.Clean(c.raw) || strings.ContainsAny(got, "\x1b\u202e") || len(got) > 800 {
+			t.Fatalf("%s: stored agent must be clean and bounded, got %q", name, got)
+		}
+		if c.want != "" && got != c.want {
+			t.Fatalf("%s: got %q want %q", name, got, c.want)
+		}
+	}
+}
+
+// A validly installed agent with an unusual name (long, non-ASCII) is fully
+// editable over the door, as it is natively.
+func TestGrantUnusualValidAgentNameDiscloses(t *testing.T) {
+	name := "orch-" + strings.Repeat("é", 40) // > 64 bytes, non-ASCII
+	h, ctl, _ := grantHost(t, "", "")
+	b, err := config.SnapshotBundle(installedStore(ctl), readPointer(t, ctl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b["agents/orch.yaml"] = []byte("name: " + name + "\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n")
+	b["workflows/main.yaml"] = []byte("name: main\nsteps:\n  - {name: s, agent: " + name + "}\n")
+	if r := h.Apply(grantOps, b, apiclient.Precondition{ExpectInstalled: readPointer(t, ctl)}, apiVia()); r.Status != apiclient.ApplyInstalled {
+		t.Fatalf("%+v", r)
+	}
+	d := h.Grant(grantOps, "grant", toolReq(name, "docs", "read"), "", "", apiVia())
+	if d.Outcome != apiclient.GrantDisclosure {
+		t.Fatalf("%+v", d)
+	}
+	res := h.Grant(grantOps, "grant", toolReq(name, "docs", "read"), d.Digest, d.InstalledHash, apiVia())
+	if res.Outcome != apiclient.GrantInstalled {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// A refusal that names the agent file reports the bundle-relative key, never
+// a temp or staging path.
+func TestGrantSourceFileReasonIsBundleRelative(t *testing.T) {
+	yaml := "name: orch\nendpoint: http://localhost:9\nmodel: &m fast\ninstruction: *m\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
+	h, _, _ := grantHost(t, "", yaml)
+	res := h.Grant(grantOps, "grant", apiclient.GrantRequest{Kind: "model", Agent: "orch", Model: "slow"}, "", "", apiVia())
+	if res.Outcome != apiclient.GrantRefused || (res.Reason != string(reasonOtherFieldChange) && res.Reason != string(reasonDanglingAlias)) {
+		t.Fatalf("%+v", res)
+	}
+	if !strings.Contains(res.Message, "agents/orch.yaml") {
+		t.Fatalf("the reason must name the bundle-relative file: %q", res.Message)
+	}
+	for _, m := range append([]string{res.Message}, res.Errors...) {
+		if strings.Contains(m, os.TempDir()) || strings.Contains(m, ".staging") || strings.Contains(m, "/private/") {
+			t.Fatalf("no temp or staging path: %q", m)
+		}
 	}
 }

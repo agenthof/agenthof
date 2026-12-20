@@ -137,7 +137,8 @@ type ConfigHost interface {
 	Pull(inv identity.Invoker) PullResult
 	// Grant is the two-phase registry grant/revoke over the installed
 	// configuration. verb is "grant" or "revoke". With accept and ifMatch both
-	// empty it is a dry-run disclosure that writes and records nothing; with
+	// empty it is a dry-run disclosure that installs nothing (only a governance
+	// refusal is recorded, in either phase); with
 	// both set (accept = the disclosed digest, ifMatch = the disclosed
 	// installed hash) it commits through the one apply path. An outcome, never
 	// an error.
