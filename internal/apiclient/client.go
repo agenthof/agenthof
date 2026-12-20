@@ -239,6 +239,8 @@ func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accep
 		fallback = GrantPreconditionFailed
 	case http.StatusConflict:
 		fallback = GrantBusy
+	case http.StatusInternalServerError:
+		fallback = GrantError
 	default:
 		return GrantResult{}, statusError(resp, body)
 	}
@@ -246,6 +248,12 @@ func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accep
 	parseErr := error(nil)
 	if len(bytes.TrimSpace(body)) > 0 {
 		parseErr = json.Unmarshal(body, &res)
+	}
+	// A 500 is the one non-200 whose body is read for more than a message: the
+	// install-then-record gap must reach the caller with its hash and head. An
+	// unparseable 500 stays the plain StatusError it always was.
+	if resp.StatusCode == http.StatusInternalServerError && (parseErr != nil || len(bytes.TrimSpace(body)) == 0) {
+		return GrantResult{}, statusError(resp, body)
 	}
 	if resp.StatusCode == http.StatusOK {
 		if parseErr != nil {
@@ -273,10 +281,19 @@ func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accep
 				msg = t
 			}
 		}
+		// The one carve-out: a 500 whose body says exactly installed_not_recorded
+		// keeps the hash and head of the install that stands. Any other 500
+		// (including a body claiming "installed") is a plain error, and every
+		// other status zeroes the install-looking fields as before.
+		keepHash, keepHead := res.ConfigHash, res.Head
+		keep := resp.StatusCode == http.StatusInternalServerError && parseErr == nil && res.Outcome == GrantInstalledNotRecorded
 		res.Outcome = fallback
 		res.Message = msg
 		res.Head, res.ConfigHash, res.Change = nil, "", nil
 		res.Digest, res.InstalledHash = "", ""
+		if keep {
+			res.Outcome, res.ConfigHash, res.Head = GrantInstalledNotRecorded, keepHash, keepHead
+		}
 	}
 	res.HTTPStatus = resp.StatusCode
 	if et := strings.Trim(resp.Header.Get("ETag"), `"`); et != "" && (resp.StatusCode == http.StatusPreconditionFailed || res.CurrentHash == "") {

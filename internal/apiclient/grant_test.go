@@ -122,6 +122,37 @@ func TestGrantClient(t *testing.T) {
 	if _, err := c.Grant(ctx, "grant", req, "", ""); !errors.As(err, &se) || se.Code != 500 {
 		t.Fatalf("500: %v", err)
 	}
+	status, respBody = 500, ``
+	if _, err := c.Grant(ctx, "grant", req, "", ""); !errors.As(err, &se) || se.Code != 500 {
+		t.Fatalf("empty 500: %v", err)
+	}
+
+	// I4: only a 500 whose body is exactly installed_not_recorded keeps the
+	// hash and head of the install that stands.
+	status, respBody = 500, `{"outcome":"installed_not_recorded","message":"control event could not be recorded","config_hash":"sha256:ef","head":{"hash":"h","count":9}}`
+	inr, err := c.Grant(ctx, "grant", req, "sha256:ab", "sha256:cd")
+	if err != nil || inr.Outcome != GrantInstalledNotRecorded || inr.ConfigHash != "sha256:ef" || inr.Head == nil || inr.Head.Count != 9 || inr.HTTPStatus != 500 {
+		t.Fatalf("500 installed_not_recorded: %+v %v", inr, err)
+	}
+	for _, body := range []string{
+		`{"outcome":"installed","config_hash":"sha256:ef","head":{"hash":"h","count":9}}`,
+		`{"outcome":"error","message":"store unusable","config_hash":"sha256:ef","head":{"hash":"h","count":9}}`,
+		`{"config_hash":"sha256:ef","head":{"hash":"h","count":9}}`,
+	} {
+		status, respBody = 500, body
+		res, err := c.Grant(ctx, "grant", req, "sha256:ab", "sha256:cd")
+		if err != nil || res.Outcome != GrantError || res.Head != nil || res.ConfigHash != "" {
+			t.Fatalf("500 %s: %+v %v", body, res, err)
+		}
+	}
+	// A non-500 never keeps them, whatever the body claims.
+	for _, code := range []int{400, 403, 409, 412, 422} {
+		status, respBody = code, `{"outcome":"installed_not_recorded","config_hash":"sha256:ef","head":{"hash":"h","count":9}}`
+		res, err := c.Grant(ctx, "grant", req, "sha256:ab", "sha256:cd")
+		if err != nil || res.Outcome == GrantInstalledNotRecorded || res.Head != nil || res.ConfigHash != "" {
+			t.Fatalf("%d claiming installed_not_recorded: %+v %v", code, res, err)
+		}
+	}
 	status, respBody, hdr = 409, `plain text busy`, nil
 	if res, err := c.Grant(ctx, "grant", req, "", ""); err != nil || res.Message != "plain text busy" {
 		t.Fatalf("non-JSON 409: %+v %v", res, err)

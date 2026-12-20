@@ -295,6 +295,7 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		embedVal = fs.String("embedding", "", "set or change the agent's embedding model")
 		accept = fs.String("accept", "", "consent: proceed only if the proposed agent file's digest is this sha256:<hex>, as disclosed by a run without --accept")
 	} else {
+		accept = fs.String("accept", "", "with --server: commit the disclosed narrowing whose digest is this sha256:<hex>, as disclosed by a run without --accept")
 		modelClear = fs.Bool("model", false, "clear the agent's chat model")
 		embedClear = fs.Bool("embedding", false, "clear the agent's embedding model")
 	}
@@ -307,6 +308,8 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
 	token := fs.String("token", "", "raw OIDC token to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
+	server := fs.String("server", "", verb+" over an agenthof serve API at this base URL (env AGENTHOF_SERVER); needs --token/AGENTHOF_TOKEN; edits the server's installed configuration, not --config")
+	ifInstalled := fs.String("if-installed", "", "with --server and --accept: the installed configuration hash the disclosure reported (sha256:<hex>)")
 	fs.SetOutput(out)
 	if err := fs.Parse(argv); err != nil {
 		return 2
@@ -387,6 +390,34 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	}
 	if req.kind == "exec" && strings.ContainsFunc(req.execExe, unicode.IsSpace) {
 		_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
+	}
+	if base := serverBase(*server); base != "" {
+		tok := serverToken(*token)
+		if tok == "" {
+			return usage("--server needs --token or AGENTHOF_TOKEN")
+		}
+		var d string
+		if set["accept"] {
+			var ok bool
+			if d, ok = parseAccept(*accept); !ok {
+				return usage("--accept must be sha256:<64 lowercase hex digits>")
+			}
+			if !ifInstalledRE.MatchString(*ifInstalled) {
+				return usage("--accept with --server needs --if-installed sha256:<64 lowercase hex digits> (the installed hash the disclosure printed)")
+			}
+		} else if set["if-installed"] {
+			return usage("--if-installed goes with --accept")
+		}
+		if set["as"] || set["groups"] {
+			_, _ = fmt.Fprintln(os.Stderr, "registry "+verb+": --as/--groups are ignored with --server; the server authenticates your --token")
+		}
+		return grantViaServer(base, tok, req, d, *ifInstalled, out)
+	}
+	if set["if-installed"] {
+		return usage("--if-installed needs --server")
+	}
+	if verb == "revoke" && set["accept"] {
+		return usage("--accept needs --server (a local revoke never prompts)")
 	}
 	var acceptDigest string
 	if verb == "grant" && *accept != "" {
