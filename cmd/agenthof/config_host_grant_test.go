@@ -563,3 +563,52 @@ func TestGrantSourceFileReasonIsBundleRelative(t *testing.T) {
 		}
 	}
 }
+
+// Every config-free problem, driven through the real host, answers in wire
+// vocabulary: never a CLI flag, never a usage line.
+func TestGrantWireProblemsSpeakWireVocabulary(t *testing.T) {
+	h, _, _ := grantHost(t, "", "")
+	ro, rw := "read-only", "read-write"
+	bad := "bogus"
+	long := strings.Repeat("x", control.MaxEnrollArgLen+1)
+	manyArgs := make([]string, control.MaxEnrollCommand+1)
+	for i := range manyArgs {
+		manyArgs[i] = "a"
+	}
+	cases := []struct {
+		name string
+		verb string
+		req  apiclient.GrantRequest
+	}{
+		{"tool needs resource", "grant", apiclient.GrantRequest{Kind: "tool", Agent: "orch"}},
+		{"tool name", "grant", apiclient.GrantRequest{Kind: "tool", Agent: "orch", Resource: "docs", Tools: []string{"a b"}}},
+		{"mode invalid", "grant", apiclient.GrantRequest{Kind: "tool", Agent: "orch", Resource: "docs", Mode: &bad}},
+		{"revoke write mode", "revoke", apiclient.GrantRequest{Kind: "tool", Agent: "orch", Resource: "docs", Mode: &rw}},
+		{"revoke mode narrows only", "revoke", apiclient.GrantRequest{Kind: "tool", Agent: "orch", Resource: "docs", Mode: &bad}},
+		{"revoke mode and tools", "revoke", apiclient.GrantRequest{Kind: "tool", Agent: "orch", Resource: "docs", Mode: &ro, Tools: []string{"read"}}},
+		{"exec needs exe", "grant", apiclient.GrantRequest{Kind: "exec", Agent: "orch"}},
+		{"exec exe not printable", "grant", apiclient.GrantRequest{Kind: "exec", Agent: "orch", ExecExe: "a\x1bb"}},
+		{"exec exe too long", "grant", apiclient.GrantRequest{Kind: "exec", Agent: "orch", ExecExe: long}},
+		{"exec too many args", "grant", apiclient.GrantRequest{Kind: "exec", Agent: "orch", ExecExe: "ls", ExecArgs: manyArgs}},
+		{"exec arg not printable", "grant", apiclient.GrantRequest{Kind: "exec", Agent: "orch", ExecExe: "ls", ExecArgs: []string{"a\x1bb"}}},
+		{"exec arg too long", "grant", apiclient.GrantRequest{Kind: "exec", Agent: "orch", ExecExe: "ls", ExecArgs: []string{long}}},
+		{"spawn missing workflow", "grant", apiclient.GrantRequest{Kind: "spawn", Agent: "orch", SpawnRole: "r"}},
+		{"spawn role slash", "grant", apiclient.GrantRequest{Kind: "spawn", Agent: "orch", SpawnRole: "r/x", SpawnWorkflow: "w"}},
+		{"spawn workflow slash", "grant", apiclient.GrantRequest{Kind: "spawn", Agent: "orch", SpawnRole: "r", SpawnWorkflow: "w/x"}},
+		{"spawn not printable", "grant", apiclient.GrantRequest{Kind: "spawn", Agent: "orch", SpawnRole: "r\x1b", SpawnWorkflow: "w"}},
+		{"model grant empty", "grant", apiclient.GrantRequest{Kind: "model", Agent: "orch"}},
+		{"embedding revoke value", "revoke", apiclient.GrantRequest{Kind: "embedding", Agent: "orch", Model: "fast"}},
+	}
+	for _, c := range cases {
+		res := h.Grant(grantOps, c.verb, c.req, "", "", apiVia())
+		if res.Outcome != apiclient.GrantBadRequest || res.Message == "" {
+			t.Fatalf("%s: %+v", c.name, res)
+		}
+		if strings.Contains(res.Message, "--") || strings.Contains(res.Message, "usage:") || strings.Contains(res.Message, "registry ") {
+			t.Fatalf("%s: CLI vocabulary on the wire: %q", c.name, res.Message)
+		}
+	}
+	if got := wireGrantProblem(grantProblem{code: "unlisted"}); got != "invalid grant request" {
+		t.Fatalf("default must be the generic message: %q", got)
+	}
+}

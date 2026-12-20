@@ -91,9 +91,9 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	default:
 		return bad("kind must be tool, model, embedding, exec or spawn")
 	}
-	req, msg := validateGrantRequest(grantRequestFromWire(verb, wire))
-	if msg != "" {
-		return bad(msg)
+	req, prob := checkGrantRequest(grantRequestFromWire(verb, wire))
+	if prob != nil {
+		return bad(wireGrantProblem(*prob))
 	}
 	var acceptHex string
 	if accept != "" {
@@ -502,4 +502,47 @@ func grantApplyResult(o applyOutcome, change *apiclient.GrantChange) apiclient.G
 		return apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonNotRecorded}
 	}
 	return apiclient.GrantResult{Outcome: apiclient.GrantError, Message: apiclient.ReasonStoreUnusable}
+}
+
+// wireGrantProblem renders a problem for the serve door: field vocabulary,
+// never a CLI flag or usage line. Every code is listed; the default is a fixed
+// generic message.
+func wireGrantProblem(p grantProblem) string {
+	switch p.code {
+	case probBadVerb:
+		return "the verb must be grant or revoke"
+	case probToolNeedsResource:
+		return "a tool grant needs a resource name"
+	case probToolName:
+		return fmt.Sprintf("%q is not a valid tool name (letters, digits and _ . : / - only)", origin.Clean(p.token))
+	case probModeInvalid:
+		return "mode must be read-only or read-write"
+	case probRevokeWriteMode:
+		return "revoke only narrows; a read-write mode belongs to a grant"
+	case probRevokeModeNarrow:
+		return "a revoke mode can only narrow to read-only"
+	case probRevokeModeAndTools:
+		return "name tools or a mode, not both"
+	case probExecNeedsExe:
+		return "an exec change needs an executable name"
+	case probExecExeNotPrintable:
+		return "the executable has a non-printable character"
+	case probExecExeTooLong:
+		return fmt.Sprintf("the executable is %d bytes; the cap is %d", p.n, p.limit)
+	case probExecTooManyArgs:
+		return fmt.Sprintf("%d arguments; the cap is %d", p.n, p.limit)
+	case probExecArgNotPrintable:
+		return "an argument has a non-printable character"
+	case probExecArgTooLong:
+		return fmt.Sprintf("an argument is %d bytes; the cap is %d", p.n, p.limit)
+	case probSpawnShape:
+		return "a may_spawn target needs a role and a workflow, neither containing '/'"
+	case probSpawnNotPrintable:
+		return "the may_spawn role or workflow has a non-printable character"
+	case probModelGrantEmpty:
+		return "a model grant needs a model name"
+	case probModelRevokeValue:
+		return "a model revoke clears the model and takes no value"
+	}
+	return "invalid grant request"
 }
