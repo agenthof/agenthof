@@ -61,7 +61,7 @@ func TestGrantStatusMatrix(t *testing.T) {
 		{"422", apiclient.GrantResult{Outcome: apiclient.GrantRefused, Reason: "unknown-agent"}, 422, "", "", apiclient.GrantRefused},
 		{"400", apiclient.GrantResult{Outcome: apiclient.GrantBadRequest, Message: "no"}, 400, "", "", apiclient.GrantBadRequest},
 		{"500 error", apiclient.GrantResult{Outcome: apiclient.GrantError, Message: "open /secret/path: boom"}, 500, "", "", apiclient.GrantError},
-		{"500 not recorded", apiclient.GrantResult{Outcome: apiclient.GrantInstalledNotRecorded, ConfigHash: otherHash, Head: head}, 500, `"` + otherHash + `"`, "", apiclient.GrantInstalledNotRecorded},
+		{"500 not recorded", apiclient.GrantResult{Outcome: apiclient.GrantInstalledNotRecorded, ConfigHash: otherHash, Head: head, Digest: "sha256:leakdigest", Change: &apiclient.GrantChange{Verb: "grant", Agent: "leakagent"}, CurrentHash: "leakcurrent", Reason: "leakreason", Message: "open /secret/path: boom", Before: "leakbefore", After: "leakafter", InstalledHash: "leakinstalled", Errors: []string{"leakerr"}}, 500, `"` + otherHash + `"`, "", apiclient.GrantInstalledNotRecorded},
 		{"500 unknown outcome", apiclient.GrantResult{Outcome: "weird"}, 500, "", "", apiclient.GrantError},
 	}
 	for _, c := range cases {
@@ -86,7 +86,7 @@ func TestGrantStatusMatrix(t *testing.T) {
 				if c.code == 412 && got.CurrentHash != otherHash {
 					t.Fatalf("412 body lost current_hash: %s", body)
 				}
-				if c.name == "500 not recorded" && (got.Message != apiclient.ReasonNotRecorded || got.Change != nil || got.Digest != "") {
+				if c.name == "500 not recorded" && (got.Message != apiclient.ReasonNotRecorded || got.Change != nil || got.Digest != "" || got.CurrentHash != "" || got.Reason != "" || got.Before != "" || got.After != "" || got.InstalledHash != "" || len(got.Errors) != 0 || strings.Contains(string(body), "leak")) {
 					t.Fatalf("not-recorded shape: %s", body)
 				}
 			})
