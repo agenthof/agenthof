@@ -203,6 +203,66 @@ func (c *Client) Apply(ctx context.Context, req ApplyRequest, pre Precondition) 
 	}
 }
 
+// Grant posts a registry grant or revoke (verb is "grant" or "revoke") in two
+// phases. With accept and ifMatch both empty it is a dry-run disclose. To
+// commit, pass the disclosed digest as accept and the disclosed installed
+// hash as ifMatch; the server refuses a commit whose digest or hash moved.
+// Every governed answer — 200, 400, 403, 409, 412, 422 — decodes into a
+// GrantResult whose Outcome tells them apart (412 and 409 are distinct: the
+// first means the installed config moved, the second that the server is
+// busy); 401 is ErrUnauthorized and anything else is a StatusError.
+func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accept, ifMatch string) (GrantResult, error) {
+	if verb != "grant" && verb != "revoke" {
+		return GrantResult{}, fmt.Errorf("server: unknown verb %q", verb)
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/v1/config/"+verb, grantBody{GrantRequest: req, Accept: accept}, func(r *http.Request) {
+		if ifMatch != "" {
+			r.Header.Set("If-Match", ifMatch)
+		}
+	})
+	if err != nil {
+		return GrantResult{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return GrantResult{}, err
+	}
+	var fallback string
+	switch resp.StatusCode {
+	case http.StatusOK:
+		fallback = GrantDisclosure
+	case http.StatusBadRequest:
+		fallback = GrantBadRequest
+	case http.StatusForbidden, http.StatusUnprocessableEntity:
+		fallback = GrantRefused
+	case http.StatusPreconditionFailed:
+		fallback = GrantPreconditionFailed
+	case http.StatusConflict:
+		fallback = GrantBusy
+	default:
+		return GrantResult{}, statusError(resp, body)
+	}
+	var res GrantResult
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &res); err != nil {
+			return GrantResult{}, fmt.Errorf("server: malformed answer: %w", err)
+		}
+	}
+	res.HTTPStatus = resp.StatusCode
+	// The status is authoritative for the failure classes: a body must not
+	// turn a 412 into a 409 or a refusal into a success.
+	if resp.StatusCode != http.StatusOK || res.Outcome == "" {
+		res.Outcome = fallback
+	}
+	if et := resp.Header.Get("ETag"); et != "" && res.CurrentHash == "" {
+		res.CurrentHash = strings.Trim(et, `"`)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		_, _ = fmt.Sscanf(ra, "%d", &res.RetryAfter)
+	}
+	return res, nil
+}
+
 // GetRun fetches a run's status.
 func (c *Client) GetRun(ctx context.Context, id string) (RunStatus, error) {
 	resp, err := c.do(ctx, http.MethodGet, "/v1/runs/"+id, nil)
