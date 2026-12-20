@@ -84,19 +84,19 @@ func TestGrantClient(t *testing.T) {
 		{403, `{"reason":"not_authorized","message":"no"}`, nil, GrantRefused},
 		{422, `{"outcome":"refused","reason":"invalid","errors":["bad"]}`, nil, GrantRefused},
 		{400, `{"message":"malformed"}`, nil, GrantBadRequest},
-		{412, `{"outcome":"installed"}`, nil, GrantPreconditionFailed},
+		{412, `{"outcome":"installed","head":{"hash":"h","count":1},"config_hash":"c","digest":"d"}`, nil, GrantPreconditionFailed},
+		{409, `plain text busy`, nil, GrantBusy},
+		{403, `forbidden`, nil, GrantRefused},
 	}
-	seenOutcomes := map[string]bool{}
 	for _, tc := range cases {
 		status, respBody, hdr = tc.code, tc.body, tc.hdr
 		res, err := c.Grant(ctx, "grant", req, "sha256:ab", "sha256:cd")
 		if err != nil || res.Outcome != tc.want || res.HTTPStatus != tc.code {
 			t.Fatalf("%d: %+v %v", tc.code, res, err)
 		}
-		seenOutcomes[res.Outcome] = true
-	}
-	if GrantPreconditionFailed == GrantBusy {
-		t.Fatal("412 and 409 must be distinct")
+		if res.Head != nil || res.ConfigHash != "" || res.Digest != "" {
+			t.Fatalf("%d: install-looking fields survived: %+v", tc.code, res)
+		}
 	}
 	status, respBody, hdr = 412, ``, map[string]string{"ETag": `"sha256:new"`}
 	if res, _ := c.Grant(ctx, "grant", req, "a", "b"); res.CurrentHash != "sha256:new" {
@@ -106,12 +106,10 @@ func TestGrantClient(t *testing.T) {
 	if res, _ := c.Grant(ctx, "grant", req, "a", "b"); res.RetryAfter != 3 {
 		t.Fatalf("Retry-After not surfaced: %+v", res)
 	}
-	reason := map[string]string{}
 	status, respBody, hdr = 403, `{"reason":"not_authorized"}`, nil
 	r403, _ := c.Grant(ctx, "grant", req, "", "")
-	reason["403"] = r403.Reason
-	if reason["403"] != "not_authorized" {
-		t.Fatalf("reason: %v", reason)
+	if r403.Reason != "not_authorized" {
+		t.Fatalf("reason: %+v", r403)
 	}
 
 	// 401 and other statuses
@@ -123,6 +121,18 @@ func TestGrantClient(t *testing.T) {
 	var se *StatusError
 	if _, err := c.Grant(ctx, "grant", req, "", ""); !errors.As(err, &se) || se.Code != 500 {
 		t.Fatalf("500: %v", err)
+	}
+	status, respBody, hdr = 409, `plain text busy`, nil
+	if res, err := c.Grant(ctx, "grant", req, "", ""); err != nil || res.Message != "plain text busy" {
+		t.Fatalf("non-JSON 409: %+v %v", res, err)
+	}
+	status, respBody, hdr = 412, `{"current_hash":"sha256:evil"}`, map[string]string{"ETag": `"sha256:real"`}
+	if res, _ := c.Grant(ctx, "grant", req, "", ""); res.CurrentHash != "sha256:real" {
+		t.Fatalf("body overrode ETag: %+v", res)
+	}
+	status, respBody, hdr = 200, `{"outcome":"refused"}`, nil
+	if _, err := c.Grant(ctx, "grant", req, "", ""); err == nil {
+		t.Fatal("200 with outcome refused accepted")
 	}
 	status, respBody = 200, `{not json`
 	if _, err := c.Grant(ctx, "grant", req, "", ""); err == nil {

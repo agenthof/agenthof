@@ -243,19 +243,44 @@ func (c *Client) Grant(ctx context.Context, verb string, req GrantRequest, accep
 		return GrantResult{}, statusError(resp, body)
 	}
 	var res GrantResult
+	parseErr := error(nil)
 	if len(bytes.TrimSpace(body)) > 0 {
-		if err := json.Unmarshal(body, &res); err != nil {
-			return GrantResult{}, fmt.Errorf("server: malformed answer: %w", err)
+		parseErr = json.Unmarshal(body, &res)
+	}
+	if resp.StatusCode == http.StatusOK {
+		if parseErr != nil {
+			return GrantResult{}, fmt.Errorf("server: malformed answer: %w", parseErr)
 		}
+		if res.Outcome == "" {
+			res.Outcome = fallback
+		}
+		switch res.Outcome {
+		case GrantDisclosure, GrantNoop, GrantInstalled:
+		default:
+			return GrantResult{}, fmt.Errorf("server: malformed answer: outcome %q on a 200", res.Outcome)
+		}
+	} else {
+		// The status is authoritative: an unparseable or hostile body can
+		// neither discard the outcome nor make a failure look like an install.
+		msg := res.Message
+		if parseErr != nil {
+			res = GrantResult{}
+			msg = ""
+			if t := strings.TrimSpace(string(body)); t != "" {
+				if utf8.RuneCountInString(t) > 200 {
+					t = string([]rune(t)[:200])
+				}
+				msg = t
+			}
+		}
+		res.Outcome = fallback
+		res.Message = msg
+		res.Head, res.ConfigHash, res.Change = nil, "", nil
+		res.Digest, res.InstalledHash = "", ""
 	}
 	res.HTTPStatus = resp.StatusCode
-	// The status is authoritative for the failure classes: a body must not
-	// turn a 412 into a 409 or a refusal into a success.
-	if resp.StatusCode != http.StatusOK || res.Outcome == "" {
-		res.Outcome = fallback
-	}
-	if et := resp.Header.Get("ETag"); et != "" && res.CurrentHash == "" {
-		res.CurrentHash = strings.Trim(et, `"`)
+	if et := strings.Trim(resp.Header.Get("ETag"), `"`); et != "" && (resp.StatusCode == http.StatusPreconditionFailed || res.CurrentHash == "") {
+		res.CurrentHash = et
 	}
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		_, _ = fmt.Sscanf(ra, "%d", &res.RetryAfter)
