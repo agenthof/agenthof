@@ -392,23 +392,29 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 			}
 			return p, false, refuse("the configuration in %s does not load; fix it before editing", *cfgDir)
 		}
-		o := proposeEdit(verb, req, workCfg, instCfg, func(sf string) ([]byte, error) {
+		o := proposeEdit(req, workCfg, instCfg, func(sf string) ([]byte, error) {
 			return os.ReadFile(filepath.Join(*cfgDir, filepath.FromSlash(sf)))
 		})
-		if o.kind == outcomeRefusal {
+		switch o.kind {
+		case outcomeRefusal:
 			return p, false, renderGrantRefusal(out, verb, *cfgDir, o.reason)
+		case outcomeNoop:
+			p.beforeExec = o.beforeExec
+			return p, true, 0
+		case outcomeDisclosure:
+			p = grantProposal{
+				path:        filepath.Join(*cfgDir, filepath.FromSlash(o.def.SourceFile)),
+				newBytes:    o.newBytes,
+				change:      o.change,
+				digest:      o.digest,
+				def:         o.def,
+				before:      o.before,
+				beforeExec:  o.beforeExec,
+				beforeSpawn: o.beforeSpawn,
+			}
+			return p, false, 0
 		}
-		p = grantProposal{
-			path:        filepath.Join(*cfgDir, filepath.FromSlash(o.def.SourceFile)),
-			newBytes:    o.newBytes,
-			change:      o.change,
-			digest:      o.digest,
-			def:         o.def,
-			before:      o.before,
-			beforeExec:  o.beforeExec,
-			beforeSpawn: o.beforeSpawn,
-		}
-		return p, o.kind == outcomeNoop, 0
+		return p, false, refuse("internal error: unknown outcome kind %d; nothing written", int(o.kind))
 	}
 	p, noop, code := propose()
 	if code != 0 {
@@ -612,7 +618,7 @@ func revokeHolds(gs []config.ToolGrant, tools []string, mode string) bool {
 // noopHeldNothing is the construct-agnostic check behind a reported no-op: the
 // decoded agent must genuinely have nothing to change for the request. If it
 // holds something the node view did not see, the no-op would be false. It is a
-// variable so a test can prove propose() consults it.
+// variable so a test can prove proposeEdit consults it.
 var noopHeldNothing = func(req grantRequest, before config.AgentDef) error {
 	switch req.kind {
 	case "model", "embedding":
@@ -667,7 +673,7 @@ var noopHeldNothing = func(req grantRequest, before config.AgentDef) error {
 
 // editTookEffect asserts, on the decoded before and after states, that the
 // change the mutator claimed (ch) is what actually happened to the target. It
-// is a variable only so a test can prove propose() consults it; production
+// is a variable only so a test can prove proposeEdit consults it; production
 // never reassigns it, and a test that overrides it must stay sequential.
 var editTookEffect = func(req grantRequest, ch config.GrantChange, before, after config.AgentDef) error {
 	switch ch.Kind {
@@ -925,7 +931,8 @@ type grantReason struct {
 type grantOutcomeKind int
 
 const (
-	outcomeDisclosure grantOutcomeKind = iota // a valid edit, proposed
+	outcomeUnset      grantOutcomeKind = iota // the zero value: never a valid result
+	outcomeDisclosure                         // a valid edit, proposed
 	outcomeNoop                               // the request changes nothing
 	outcomeRefusal                            // refused; reason says why
 )
@@ -949,9 +956,9 @@ type grantOutcome struct {
 // the agent file's bytes come from readAgentFile (the caller's), and it writes
 // nothing and never exits. Everything after the mutation (direction, consent
 // digest, validation candidate) derives from the bytes the node serializes to.
-func proposeEdit(verb string, req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
+func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
-	agent := req.agent
+	verb, agent := req.verb, req.agent
 	idx := slices.IndexFunc(workCfg.Agents, func(a config.AgentDef) bool { return a.Name == agent })
 	if idx < 0 {
 		return refuse(grantReason{code: reasonUnknownAgent, agent: agent})

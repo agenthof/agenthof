@@ -8,7 +8,7 @@ import (
 )
 
 // proposeFixture is a loaded working configuration plus the raw agent file,
-// with no disk: the shape proposeEdit takes.
+// (written to a temp dir and loaded; the agent file is served from memory): the shape proposeEdit takes.
 func proposeFixture(t *testing.T, agentYAML string) (work, inst config.Config, read func(string) ([]byte, error)) {
 	t.Helper()
 	dir := t.TempDir()
@@ -38,9 +38,12 @@ func TestProposeEdit(t *testing.T) {
 
 	t.Run("clean grant is a disclosure", func(t *testing.T) {
 		work, inst, read := proposeFixture(t, base)
-		o := proposeEdit("grant", toolReq("grant", "wiki"), work, inst, read)
+		o := proposeEdit(toolReq("grant", "wiki"), work, inst, read)
 		if o.kind != outcomeDisclosure {
 			t.Fatalf("kind %v reason %+v", o.kind, o.reason)
+		}
+		if o.def.Name != "orch" {
+			t.Errorf("def.Name = %q", o.def.Name)
 		}
 		if len(o.digest) != 64 || len(o.newBytes) == 0 || o.def.SourceFile != "agents/orch.yaml" || !o.change.Widened {
 			t.Errorf("incomplete disclosure: %+v", o)
@@ -52,7 +55,7 @@ func TestProposeEdit(t *testing.T) {
 
 	t.Run("no-op", func(t *testing.T) {
 		work, inst, read := proposeFixture(t, base)
-		o := proposeEdit("revoke", toolReq("revoke", "absent"), work, inst, read)
+		o := proposeEdit(toolReq("revoke", "absent"), work, inst, read)
 		if o.kind != outcomeNoop {
 			t.Fatalf("kind %v reason %+v", o.kind, o.reason)
 		}
@@ -83,9 +86,19 @@ func TestProposeEdit(t *testing.T) {
 			if tc.read != nil {
 				read = tc.read
 			}
-			o := proposeEdit(tc.verb, tc.req, work, inst, read)
+			o := proposeEdit(tc.req, work, inst, read)
 			if o.kind != outcomeRefusal || o.reason.code != tc.want {
 				t.Fatalf("kind %v reason %+v, want refusal %s", o.kind, o.reason, tc.want)
+			}
+			switch tc.want {
+			case reasonUnknownAgent:
+				if o.reason.agent != "nope" {
+					t.Errorf("agent = %q", o.reason.agent)
+				}
+			case reasonModelUndefined:
+				if o.reason.model != "ghost" {
+					t.Errorf("model = %q", o.reason.model)
+				}
 			}
 		})
 	}
@@ -94,7 +107,7 @@ func TestProposeEdit(t *testing.T) {
 		work, inst, read := proposeFixture(t, "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-write}\n")
 		req := toolReq("grant", "docs")
 		req.modeSet = true
-		o := proposeEdit("grant", req, work, inst, read)
+		o := proposeEdit(req, work, inst, read)
 		if o.kind != outcomeRefusal || o.reason.code != reasonGrantOnlyWidens || o.reason.resource != "docs" {
 			t.Fatalf("kind %v reason %+v", o.kind, o.reason)
 		}

@@ -686,7 +686,7 @@ func spawnAgent(role, workflow string) config.AgentDef {
 // construct that could shift the node view against the decoder before the
 // mutator runs (keys, binary and null-element scalars, multi-document files),
 // so the net is belt-and-suspenders; TestProposeConsultsPostConditionNet
-// proves propose() still consults it.
+// proves proposeEdit still consults it.
 func TestEditTookEffectRefusesDisagreement(t *testing.T) {
 	agent := func(model string, tools ...config.ToolGrant) config.AgentDef {
 		return config.AgentDef{Model: model, Tools: tools}
@@ -852,7 +852,7 @@ func TestDivergentWorkingFileRefusedAtLoad(t *testing.T) {
 }
 
 // With every divergent construct refused at load, the post-condition net can
-// no longer be reached by a crafted file. These seams prove propose() still
+// no longer be reached by a crafted file. These seams prove proposeEdit still
 // consults it: each forces its check to fail on an otherwise-valid edit and
 // asserts the command refuses and records nothing. Deleting either call site
 // makes the matching case go green on a write, so the test guards the wiring.
