@@ -747,8 +747,8 @@ Only what ships is a guarantee.
   two-phase disclose-then-commit against the server's installed
   configuration (see "Over `serve`" above). Unlike the native commands, a
   committed edit over `serve` **installs**.
-- **Reserved, not shipped:** the native-only advisories listed under "Limits"
-  below, as additive fields on the `serve` answer.
+- **Reserved, not shipped:** the native-only advisory listed under "Limits"
+  below, as an additive field on the `serve` answer.
 
 ### Limits, stated plainly
 
@@ -768,8 +768,9 @@ Only what ships is a guarantee.
   the process dies after the install is recorded but before the `grant` or
   `revoke` record is appended, the install stands with only its `config
   applied` record; re-running the same request then finds nothing to change.
-  You can spot it in the ledger: a `config applied` event via the API with no
-  `grant` or `revoke` event after it.
+  In the ledger it shows as a `config applied` event via the API with no
+  `grant` or `revoke` after it — the same shape a plain `apply --server`
+  leaves, so compare the before and after snapshots to tell them apart.
   The ledger is the limited, not-tamper-proof evidence described in
   [`concepts.md`](concepts.md).
 - **A crash can split the write from the record.** If the process dies after
