@@ -53,6 +53,17 @@ func (h *configHost) runApply(req applyRequest) applyOutcome {
 		}
 		h.logger.Warn("apply overwrote the installed enabled-state of agents (kill-switch flip overwritten, or a declared enabled change)", "agents", agents, "config_hash", out.ConfigHash)
 	}
+	if len(out.PausedWorkflows) > 0 {
+		// The client renders the advisory from the wire field; the host logs that
+		// it happened, for the operator reading the server's own log — a
+		// server-side apply that installs a disabled-but-referenced config is not
+		// silent for older clients.
+		wfs := make([]string, len(out.PausedWorkflows))
+		for i, p := range out.PausedWorkflows {
+			wfs[i] = p.Workflow
+		}
+		h.logger.Warn("apply installed a configuration whose workflows reference a disabled agent; those workflows are paused until it is enabled", "workflows", wfs, "config_hash", out.ConfigHash)
+	}
 	if out.Kind == applyLedgerDamaged {
 		h.logger.Error("control ledger damaged; run: agenthof audit repair control --control-log " + h.controlLog)
 	}
@@ -83,6 +94,12 @@ func applyResult(o applyOutcome) apiclient.ApplyResult {
 	// res wholesale correctly drop an already-empty field.
 	for _, c := range o.KillSwitchReverts {
 		res.KillSwitchReverts = append(res.KillSwitchReverts, apiclient.ApplyEnabledChange{Agent: c.Agent, InstalledEnabled: c.WasEnabled, SourceEnabled: c.NowEnabled})
+	}
+	// The paused-workflows advisory rides along the same way: only ever set on
+	// an installed-class outcome, so the non-installed cases below that rebuild
+	// res wholesale correctly drop an already-empty field.
+	for _, p := range o.PausedWorkflows {
+		res.PausedWorkflows = append(res.PausedWorkflows, apiclient.ApplyPausedWorkflow{Workflow: p.Workflow, DisabledAgents: p.DisabledAgents})
 	}
 	if o.Head.Count > 0 {
 		res.Head = &apiclient.Head{Hash: o.Head.Hash, Count: o.Head.Count}

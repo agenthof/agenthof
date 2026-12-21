@@ -1075,11 +1075,11 @@ func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile
 }
 
 // proposeEditTolerating is proposeEdit with an optional validator that returns
-// the findings which should refuse the candidate: the serve door passes one
-// that drops the findings the installed baseline already carries (a kill-switch
-// disabled-agent-ref), so an edit made during an incident is judged on what it
-// introduces. nil is the native behaviour: registry.Build alone, every finding
-// refuses.
+// the findings which should refuse the candidate: the serve door passes
+// configFindings (registry.Build plus the no-apply floor), the same validation
+// apply itself runs, so a disclose and its commit cannot disagree about what a
+// configuration's findings are. nil is the native behaviour: registry.Build
+// alone, every finding refuses.
 func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), validate func(config.Config) []registry.ValidationError) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
 	verb, agent := req.verb, req.agent

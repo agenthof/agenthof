@@ -15,9 +15,8 @@ import (
 func ptrBool(b bool) *bool { return &b }
 
 // TestKillSwitchRevertsDetection pins the detection in both directions and the
-// three non-reverts, straight against the helper so the referenced-agent build
-// rules (which forbid applying a source that disables an agent a workflow uses)
-// do not get in the way of the comparison itself.
+// three non-reverts, straight against the helper so nothing else about
+// admission gets in the way of the comparison itself.
 func TestKillSwitchRevertsDetection(t *testing.T) {
 	root := writeSample(t)
 	ctl := applied(t, root)

@@ -388,6 +388,20 @@ func printKillSwitchReverts(res apiclient.ApplyResult, out io.Writer) {
 	renderKillSwitchWarning(out, changes)
 }
 
+// printPausedWorkflows renders the server's paused-workflows advisory with the
+// SAME helper the local apply uses, so an apply over --server advises in
+// exactly the words a local apply would.
+func printPausedWorkflows(res apiclient.ApplyResult, out io.Writer) {
+	if len(res.PausedWorkflows) == 0 {
+		return
+	}
+	paused := make([]pausedWorkflow, len(res.PausedWorkflows))
+	for i, p := range res.PausedWorkflows {
+		paused[i] = pausedWorkflow{Workflow: p.Workflow, DisabledAgents: p.DisabledAgents}
+	}
+	renderPausedWorkflows(out, paused)
+}
+
 // printApplyResult renders the server's answer as the local path prints
 // its own, one row per status.
 func printApplyResult(res apiclient.ApplyResult, pre apiclient.Precondition, localHash string, out io.Writer) int {
@@ -400,6 +414,7 @@ func printApplyResult(res apiclient.ApplyResult, pre apiclient.Precondition, loc
 	case apiclient.ApplyInstalled:
 		_, _ = fmt.Fprintf(out, "registry ok: %d agents, %d workflows, %d roles\n", res.Agents, res.Workflows, res.Roles)
 		printKillSwitchReverts(res, out)
+		printPausedWorkflows(res, out)
 		head()
 		if res.KeyID != "" {
 			_, _ = fmt.Fprintf(out, "signed: key_id %s\n", res.KeyID)
@@ -440,10 +455,12 @@ func printApplyResult(res apiclient.ApplyResult, pre apiclient.Precondition, loc
 	case apiclient.ApplyInstalledNotRecorded:
 		_, _ = fmt.Fprintf(out, "registry ok: %d agents, %d workflows, %d roles\n", res.Agents, res.Workflows, res.Roles)
 		printKillSwitchReverts(res, out)
+		printPausedWorkflows(res, out)
 		_, _ = fmt.Fprintln(out, msgInstalledNotRecorded)
 	case apiclient.ApplyInstalledNotSigned:
 		_, _ = fmt.Fprintf(out, "registry ok: %d agents, %d workflows, %d roles\n", res.Agents, res.Workflows, res.Roles)
 		printKillSwitchReverts(res, out)
+		printPausedWorkflows(res, out)
 		head()
 		_, _ = fmt.Fprintf(out, "%s; an operator must run config sign on the server\n", msgInstalledNotSigned)
 	default:

@@ -17,7 +17,6 @@ import (
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
-	"github.com/agenthof/agenthof/internal/registry"
 )
 
 const zeroHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -437,7 +436,9 @@ func disabledBaseline(t *testing.T) (root, ctl string) {
 	return root, ctl
 }
 
-func TestApplyTolerateBaseline(t *testing.T) {
+// A disabled dependency is not a validation finding, so an apply that installs
+// over a baseline carrying one accepts it; a NEW genuine finding still rejects.
+func TestApplyAcceptsDisabledDependency(t *testing.T) {
 	root, ctl := disabledBaseline(t)
 	writeFileIn(t, root, "agents/planner.yaml", "name: planner\nmodel: fast\ninstruction: plan harder\noutput: plan\nendpoint: http://127.0.0.1:1\n")
 	coder := filepath.Join(root, "agents", "coder.yaml")
@@ -447,35 +448,29 @@ func TestApplyTolerateBaseline(t *testing.T) {
 	}
 	req := applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root)}
 
-	// A disabled dependency is no longer a validation finding: apply installs
-	// the directory, with or without the tolerance flag.
 	if res := applyConfig(req, io.Discard); res.Kind != applyInstalled {
 		t.Fatalf("a disabled dependency must no longer reject: %+v", res)
 	}
-	req.TolerateBaseline = true
-	if res := applyConfig(req, io.Discard); res.Kind != applyInstalled {
-		t.Fatalf("still installs under tolerance: %+v", res)
-	}
 
-	// A NEW genuine finding is still rejected under tolerance.
+	// A NEW genuine finding is still rejected.
 	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	var out bytes.Buffer
 	res := applyConfig(req, &out)
 	if res.Kind != applyRejected || !strings.Contains(out.String(), "ghost") {
-		t.Fatalf("introduced finding must reject: %+v\n%s", res, out.String())
+		t.Fatalf("a genuine finding must reject: %+v\n%s", res, out.String())
 	}
 }
 
-func TestApplyTolerateBaselineNothingInstalledIsUnchanged(t *testing.T) {
+func TestApplyGenuineFindingRejectsOnBootstrap(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
 	// A genuine finding (a dangling reference) is still rejected with no
-	// baseline, tolerance flag or not.
+	// baseline.
 	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	ctl := filepath.Join(t.TempDir(), "control.jsonl")
-	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true, TolerateBaseline: true}, io.Discard)
+	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true}, io.Discard)
 	if res.Kind != applyRejected {
-		t.Fatalf("no baseline, no tolerance: %+v", res)
+		t.Fatalf("a dangling reference must reject on bootstrap: %+v", res)
 	}
 }
 
@@ -590,37 +585,6 @@ func TestApplyCompanionHeadExposed(t *testing.T) {
 	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(writeSample(t)), AllowBootstrap: true, Companion: validCompanion()}, io.Discard)
 	if res.Kind != applyInstalled || res.CompanionHead == nil || res.CompanionHead.Count != res.Head.Count+1 {
 		t.Fatalf("%+v", res)
-	}
-}
-
-// A floor finding present in the baseline is still rejected: the allow-list
-// tolerates nothing that is not explicitly tolerable.
-func TestIntroducedFindingsAllowList(t *testing.T) {
-	t.Setenv("AGENTHOF_TOKEN", "")
-	root := writeSample(t)
-	ctl, h := bootstrapped(t, root)
-	store := installedStore(ctl)
-	snap := config.SnapshotDir(store, h)
-	// A floor violation in the baseline: a role that grants disable but no
-	// role grants apply.
-	writeFileIn(t, snap, "roles/ops.yaml", "name: platform-admin\nallowed_groups: [platform-eng]\ncontrol: [disable]\n")
-	cfg, errs := config.LoadDir(snap)
-	if len(errs) > 0 {
-		t.Fatal(errs)
-	}
-	_, base := registry.Build(cfg)
-	base = append(base, applyFloorErrors(cfg)...)
-	var floor []registry.ValidationError
-	for _, f := range base {
-		if f.Code == "no-apply-floor" {
-			floor = append(floor, f)
-		}
-	}
-	if len(floor) != 1 {
-		t.Fatalf("fixture: %v", base)
-	}
-	if got := introducedFindings(floor, store, h); len(got) != 1 {
-		t.Fatalf("a baseline floor finding must still be rejected: %v", got)
 	}
 }
 

@@ -333,9 +333,9 @@ func TestGrantStrayInInstalledConfigRefusedAtDisclose(t *testing.T) {
 }
 
 // B1: while an agent is disabled by the kill switch the installed config
-// carries a disabled-agent-ref; an edit over the door is judged on what it
-// introduces, so it is disclosed AND committed, and the agent stays disabled.
-func TestGrantToleratesBaselineDisabledAgentRef(t *testing.T) {
+// references a disabled agent; that is no longer a validation finding, so an
+// edit over the door is disclosed AND committed, and the agent stays disabled.
+func TestGrantWithDisabledAgentRef(t *testing.T) {
 	h, ctl, _ := grantHost(t, "control: [apply, grant, revoke, disable]", "")
 	cfg := t.TempDir()
 	b, err := config.SnapshotBundle(installedStore(ctl), readPointer(t, ctl))
@@ -614,31 +614,23 @@ func TestGrantWireProblemsSpeakWireVocabulary(t *testing.T) {
 }
 
 // The door's disclose judges a candidate with the same findings apply does
-// (Build plus the no-apply floor), and never tolerates a floor finding even
-// when the baseline lacks it too: a floor-lacking baseline is refused at
-// disclose, not disclosed clean and rejected at commit.
-func TestBaselineToleranceRefusesFloorLackingBaseline(t *testing.T) {
+// (Build plus the no-apply floor): configFindings carries the floor, so a
+// floor-lacking candidate is refused at disclose, not disclosed clean and
+// rejected at commit. The validator choice (configFindings, not nil) is pinned
+// at the function level by TestGrantDisclose_StillCatchesApplyFloor; the door
+// itself cannot reach a floor-lacking snapshot, because authorizing apply
+// already requires a role that grants apply to a named group.
+func TestConfigFindingsCarriesApplyFloor(t *testing.T) {
 	noFloor := config.Config{Roles: []config.RoleDef{
 		{Name: "ops", AllowedGroups: []string{"*"}, Workflows: []string{"w"}},
 	}}
-	got := baselineTolerance(noFloor)(noFloor)
 	var floor bool
-	for _, e := range got {
+	for _, e := range configFindings(noFloor) {
 		if e.Code == "no-apply-floor" {
 			floor = true
 		}
 	}
 	if !floor {
-		t.Fatalf("a candidate lacking the apply floor must be refused at disclose, got %v", got)
-	}
-	// The same function apply uses yields the same finding.
-	var viaApply bool
-	for _, e := range configFindings(noFloor) {
-		if e.Code == "no-apply-floor" {
-			viaApply = true
-		}
-	}
-	if !viaApply {
 		t.Fatal("configFindings must carry the floor")
 	}
 }
