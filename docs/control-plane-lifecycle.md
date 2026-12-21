@@ -349,8 +349,13 @@ not an error swallowed at the door.
 > It does not edit your configuration directory. The declared state — the
 > directory, usually under version control — is what `apply` installs; an
 > `apply` after a `disable` re-asserts the declared state, agent enabled, and
-> is recorded as the apply it is. To make a disable permanent, set `enabled:
-> false` in the agent's file and apply it; to see the override's history,
+> is recorded as the apply it is. That apply prints a loud `apply WARNING`
+> naming each agent whose installed enabled-state it overwrote — on the CLI,
+> and over the serve door through the apply answer — so an override surfaces
+> rather than reverting unseen. To make a disable stick, set `enabled: false`
+> in the agent's file and apply it; an agent a workflow references cannot be
+> disabled in the directory alone (remove or repoint the workflow too), so the
+> simplest break-glass undo is to re-run the flip. To see the override's history,
 > `audit control` shows the flip and the apply that superseded it, each
 > attributed.
 >
@@ -377,10 +382,11 @@ and `apply` re-asserts the directory (or `enable` flips the bit back).
 The realistic hazard is not an operator who forgets but a **scheduled or
 pipeline `apply`** — a configuration directory under version control, applied
 by CI or a cron on every merge or tick — which reverts an emergency `disable`
-on its next run with nothing more than a `config applied` line in the control
-ledger, minutes after the responder flipped the switch. Two correct responses:
-make the disable declared (`enabled: false` committed and applied), or pause
-the pipeline.
+on its next run. That apply warns loudly on stdout (`apply WARNING: this apply
+overwrote the installed enabled-state of …`), and a served apply also logs it on
+the server; but a local pipeline that discards stdout surfaces it nowhere,
+minutes after the responder flipped the switch. Two correct responses: make the disable declared
+(`enabled: false` committed and applied), or pause the pipeline.
 
 Disabling an agent takes every workflow that references it — and, today, every
 other workflow in the configuration — out of service until it is re-enabled or

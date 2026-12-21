@@ -1,0 +1,26 @@
+# apply re-asserts the declared --config directory, so it overwrites any
+# kill-switch (registry disable|enable) flip the installed snapshot carried.
+# This journey proves apply says so LOUDLY: bootstrap is quiet, a re-apply
+# after a disable warns it re-enabled the agent, and a second unchanged
+# re-apply (now in agreement) is quiet again.
+
+exec agenthof apply --config examples/config --control-log control.jsonl --groups platform-eng
+stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
+! stdout 'apply WARNING'
+
+# the kill switch disables coder on the INSTALLED snapshot (the directory is
+# untouched, so it still declares coder enabled)
+exec agenthof registry disable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'agent coder disabled'
+
+# re-applying the unchanged directory re-enables coder — and warns it did
+exec agenthof apply --config examples/config --control-log control.jsonl --groups platform-eng
+stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
+stdout 'apply WARNING: this apply overwrote the installed enabled-state of 1 agent'
+stdout '- coder: was disabled, now enabled'
+stdout 'registry disable\|enable'
+
+# source and the installed snapshot now agree: no warning
+exec agenthof apply --config examples/config --control-log control.jsonl --groups platform-eng
+stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
+! stdout 'apply WARNING'

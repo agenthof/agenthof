@@ -410,6 +410,14 @@ func TestApplyThenKillSwitchThenApplyReasserts(t *testing.T) {
 	if code := cmdApply([]string{"--config", root, "--control-log", controlLog, "--groups", "platform-eng"}, &out); code != 0 || !strings.Contains(out.String(), "registry ok: 2 agents, 1 workflows, 2 roles") {
 		t.Fatalf("apply must re-assert the directory: %d\n%s", code, out.String())
 	}
+	// and it must say so loudly: the re-asserting apply overwrote the
+	// kill-switch flip (coder, disabled in the installed snapshot, is enabled
+	// in --config), so the operator is told the flip is gone.
+	for _, want := range []string{"apply WARNING", "coder: was disabled, now enabled", "registry disable|enable"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("apply must warn it overwrote the kill-switch flip; missing %q:\n%s", want, out.String())
+		}
+	}
 }
 
 func TestApplyFailsOnFrontedAgentMissingEndpoint(t *testing.T) {

@@ -182,6 +182,22 @@ type applyOutcome struct {
 	// applyInstalledCompanionFailed).
 	CompanionHead  *ledger.Head
 	CompanionCause error
+	// KillSwitchReverts: on an install over an existing snapshot, the agents
+	// whose enabled bit this apply overwrote relative to the installed snapshot
+	// — the signature of a kill-switch flip being overwritten (a declared
+	// enabled change produces the same diff). Empty on a bootstrap and on every
+	// non-installed outcome. The CLI prints the loud warning; the server
+	// surfaces it on the wire and logs it.
+	KillSwitchReverts []enabledChange
+}
+
+// enabledChange is one agent whose enabled bit the installed snapshot and the
+// applied source disagree on — what a kill-switch flip being overwritten, or a
+// declared enabled change, looks like.
+type enabledChange struct {
+	Agent      string
+	WasEnabled bool // the installed snapshot's state (a kill-switch flip, or a prior install)
+	NowEnabled bool // the state the source installs
 }
 
 // applyRun carries one apply's state through its recording helpers.
@@ -395,6 +411,24 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	a.res.Agents, a.res.Workflows, a.res.Roles = len(cfg.Agents), len(cfg.Workflows), len(cfg.Roles)
 	_, _ = fmt.Fprintf(out, "registry ok: %d agents, %d workflows, %d roles\n", a.res.Agents, a.res.Workflows, a.res.Roles)
 
+	// 10b. The enabled-state advisory: compare the source just installed against
+	// the snapshot it replaced and, when their per-agent enabled bits disagree,
+	// say so loudly — this is how a kill-switch flip gets overwritten, and the
+	// one case the state diff cannot distinguish is a declared enabled change in
+	// the source taking effect, so the wording below names both. Only when
+	// something was installed before — a bootstrap has no baseline. Never fatal:
+	// apply is the recovery path, so a baseline that cannot be compared is noted
+	// and skipped, never an error. The server reads KillSwitchReverts off the
+	// outcome (out is io.Discard there); the CLI prints these lines.
+	if installed {
+		if changes, compared := killSwitchReverts(store, currentHash, cfg); !compared {
+			_, _ = fmt.Fprintln(out, msgKillSwitchCompareFailed)
+		} else if len(changes) > 0 {
+			a.res.KillSwitchReverts = changes
+			renderKillSwitchWarning(out, changes)
+		}
+	}
+
 	// 11. Test-only crash hook (the apply twin of cmdRegistryFlip's): the
 	// process dies after the snapshot is installed and the pointer flipped
 	// but before the success append — the documented residual window,
@@ -475,6 +509,64 @@ func filterIntroduced(candidate, baseErrs []registry.ValidationError) []registry
 		}
 	}
 	return out
+}
+
+// msgKillSwitchCompareFailed is printed, after an install, when the snapshot
+// just replaced cannot be read even leniently to compare its enabled-state:
+// the advisory is skipped, never fatal (apply is the recovery path).
+const msgKillSwitchCompareFailed = "apply: could not read the installed snapshot to compare its enabled-state; applied anyway"
+
+// killSwitchReverts compares the source this apply just installed against the
+// snapshot it replaced and returns the agents whose enabled bit differs. That
+// difference is what a kill-switch flip being overwritten looks like; a
+// declared enabled change in the source produces the same diff, and the state
+// comparison cannot tell them apart (so the warning names both). The baseline
+// is read with the LENIENT installed loader (an installed snapshot may carry a
+// pre-upgrade construct the strict admission loader rejects — the kill switch
+// itself reads it leniently for the same reason), and a baseline that cannot be
+// read even leniently yields no comparison and no error (compared=false): the
+// advisory must never block the apply. Only agents present on BOTH sides count;
+// one added or removed by this apply is an ordinary edit, not an enabled flip.
+func killSwitchReverts(store, installedHash string, source config.Config) (changes []enabledChange, compared bool) {
+	base, loadErrs := config.LoadInstalledDir(config.SnapshotDir(store, installedHash))
+	if len(loadErrs) > 0 {
+		return nil, false
+	}
+	was := make(map[string]bool, len(base.Agents))
+	for _, a := range base.Agents {
+		was[a.Name] = a.IsEnabled()
+	}
+	for _, a := range source.Agents {
+		if w, ok := was[a.Name]; ok && w != a.IsEnabled() {
+			changes = append(changes, enabledChange{Agent: a.Name, WasEnabled: w, NowEnabled: a.IsEnabled()})
+		}
+	}
+	return changes, true
+}
+
+// renderKillSwitchWarning prints the loud advisory for an apply whose source
+// disagreed with the installed snapshot on one or more agents' enabled bit.
+// applyConfig calls it natively; printApplyResult renders the same lines from
+// the wire field, so the two paths are byte-identical. The wording states only
+// what the diff proves (the installed bit differed and the apply overwrote it)
+// and names the two ways that happens without asserting either.
+func renderKillSwitchWarning(out io.Writer, changes []enabledChange) {
+	noun := "agent"
+	if len(changes) != 1 {
+		noun = "agents"
+	}
+	_, _ = fmt.Fprintf(out, "apply WARNING: this apply overwrote the installed enabled-state of %d %s (the source disagreed with the installed snapshot):\n", len(changes), noun)
+	for _, c := range changes {
+		_, _ = fmt.Fprintf(out, "  - %s: was %s, now %s\n", c.Agent, enabledWord(c.WasEnabled), enabledWord(c.NowEnabled))
+	}
+	_, _ = fmt.Fprintln(out, "This is how a `registry disable|enable` (kill-switch) flip gets overwritten — the flip writes the installed snapshot, which the source does not record — but a declared `enabled:` change in the source produces the same result. If a flip was overwritten, re-run `registry disable|enable <agent>` to re-apply it; to make a disable stick across applies, disable the agent in the source AND remove or repoint the workflow(s) that reference it (an agent a workflow uses cannot be disabled in the source alone), then apply.")
+}
+
+func enabledWord(b bool) string {
+	if b {
+		return "enabled"
+	}
+	return "disabled"
 }
 
 // sign is step 12. The crash hook fires only once signing is known to be
