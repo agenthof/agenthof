@@ -1119,11 +1119,11 @@ func TestGetAnswerStoreErrors(t *testing.T) {
 // recorded run_refused, nothing run.
 func TestPostAskAskGateRefusedSynchronously(t *testing.T) {
 	reason := "workflow ask depends on agent orchestrator, which is disabled"
-	host := &fakeHost{askAdmitReason: reason}
+	host := &fakeHost{askAdmitReason: reason, askAdmitKind: engine.RefuseConfigState}
 	ts := newTestServer(t, host, fakeAuth{}, 1)
 	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "hi"})
 	acc := decode[apiclient.RunAccepted](t, body)
-	if resp.StatusCode != http.StatusForbidden || acc.Status != apiclient.StatusRefused || acc.Reason != reason {
+	if resp.StatusCode != http.StatusUnprocessableEntity || acc.Status != apiclient.StatusRefused || acc.Reason != reason {
 		t.Fatalf("%d %+v", resp.StatusCode, acc)
 	}
 	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
@@ -1132,5 +1132,27 @@ func TestPostAskAskGateRefusedSynchronously(t *testing.T) {
 	}
 	if host.askCalls.Load() != 0 {
 		t.Fatal("a refused ask must not run")
+	}
+}
+
+// TestStartRunConfigStateRefusalIs422AndLedgered: a config-state refusal (a
+// disabled agent) is 422 with the real reason and one recorded run_refused,
+// while an authorization refusal on the same door stays 403.
+func TestStartRunConfigStateRefusalIs422AndLedgered(t *testing.T) {
+	reason := `workflow "fix-bug" depends on agent "planner", which is disabled in the registry`
+	ts := newTestServer(t, &fakeHost{admitReason: reason, admitKind: engine.RefuseConfigState}, fakeAuth{}, 1)
+	resp, body := ts.do(t, http.MethodPost, "/v1/runs", goodToken, map[string]string{"role": "se", "workflow": "fix-bug", "input": "x"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusUnprocessableEntity || acc.Status != apiclient.StatusRefused || acc.Reason != reason {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil || len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != reason {
+		t.Fatalf("events=%+v err=%v", events, err)
+	}
+	// The ask door's first gate maps the same way.
+	ts2 := newTestServer(t, &fakeHost{admitReason: reason, admitKind: engine.RefuseConfigState}, fakeAuth{}, 1)
+	if resp, _ := ts2.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "hi"}); resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("ask door: %d", resp.StatusCode)
 	}
 }

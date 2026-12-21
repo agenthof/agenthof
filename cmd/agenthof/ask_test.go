@@ -2791,12 +2791,12 @@ func TestAsk_DisabledOrchestrator_Serve(t *testing.T) {
 	inv := identity.Static("dana@example.com")
 	// A plain run of the ask workflow never executes the orchestrator: the
 	// shared gate admits it.
-	if reason, ok := p.Admit(orchestratorRole, askWorkflow, inv); !ok {
+	if reason, _, ok := p.Admit(orchestratorRole, askWorkflow, inv); !ok {
 		t.Fatalf("a plain run must not be refused by the orchestrator check: %q", reason)
 	}
 	// The ask door's own synchronous gate refuses it.
-	reason, ok := p.AdmitAsk(inv)
-	if ok || reason != engine.DisabledAgentReason(askWorkflow, orchestratorAgent) {
+	reason, kind, ok := p.AdmitAsk(inv)
+	if ok || kind != engine.RefuseConfigState || reason != engine.DisabledAgentReason(askWorkflow, orchestratorAgent) {
 		t.Fatalf("the ask gate must refuse a disabled orchestrator: %q %v", reason, ok)
 	}
 }

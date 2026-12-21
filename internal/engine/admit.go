@@ -78,23 +78,47 @@ func disabledStepReason(workflow string, agent config.AgentDef) (reason string, 
 // RefuseSpawnOnlyRoot, which Admit leaves out because child spawns pass Admit
 // too.
 func Admit(reg *registry.Registry, role, workflow string, inv identity.Invoker) (reason string, ok bool) {
+	reason, _, ok = AdmitKind(reg, role, workflow, inv)
+	return reason, ok
+}
+
+// RefusalKind classifies why an admission said no, so a front end can choose
+// its status from the decision that produced the reason rather than
+// re-deriving it. The zero value is RefuseAuthorization.
+type RefusalKind int
+
+const (
+	// RefuseAuthorization is a refusal of who or what is asked for: the role
+	// or workflow is not in the registry, the role does not own the workflow,
+	// the invoker's groups do not qualify, or the workflow is spawn-only.
+	RefuseAuthorization RefusalKind = iota
+	// RefuseConfigState is a refusal because of the configuration's state, not
+	// the caller: a step's agent is disabled. It is reached only after
+	// authorization has passed, so it never discloses state to an
+	// unauthorized invoker.
+	RefuseConfigState
+)
+
+// AdmitKind is Admit with the refusal's kind, taken from the same check that
+// produced the reason.
+func AdmitKind(reg *registry.Registry, role, workflow string, inv identity.Invoker) (reason string, kind RefusalKind, ok bool) {
 	ro, ok := reg.Role(role)
 	if !ok {
-		return fmt.Sprintf("role %q is not in the registry", role), false
+		return fmt.Sprintf("role %q is not in the registry", role), RefuseAuthorization, false
 	}
 	if _, ok := reg.Workflow(workflow); !ok {
-		return fmt.Sprintf("workflow %q is not in the registry", workflow), false
+		return fmt.Sprintf("workflow %q is not in the registry", workflow), RefuseAuthorization, false
 	}
 	if !reg.RoleOwnsWorkflow(role, workflow) {
-		return fmt.Sprintf("role %q does not own workflow %q", role, workflow), false
+		return fmt.Sprintf("role %q does not own workflow %q", role, workflow), RefuseAuthorization, false
 	}
 	if !authz.GroupsAllow(inv.Groups, ro.AllowedGroups) {
 		return fmt.Sprintf(
 			"role %q requires membership in one of its allowed groups (%s); the invoker's groups don't qualify",
-			role, strings.Join(ro.AllowedGroups, ", ")), false
+			role, strings.Join(ro.AllowedGroups, ", ")), RefuseAuthorization, false
 	}
 	if reason, refused := RefuseDisabled(reg, workflow); refused {
-		return reason, false
+		return reason, RefuseConfigState, false
 	}
-	return "", true
+	return "", RefuseAuthorization, true
 }

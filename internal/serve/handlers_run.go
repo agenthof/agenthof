@@ -256,8 +256,8 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, inv identity.I
 	if !ok {
 		return
 	}
-	if reason, ok := prep.Admit(req.Role, req.Workflow, inv); !ok {
-		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
+	if reason, kind, ok := prep.Admit(req.Role, req.Workflow, inv); !ok {
+		s.refuse(w, inv, req, origin, reason, reason, refusalStatus(kind))
 		return
 	}
 
@@ -290,6 +290,17 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, inv identity.I
 	}()
 	w.Header().Set("Location", "/v1/runs/"+id)
 	writeJSON(w, http.StatusAccepted, apiclient.RunAccepted{RunID: id, Status: apiclient.StatusRunning})
+}
+
+// refusalStatus maps an admission refusal's kind to its HTTP status: a
+// configuration-state refusal (a disabled agent) is 422, like "configuration
+// invalid"; every authorization refusal is 403. The kind comes from the
+// decision that produced the reason, never from re-checking after the fact.
+func refusalStatus(kind engine.RefusalKind) int {
+	if kind == engine.RefuseConfigState {
+		return http.StatusUnprocessableEntity
+	}
+	return http.StatusForbidden
 }
 
 // prepare resolves one run's configuration and answers the failure itself:
@@ -390,12 +401,12 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 	if !ok {
 		return
 	}
-	if reason, ok := prep.Admit(OrchestratorRole, AskWorkflow, inv); !ok {
-		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
+	if reason, kind, ok := prep.Admit(OrchestratorRole, AskWorkflow, inv); !ok {
+		s.refuse(w, inv, req, origin, reason, reason, refusalStatus(kind))
 		return
 	}
-	if reason, ok := prep.AdmitAsk(inv); !ok {
-		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
+	if reason, kind, ok := prep.AdmitAsk(inv); !ok {
+		s.refuse(w, inv, req, origin, reason, reason, refusalStatus(kind))
 		return
 	}
 

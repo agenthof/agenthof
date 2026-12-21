@@ -167,8 +167,9 @@ through this command.
    reason, and nothing is spawned. The orchestrator itself must also be enabled:
    a disabled orchestrator agent is refused up front, after authorization (so a
    caller who is not admitted learns nothing about its state). Natively that is
-   a recorded refusal on the ask ledger; over `serve` it is a synchronous 403
-   with the same refusal recorded.
+   a recorded refusal on the ask ledger; over `serve` it is a synchronous 422
+   (a configuration-state refusal, not an authorization one) with the same
+   refusal recorded.
 
 A refused route is written to a ledger of its own before `ask` stops, so even a
 request that never routes anywhere leaves an auditable record. (A few early

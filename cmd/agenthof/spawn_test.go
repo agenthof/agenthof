@@ -1077,10 +1077,10 @@ func TestPreparedRunAdmitRefusesSpawnOnlyRootSynchronously(t *testing.T) {
 	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
 	role := cfg.Roles[0].Name
 	inv := identity.Static("dev@x")
-	if reason, ok := p.Admit(role, "vendor-wf", inv); ok || !strings.Contains(reason, "spawn-only") {
+	if reason, kind, ok := p.Admit(role, "vendor-wf", inv); ok || kind != engine.RefuseAuthorization || !strings.Contains(reason, "spawn-only") {
 		t.Fatalf("a served root run of a spawn-only workflow must be refused synchronously: %q %v", reason, ok)
 	}
-	if reason, ok := p.Admit(role, cfg.Roles[0].Workflows[0], inv); !ok {
+	if reason, _, ok := p.Admit(role, cfg.Roles[0].Workflows[0], inv); !ok {
 		t.Fatalf("an ordinary workflow must still be admitted: %q", reason)
 	}
 	// The child spawn path (engine.Admit) must not carry the root-only gate.
@@ -1106,11 +1106,36 @@ func TestPreparedRunAdmitRefusesDisabledWorkflowSynchronously(t *testing.T) {
 	}
 	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
 	inv := identity.Static("dev@x")
-	if reason, ok := p.Admit("worker", "child-wf", inv); ok || !strings.Contains(reason, `depends on agent "child", which is disabled in the registry`) {
+	if reason, kind, ok := p.Admit("worker", "child-wf", inv); ok || kind != engine.RefuseConfigState || !strings.Contains(reason, `depends on agent "child", which is disabled in the registry`) {
 		t.Fatalf("a served root run of a paused workflow must be refused synchronously: %q %v", reason, ok)
 	}
 	// An all-enabled workflow is still admitted.
-	if reason, ok := p.Admit("lead-role", "lead-wf", inv); !ok {
+	if reason, _, ok := p.Admit("lead-role", "lead-wf", inv); !ok {
 		t.Fatalf("an all-enabled workflow must still be admitted: %q", reason)
+	}
+}
+
+// TestPreparedRunAdmitUnadmittedInvokerOnPausedWorkflowIsAuthorization: the
+// kind comes from the decision that produced the reason. An invoker the role's
+// groups do not admit, on a paused workflow, gets the groups reason as an
+// authorization refusal (403 over serve) — never the config-state kind, which
+// would disclose that the workflow is paused.
+func TestPreparedRunAdmitUnadmittedInvokerOnPausedWorkflowIsAuthorization(t *testing.T) {
+	cfg := spawnTestConfig()
+	f := false
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "child" {
+			cfg.Agents[i].Enabled = &f
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
+	inv := identity.Invoker{Subject: "x", Issuer: "i", Method: "oidc", Groups: []string{"marketing"}}
+	reason, kind, ok := p.Admit("locked", "locked-wf", inv)
+	if ok || kind != engine.RefuseAuthorization || !strings.Contains(reason, "allowed groups") {
+		t.Fatalf("Admit = (%q, %v, %v), want the groups reason as RefuseAuthorization", reason, kind, ok)
 	}
 }
