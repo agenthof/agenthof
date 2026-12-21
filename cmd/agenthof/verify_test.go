@@ -1217,30 +1217,68 @@ func TestPinnedVerifyWholeRootRestoreIsNotSeen(t *testing.T) {
 	}
 }
 
-// TestPinnedVerifyAdvancesTheFloorEvenWhenBuildFails: the floor tracks
-// verified signatures, not valid configurations — a signed kill-switch flip
-// that disables an agent a workflow needs installs a snapshot that does not
-// Build; the run is refused "configuration invalid", and the floor advanced.
-func TestPinnedVerifyAdvancesTheFloorOnAFlip(t *testing.T) {
+// installDanglingSnapshot plants, as the installed snapshot, a copy of the
+// current one plus a workflow whose step names an agent that does not exist,
+// and points installed/current at it. The bytes load cleanly but fail
+// registry.Build (the dangling reference) — a verified install that does not
+// Build, which the kill switch itself cannot produce (it only toggles
+// `enabled`, no longer a Build error). It returns the planted hash.
+func installDanglingSnapshot(t *testing.T, ctl string) string {
+	t.Helper()
+	store := installedStore(ctl)
+	bundle, err := config.SnapshotBundle(store, readPointer(t, ctl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle["workflows/bad.yaml"] = []byte("name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
+	hash, err := config.HashFiles(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp, err := config.StageFiles(store, bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.CommitSnapshot(store, temp, hash); err != nil {
+		t.Fatal(err)
+	}
+	// Non-vacuity: the planted snapshot must load (so it is not a load error)
+	// yet fail registry.Build (the dangling reference), or the test proves
+	// nothing about a verified-but-unbuildable install.
+	cfg, lerrs := config.LoadDir(config.SnapshotDir(store, hash))
+	if len(lerrs) != 0 {
+		t.Fatalf("premise: the planted snapshot must load: %v", lerrs)
+	}
+	if _, verrs := registry.Build(cfg); len(verrs) == 0 {
+		t.Fatal("premise: the planted snapshot must fail registry.Build")
+	}
+	return hash
+}
+
+// TestPinnedVerifyAdvancesTheFloorEvenWhenBuildFails: the floor tracks verified
+// signatures, not valid configurations — a signed, vouched snapshot that fails
+// registry.Build (a workflow step names an agent that does not exist) still
+// advances the signature floor; the run is refused for the Build error, but the
+// floor moved all the same.
+func TestPinnedVerifyAdvancesTheFloorEvenWhenBuildFails(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
-	ctl, root, _ := pinnedRoot(t)
+	ctl, _, _ := pinnedRoot(t)
 	logID := controlLogID(t, ctl)
 	if _, _, _, _, _, unverified := resolveAdvance(t, ctl); unverified != nil {
 		t.Fatal(unverified)
 	}
-	var out bytes.Buffer
-	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "platform-eng"}, &out); code != 0 || !strings.Contains(out.String(), "signed: key_id") {
-		t.Fatalf("flip: %d\n%s", code, out.String())
+	installDanglingSnapshot(t, ctl)
+	// vouch signs the planted snapshot and records it as the install without
+	// building it — the only way to land a verified install that fails Build.
+	if code, out := vouchCode(t, ctl); code != 0 || !strings.Contains(out, "signed: key_id") {
+		t.Fatalf("vouch: %d\n%s", code, out)
 	}
-	// The flip's snapshot verifies and now Builds (a disabled dependency is no
-	// longer a Build error); the verified install advances the signature floor
-	// whatever the dependent workflow's later admission outcome.
 	_, reg, _, installed, errs, unverified := resolveAdvance(t, ctl)
-	if reg == nil || !installed || unverified != nil || len(errs) != 0 {
-		t.Fatalf("flip: reg=%v errs=%v unverified=%v", reg, errs, unverified)
+	if reg != nil || !installed || unverified != nil || len(errs) == 0 {
+		t.Fatalf("a verified install that fails Build: reg=%v errs=%v unverified=%v", reg, errs, unverified)
 	}
 	if floorBytes(t, ctl) != logID+" 2\n" {
-		t.Fatalf("the verified flip advances the floor: %q", floorBytes(t, ctl))
+		t.Fatalf("the verified install advances the floor even when Build fails: %q", floorBytes(t, ctl))
 	}
 }
 

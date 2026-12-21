@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/agenthof/agenthof/internal/authz"
+	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/registry"
 )
@@ -51,18 +52,17 @@ func RefuseDisabled(reg *registry.Registry, workflow string) (reason string, ref
 	return DisabledAgentReason(workflow, disabled[0]), true
 }
 
-// stepAgentDisabled is the per-step form of the disabled check, for the
-// engine's defensive guard at the top of the step loop: an agent the registry
-// names and reports disabled yields its refusal reason and true. An agent the
-// registry does not name, or one that is enabled, yields ("", false) — a
-// dangling reference is already fatal at build, so a named-but-missing agent
-// never reaches the loop.
-func stepAgentDisabled(reg *registry.Registry, workflow, agent string) (reason string, disabled bool) {
-	a, ok := reg.Agent(agent)
-	if !ok || a.IsEnabled() {
+// disabledStepReason is the per-step form of the disabled check, for the
+// engine's defensive guard at the top of the step loop. It takes the step's
+// already-resolved agent (no second registry lookup): a disabled agent yields
+// its refusal reason and true, an enabled one — or the zero AgentDef of an
+// agent the registry does not name — yields ("", false). A dangling reference
+// is already fatal at build, so a named-but-missing agent never reaches the loop.
+func disabledStepReason(workflow string, agent config.AgentDef) (reason string, disabled bool) {
+	if agent.IsEnabled() {
 		return "", false
 	}
-	return DisabledAgentReason(workflow, agent), true
+	return DisabledAgentReason(workflow, agent.Name), true
 }
 
 // Admit is the registry gate every run passes before it starts, asked in

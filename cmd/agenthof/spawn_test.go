@@ -1048,3 +1048,29 @@ func TestPreparedRunAdmitRefusesSpawnOnlyRootSynchronously(t *testing.T) {
 		t.Fatalf("engine.Admit must still admit it, since children pass through it: %q", reason)
 	}
 }
+
+// TestPreparedRunAdmitRefusesDisabledWorkflowSynchronously: the serve
+// synchronous admission path shares engine.Admit, so a root run of a workflow
+// whose step agent is disabled is refused before the run goroutine starts.
+func TestPreparedRunAdmitRefusesDisabledWorkflowSynchronously(t *testing.T) {
+	cfg := spawnTestConfig()
+	f := false
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "child" {
+			cfg.Agents[i].Enabled = &f
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
+	inv := identity.Static("dev@x")
+	if reason, ok := p.Admit("worker", "child-wf", inv); ok || !strings.Contains(reason, `depends on agent "child", which is disabled in the registry`) {
+		t.Fatalf("a served root run of a paused workflow must be refused synchronously: %q %v", reason, ok)
+	}
+	// An all-enabled workflow is still admitted.
+	if reason, ok := p.Admit("lead-role", "lead-wf", inv); !ok {
+		t.Fatalf("an all-enabled workflow must still be admitted: %q", reason)
+	}
+}

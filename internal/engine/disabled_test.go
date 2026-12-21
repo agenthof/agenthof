@@ -141,18 +141,22 @@ func TestRun_IndependentWorkflowStillRuns(t *testing.T) {
 	}
 }
 
-// stepAgentDisabled is the per-step guard at the top of the engine's step
+// disabledStepReason is the per-step guard at the top of the engine's step
 // loop. Admit refuses a paused workflow before the loop runs, so the guard is
 // a defensive invariant; this pins its decision and reason directly.
 func TestStepDisabledGuard(t *testing.T) {
-	reg := disabledReg(t)
-	if reason, disabled := stepAgentDisabled(reg, "fix-bug", "coder"); !disabled || reason != DisabledAgentReason("fix-bug", "coder") {
-		t.Fatalf("a disabled step agent must be caught with its reason: (%q, %v)", reason, disabled)
+	f := false
+	disabled := config.AgentDef{Name: "coder", Enabled: &f}
+	enabled := config.AgentDef{Name: "planner"}
+	missing := config.AgentDef{} // the zero AgentDef of an agent the registry does not name
+
+	if reason, d := disabledStepReason("fix-bug", disabled); !d || reason != DisabledAgentReason("fix-bug", "coder") {
+		t.Fatalf("a disabled step agent must be caught with its reason: (%q, %v)", reason, d)
 	}
-	if _, disabled := stepAgentDisabled(reg, "fix-bug", "planner"); disabled {
+	if _, d := disabledStepReason("fix-bug", enabled); d {
 		t.Fatal("an enabled step agent must not be caught")
 	}
-	if _, disabled := stepAgentDisabled(reg, "fix-bug", "ghost"); disabled {
-		t.Fatal("an agent the registry does not name must not be caught")
+	if _, d := disabledStepReason("fix-bug", missing); d {
+		t.Fatal("the zero AgentDef (an unnamed agent) must not be caught")
 	}
 }

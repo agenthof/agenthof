@@ -297,9 +297,9 @@ func TestConfigVouchBusyUnderAHeldWriterLock(t *testing.T) {
 // is refused not_on_record; a run is refused not_on_record. config vouch
 // vouches F in one command: coder stays disabled on disk, the pointer stays
 // F, no apply row and no enable row exist at any point, a run of the
-// workflow that references coder is refused "configuration invalid" (the
-// kill switch's intended effect) and never executes; audit control reads
-// "(vouch)".
+// workflow that references coder is refused because it depends on the
+// disabled agent (the kill switch's intended effect) and never executes;
+// audit control reads "(vouch)".
 func TestConfigVouchHealsAKillSwitchCrashGapAndTheAgentStaysDisabled(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)

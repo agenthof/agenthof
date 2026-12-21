@@ -268,9 +268,9 @@ func TestResolveRunConfigRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) 
 
 // TestResolveRunConfigPrecedenceAroundTheVouch: load errors come BEFORE the
 // vouch (an in-place edit AND a hand-aimed pointer → the mismatch alone,
-// unverified nil), and validation comes AFTER it (a hand-aimed pointer at a
-// kill-switch re-snapshot that fails Build → not on record, errs nil — Build
-// never ran on an unvouched install).
+// unverified nil), and the vouch comes BEFORE Build (a hand-aimed pointer at a
+// kill-switch re-snapshot → not on record, errs nil — Build never ran on an
+// unvouched install).
 func TestResolveRunConfigPrecedenceAroundTheVouch(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)

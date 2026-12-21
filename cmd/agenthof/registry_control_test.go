@@ -497,10 +497,11 @@ func TestRegistryFlipNotAuthorizedPrecedesAgentLookup(t *testing.T) {
 	}
 }
 
-// TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation: enable and
-// disable authorize against LoadDir's roles without running registry
-// validation, so a disable, a re-apply of the directory, and a re-enable all
-// succeed in sequence.
+// TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation: the kill switch
+// authorizes against LoadDir's roles without running registry validation. With
+// a still-fatal finding in the directory (a step naming an agent that does not
+// exist), a plain apply rejects it, yet enable/disable still flip the bit —
+// proving the flip path does not Build.
 func TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
@@ -509,16 +510,19 @@ func TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation(t *testing.T) {
 	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 0 {
 		t.Fatalf("disable: %d\n%s", code, out.String())
 	}
+	// A still-fatal finding: a workflow step naming an agent that does not
+	// exist (a dangling reference). A plain apply of the directory rejects it.
+	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	out.Reset()
-	// A disabled dependency is no longer a validation finding, so apply of the
-	// same directory now installs it — the dependent workflow is paused, not
-	// rejected at apply.
-	if code := cmdApply([]string{"--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 0 || !strings.Contains(out.String(), "registry ok") {
-		t.Fatalf("apply of a disabled-but-referenced config must install: %d\n%s", code, out.String())
+	if code := cmdApply([]string{"--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 1 || !strings.Contains(out.String(), "does not exist") {
+		t.Fatalf("apply must reject the dangling reference: %d\n%s", code, out.String())
 	}
+	// enable authorizes against LoadDir's roles without Building, so re-enabling
+	// still succeeds even with the dangling reference present and nothing
+	// installed.
 	out.Reset()
 	if code := cmdRegistry([]string{"enable", "coder", "--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 0 {
-		t.Fatalf("enable after disable must succeed: %d\n%s", code, out.String())
+		t.Fatalf("enable after disable must succeed without validation: %d\n%s", code, out.String())
 	}
 }
 

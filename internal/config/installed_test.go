@@ -670,14 +670,13 @@ func TestInstalledRolesRefusesAnEditedRolesFile(t *testing.T) {
 }
 
 // TestInstalledRolesParseStaysLenient: verifying the bytes does not mean
-// Building them — a snapshot whose agents fail Build (an unknown model, a
-// disabled agent a workflow references) still yields its roles once the
-// bytes verify. This is what lets a kill-switch flip, and config vouch,
-// install a snapshot Build would reject.
+// Building them — a snapshot that fails registry.Build (a workflow step names
+// an agent that does not exist) still yields its roles once the bytes verify.
+// This is what lets config vouch install a snapshot Build would reject.
 func TestInstalledRolesParseStaysLenient(t *testing.T) {
 	store := filepath.Join(t.TempDir(), "installed")
 	src := sampleConfig(t)
-	writeCfg(t, src, "agents/planner.yaml", "name: planner\nmodel: fast\ninstruction: plan\noutput: plan\nenabled: false\nendpoint: http://127.0.0.1:1\n")
+	writeCfg(t, src, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	hash := installByHand(t, store, src)
 	roles, h, installed, err := InstalledRoles(store)
 	if err != nil || !installed || h != hash || len(roles) != 2 {
