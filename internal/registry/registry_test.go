@@ -92,9 +92,9 @@ func TestSetEnabledRewritesYAML(t *testing.T) {
 	}
 }
 
-// The kill switch rewrites the agent file through a decode/re-encode, which
-// would silently drop a second YAML document or a null list element. It must
-// refuse such a file (checking the same rule the admission path applies)
+// The kill switch must refuse a file whose node view and decoded value can
+// diverge (a null list element) or that holds a second YAML document the
+// rewrite would drop, checking the same rule the admission path applies,
 // rather than rewrite it into a quietly different configuration.
 func TestSetEnabledRefusesLossyRewrite(t *testing.T) {
 	for name, body := range map[string]string{
@@ -187,10 +187,8 @@ func TestSetEnabledAtomic(t *testing.T) {
 	}
 }
 
-// TestSetEnabledPreservesToolGrantShape pins that the kill switch — which
-// round-trips the agent file through map[string]any, never through AgentDef —
-// leaves both grant forms parsing identically afterwards. This is why
-// ToolGrant needs no MarshalYAML.
+// TestSetEnabledPreservesToolGrantShape pins that the kill switch leaves
+// both grant forms parsing identically afterwards.
 func TestSetEnabledPreservesToolGrantShape(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "agents")
@@ -283,22 +281,23 @@ func decodedEnabled(t *testing.T, p string) bool {
 }
 
 // The kill switch must set only the enabled value: scalars a map round-trip
-// would coerce (1.10, 0644, 0x1F) and comments must survive byte for byte.
+// would coerce (1.10, 0644, 0x1F), in fields the schema keeps, and comments
+// must survive.
 func TestSetEnabledPreservesOtherValues(t *testing.T) {
 	body := "# planner agent, edited by hand\n" +
 		"name: planner\n" +
-		"model: fast\n" +
+		"model: 1.10\n" +
 		"instruction: x\n" +
-		"version: 1.10\n" +
-		"perm: 0644\n" +
-		"mask: 0x1F\n" +
-		"quoted: \"1.10\"\n" +
+		"exec:\n" +
+		"  allow:\n" +
+		"    - exe: /bin/tool\n" +
+		"      args_prefix: [0644, 1.10, 0x1F, \"1.10\"]\n" +
 		"nested:\n" +
 		"  # keep me\n" +
 		"  ver: 1.10\n"
 	root, p := writeAgent(t, body)
-	keep := []string{"# planner agent, edited by hand", "version: 1.10", "perm: 0644", "mask: 0x1F",
-		"quoted: \"1.10\"", "# keep me", "  ver: 1.10"}
+	keep := []string{"model: 1.10", "args_prefix: [0644, 1.10, 0x1F, \"1.10\"]", "  ver: 1.10",
+		"# planner agent, edited by hand", "# keep me"}
 	for _, want := range []bool{false, true} {
 		if err := SetEnabled(root, "planner", want); err != nil {
 			t.Fatal(err)
@@ -312,6 +311,26 @@ func TestSetEnabledPreservesOtherValues(t *testing.T) {
 		if got := decodedEnabled(t, p); got != want {
 			t.Fatalf("enabled = %t, want %t:\n%s", got, want, data)
 		}
+	}
+}
+
+// On a file already in the encoder's layout, a disable then an enable changes
+// nothing but the enabled line.
+func TestSetEnabledOnlyEnabledLineDiffers(t *testing.T) {
+	body := "# c\nname: planner\nenabled: true\nmodel: 1.10\nexec:\n  allow:\n    - exe: /bin/tool\n      args_prefix: [0644]\n"
+	root, p := writeAgent(t, body)
+	if err := SetEnabled(root, "planner", false); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	if want := strings.Replace(body, "enabled: true", "enabled: false", 1); string(data) != want {
+		t.Fatalf("more than the enabled line changed:\n%s", data)
+	}
+	if err := SetEnabled(root, "planner", true); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ = os.ReadFile(p); string(data) != body {
+		t.Fatalf("enable did not restore the original:\n%s", data)
 	}
 }
 

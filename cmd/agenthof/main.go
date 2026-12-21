@@ -765,8 +765,10 @@ func printPausedByDisable(out io.Writer, cfg config.Config, target string) {
 // control / audit verify control flag the pointer-vs-ledger mismatch.
 // Disabling an already-disabled agent whose snapshot a flip wrote yields the
 // same bytes → the same hash → CommitSnapshot's identical-snapshot branch
-// re-points; the first flip on apply-written bytes always yields a new hash
-// (SetEnabled rewrites the file through the YAML encoder). After the success append, when a
+// re-points; a flip that reproduces the installed bytes (an enable on a canonical
+// file with an explicit enabled: true) yields the same hash too, which is
+// safe: CommitSnapshot's already-present branch verifies and re-points.
+// (SetEnabled rewrites the file through the YAML encoder.) After the success append, when a
 // signing key is configured beside the control ledger, the re-install is
 // signed exactly as an apply's is; a sign failure prints "signature NOT
 // written" with the remedy and exits 1 — the flip stands, recorded.

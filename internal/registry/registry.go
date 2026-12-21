@@ -74,9 +74,10 @@ func (r *Registry) List() []string {
 }
 
 // SetEnabled sets the enabled bit in the agent's YAML file under
-// <configRoot>/agents/, changing only that key's value (comments and every
-// other value are preserved). It fails closed: if the written file would not
-// decode with the requested state, nothing is written and an error returns.
+// <configRoot>/agents/. Values and comments are preserved; the file is
+// re-serialized, so indentation and blank lines may change. It fails closed:
+// unless the edited file decodes with the requested state and nothing else
+// changed, nothing is written and an error returns.
 func SetEnabled(configRoot, agentName string, enabled bool) error {
 	dir := filepath.Join(configRoot, "agents")
 	entries, err := os.ReadDir(dir)
@@ -100,14 +101,13 @@ func SetEnabled(configRoot, agentName string, enabled bool) error {
 			continue // unparseable files are apply's problem, not the kill switch's
 		}
 		if name, _ := m["name"].(string); name == agentName {
-			// The edit below reads only the first document and drops
-			// null list elements, so refuse a file where that would quietly
-			// change the configuration — the same admission rule apply applies.
+			// Refuse a file whose node view and decoded value can diverge,
+			// or whose later documents the rewrite would drop — the same
+			// admission rule apply applies.
 			if err := config.CheckPlainKeys(data); err != nil {
 				return fmt.Errorf("%s: %w", p, err)
 			}
-			// Set only the enabled value in place: every other value and
-			// comment in the operator's file is left as written.
+			// Set only the enabled value; other values and comments are preserved.
 			return config.SetAgentEnabled(p, enabled)
 		}
 	}

@@ -212,7 +212,7 @@ func TestRegistryFlipLenientLoadIgnoresNullElementStray(t *testing.T) {
 
 // TestRegistryFlipStrayInTargetFileStillRefused guards the deliberate other
 // half of the rule: SetEnabled runs CheckPlainKeys on the TARGET agent's own
-// file, because its rewrite would silently drop a null element or a
+// file, because its rewrite could silently drop a null element or a
 // second document. Making the snapshot LOAD lenient must not loosen that — a
 // stray in the target's own file is still refused, recorded io_error, with the
 // agent untouched. The recorded reason must name the file relatively, never
@@ -227,7 +227,7 @@ func TestRegistryFlipStrayInTargetFileStillRefused(t *testing.T) {
 	var out bytes.Buffer
 	code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", controlPath, "--as", "dana@example.com", "--groups", "platform-eng"}, &out)
 	if code == 0 {
-		t.Fatalf("disable must be refused when the target's own file is unsafe to re-marshal:\n%s", out.String())
+		t.Fatalf("disable must be refused when the target's own file is unsafe to rewrite:\n%s", out.String())
 	}
 	if !strings.Contains(out.String(), "agents/coder.yaml") || strings.Contains(out.String(), ".staging-") {
 		t.Fatalf("refusal must name the file relatively, not by host staging path:\n%s", out.String())
