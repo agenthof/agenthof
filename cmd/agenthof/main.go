@@ -707,7 +707,42 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 		return 1
 	}
 	_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
+	if !enabled {
+		printPausedByDisable(out, cfg, target)
+	}
 	return 0
+}
+
+// printPausedByDisable is the kill switch's best-effort notice: it names the
+// workflows the just-committed disable of target paused (those with a step on
+// target), so the operator sees the effect. cfg is the configuration loaded
+// BEFORE the flip, so target is marked disabled on a copy here. It only reads
+// cfg and writes to out: it cannot fail or change the flip's exit code, and it
+// prints nothing when no workflow references target.
+func printPausedByDisable(out io.Writer, cfg config.Config, target string) {
+	post := cfg
+	post.Agents = make([]config.AgentDef, len(cfg.Agents))
+	copy(post.Agents, cfg.Agents)
+	off := false
+	for i := range post.Agents {
+		if post.Agents[i].Name == target {
+			post.Agents[i].Enabled = &off
+		}
+	}
+	var paused []string
+	for _, wf := range post.Workflows {
+		for _, a := range config.WorkflowDisabledAgents(post, wf.Name) {
+			if a == target {
+				paused = append(paused, wf.Name)
+				break
+			}
+		}
+	}
+	if len(paused) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(out, "registry NOTE: workflow(s) %s are now paused (they reference %s) — `registry enable %s` to resume\n",
+		strings.Join(paused, ", "), target, target)
 }
 
 // flipInstalled is the kill switch against an installed snapshot (every
@@ -837,6 +872,9 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		return 1
 	}
 	_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
+	if !enabled {
+		printPausedByDisable(out, cfg, target)
+	}
 	// The flip is an install the pull's version follows, so it signs as
 	// apply does — after the record, under the writer lock cmdRegistryFlip
 	// holds. A failure leaves the flip installed and recorded; only the
