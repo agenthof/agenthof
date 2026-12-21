@@ -80,8 +80,31 @@ func TestApply_BothAdvisoriesCompose(t *testing.T) {
 		t.Fatalf("both advisories must be present: reverts=%+v paused=%+v", res.KillSwitchReverts, res.PausedWorkflows)
 	}
 	s := out.String()
-	if !strings.Contains(s, "apply WARNING") || !strings.Contains(s, "fix-bug") {
-		t.Fatalf("both the kill-switch warning and the paused advisory must print:\n%s", s)
+	if !strings.Contains(s, "apply WARNING") || !strings.Contains(s, "apply NOTE") || !strings.Contains(s, "fix-bug: references disabled agent(s) coder") {
+		t.Fatalf("both the kill-switch warning and the paused NOTE must print:\n%s", s)
+	}
+}
+
+// TestRenderPausedWorkflows pins the advisory wording directly: singular vs
+// plural agreement on the first line, and the multi-agent join on a row.
+func TestRenderPausedWorkflows(t *testing.T) {
+	var one bytes.Buffer
+	renderPausedWorkflows(&one, []pausedWorkflow{{Workflow: "fix-bug", DisabledAgents: []string{"coder"}}})
+	if !strings.Contains(one.String(), "apply NOTE: installed, but 1 workflow is paused because it references a disabled agent:\n") {
+		t.Fatalf("singular first line wrong:\n%s", one.String())
+	}
+
+	var two bytes.Buffer
+	renderPausedWorkflows(&two, []pausedWorkflow{
+		{Workflow: "fix-bug", DisabledAgents: []string{"coder", "planner"}},
+		{Workflow: "ship", DisabledAgents: []string{"coder"}},
+	})
+	s := two.String()
+	if !strings.Contains(s, "apply NOTE: installed, but 2 workflows are paused because they reference a disabled agent:\n") {
+		t.Fatalf("plural first line wrong:\n%s", s)
+	}
+	if !strings.Contains(s, "  - fix-bug: references disabled agent(s) coder, planner\n") {
+		t.Fatalf("multi-agent join wrong:\n%s", s)
 	}
 }
 
@@ -142,9 +165,22 @@ func TestPrintApplyResultRendersPausedWorkflows(t *testing.T) {
 	if code := printApplyResult(res, apiclient.Precondition{}, "", &out); code != 0 {
 		t.Fatalf("installed must exit 0: %d\n%s", code, out.String())
 	}
-	for _, want := range []string{"fix-bug", "coder"} {
+	for _, want := range []string{"apply NOTE", "fix-bug: references disabled agent(s) coder"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("server apply must advise; missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Parity: the advisory also renders on the two other installed-class
+	// statuses the client prints (installed_not_recorded, installed_not_signed),
+	// the same way the local apply prints it there.
+	for _, status := range []string{apiclient.ApplyInstalledNotRecorded, apiclient.ApplyInstalledNotSigned} {
+		out.Reset()
+		r := res
+		r.Status = status
+		_ = printApplyResult(r, apiclient.Precondition{}, "", &out)
+		if !strings.Contains(out.String(), "apply NOTE") || !strings.Contains(out.String(), "fix-bug") {
+			t.Fatalf("%s must also advise:\n%s", status, out.String())
 		}
 	}
 
@@ -158,9 +194,9 @@ func TestPrintApplyResultRendersPausedWorkflows(t *testing.T) {
 
 // TestGrantDisclose_StillCatchesApplyFloor: the serve disclose validates with
 // configFindings (Build + the apply floor), so a floor-lacking candidate is
-// refused at disclose; the native validator (nil → Build alone) does not see
-// the floor. This pins the validator choice — a nil disclose validator would
-// create a disclose-OK / commit-rejected split.
+// refused at disclose; the native validator (buildFindings, Build alone) does
+// not see the floor. This pins the validator choice — a Build-alone disclose
+// validator would create a disclose-OK / commit-rejected split.
 func TestGrantDisclose_StillCatchesApplyFloor(t *testing.T) {
 	const orch = "name: orch\nendpoint: http://localhost:9\nmodel: fast\ntools:\n  - {resource: docs, tools: [search], mode: read-only}\n"
 	dir := t.TempDir()
@@ -193,11 +229,11 @@ func TestGrantDisclose_StillCatchesApplyFloor(t *testing.T) {
 	}
 	req := grantRequest{verb: "grant", agent: "orch", kind: "tool", resource: "wiki", tools: []string{"*"}, mode: "read-only"}
 
-	if o := proposeEditTolerating(req, cfg, cfg, read, configFindings); o.kind != outcomeRefusal || o.reason.code != reasonCandidateInvalid {
+	if o := proposeEditValidating(req, cfg, cfg, read, configFindings); o.kind != outcomeRefusal || o.reason.code != reasonCandidateInvalid {
 		t.Fatalf("configFindings must refuse a floor-lacking candidate at disclose: kind=%v reason=%+v", o.kind, o.reason)
 	}
-	if n := proposeEditTolerating(req, cfg, cfg, read, nil); n.kind != outcomeDisclosure {
-		t.Fatalf("nil (Build alone) must not see the floor: kind=%v reason=%+v", n.kind, n.reason)
+	if n := proposeEditValidating(req, cfg, cfg, read, buildFindings); n.kind != outcomeDisclosure {
+		t.Fatalf("the native validator (Build alone) must not see the floor: kind=%v reason=%+v", n.kind, n.reason)
 	}
 }
 

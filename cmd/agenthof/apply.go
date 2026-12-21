@@ -510,23 +510,18 @@ func pausedWorkflows(cfg config.Config) []pausedWorkflow {
 // natively; printApplyResult renders the same lines from the wire field, so the
 // two paths are byte-identical.
 func renderPausedWorkflows(out io.Writer, paused []pausedWorkflow) {
-	noun := "workflow"
-	if len(paused) != 1 {
-		noun = "workflows"
+	subject, isAre, reference := "workflows", "are", "they reference"
+	if len(paused) == 1 {
+		subject, isAre, reference = "workflow", "is", "it references"
 	}
-	_, _ = fmt.Fprintf(out, "apply NOTE: installed, but %d %s %s paused because they reference a disabled agent:\n", len(paused), noun, isAre(len(paused)))
+	_, _ = fmt.Fprintf(out, "apply NOTE: installed, but %d %s %s paused because %s a disabled agent:\n", len(paused), subject, isAre, reference)
 	for _, p := range paused {
 		_, _ = fmt.Fprintf(out, "  - %s: references disabled agent(s) %s\n", p.Workflow, strings.Join(p.DisabledAgents, ", "))
 	}
-	_, _ = fmt.Fprintln(out, "Enable the named agent(s) with `registry enable <agent>` to resume these workflow(s).")
-}
-
-// isAre is the subject-verb helper for the paused advisory's count.
-func isAre(n int) string {
-	if n == 1 {
-		return "is"
-	}
-	return "are"
+	// Two ways to unpause: enable the agent in the source config (the next apply
+	// reinstates it), or flip it with `registry enable` — a source that still
+	// declares enabled: false is reverted by the next apply (which warns).
+	_, _ = fmt.Fprintln(out, "Enable the named agent(s) — in the source config, or with `registry enable <agent>` — to resume.")
 }
 
 // msgKillSwitchCompareFailed is printed, after an install, when the snapshot
