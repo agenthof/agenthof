@@ -742,8 +742,12 @@ func printPausedByDisable(out io.Writer, cfg config.Config, target string) {
 	if len(paused) == 0 {
 		return
 	}
-	_, _ = fmt.Fprintf(out, "registry NOTE: workflow(s) %s are now paused (they reference %s) — `registry enable %s` to resume\n",
-		strings.Join(paused, ", "), target, target)
+	subject, isAre, reference := "workflows", "are", "they reference"
+	if len(paused) == 1 {
+		subject, isAre, reference = "workflow", "is", "it references"
+	}
+	_, _ = fmt.Fprintf(out, "registry NOTE: %s %s %s now paused (%s %s) — `registry enable %s` to resume\n",
+		subject, strings.Join(paused, ", "), isAre, reference, target, target)
 }
 
 // flipInstalled is the kill switch against an installed snapshot (every
@@ -1134,7 +1138,8 @@ const msgProvisionNotRecorded = "provision ran; event NOT recorded"
 // installed configuration exactly once, through config.InstalledRoles — the
 // lenient roles-only read, never Build, never LoadInstalled — and uses that
 // one result both to authorize the caller and as the roles to mint for: a
-// kill-switch flip (after which the snapshot fails Build) never blocks key
+// kill-switch flip (a snapshot may reference a disabled agent; only the
+// dependent workflows pause) never blocks key
 // rotation, and the roles authorized against are, by identity, the roles
 // minted for. That read verifies the bytes against the pointer and requires
 // the ledger's vouch, under installed.lock shared across the two reads

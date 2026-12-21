@@ -206,8 +206,8 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 		// it, and never bounce it to a prior step. The terminal pair mirrors
 		// the configuration-error branch below. Because this is before
 		// step_started, a step_failed it emits has no matching step_started;
-		// completeness.Check (completeness.go:123-125) would report that as a
-		// gap — acceptable only because this branch is unreachable given Admit.
+		// a step_failed without a preceding step_started is a completeness gap —
+		// acceptable only because this branch is unreachable given Admit.
 		if reason, disabled := disabledStepReason(workflow, agent); disabled {
 			logger.Error("disabled step agent reached the step loop", "step", step.Name, "agent", agent.Name)
 			finishStep(false, Event{Step: step.Name, Agent: agent.Name, Reason: reason, Execution: execTier}, 0)

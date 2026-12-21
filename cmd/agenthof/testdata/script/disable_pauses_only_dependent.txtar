@@ -12,7 +12,7 @@ stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
 # reconcile-lite does not)
 exec agenthof registry disable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
 stdout 'agent coder disabled'
-stdout 'registry NOTE: workflow\(s\) fix-bug are now paused \(they reference coder\) — `registry enable coder` to resume'
+stdout 'registry NOTE: workflow fix-bug is now paused \(it references coder\) — `registry enable coder` to resume'
 
 # the dependent workflow is refused with the disabled reason ...
 ! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
@@ -43,7 +43,7 @@ stdout 'finished: succeeded'
 exec agenthof apply --config askcfg --control-log askctl/control.jsonl --as dana@example.com --groups eng
 exec agenthof registry disable orchestrator --config askcfg --control-log askctl/control.jsonl --as dana@example.com --groups eng
 stdout 'agent orchestrator disabled'
-stdout 'registry NOTE: workflow\(s\) ask are now paused \(they reference orchestrator\)'
+stdout 'registry NOTE: workflow ask is now paused \(it references orchestrator\)'
 ! exec agenthof ask --approve dev/generic-chat --as dana@example.com --groups eng --config askcfg --control-log askctl/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
 ! stdout '.|\n'
 stderr 'ask r-[0-9a-f]{16} refused: workflow "ask" depends on agent "orchestrator", which is disabled in the registry'
@@ -60,7 +60,7 @@ exec agenthof serve --addr 127.0.0.1:0 --addr-file addr.txt --log-dir slogs --ar
 waitaddr addr.txt
 
 exec agenthof registry disable orch --config cfg --control-log sctl/control.jsonl --as dana@example.com --groups engineering
-stdout 'registry NOTE: workflow\(s\) main are now paused \(they reference orch\)'
+stdout 'registry NOTE: workflow main is now paused \(it references orch\)'
 
 # the server refuses the paused workflow synchronously and still runs the other
 ! exec agenthof run admin main --input hi --server $SERVER

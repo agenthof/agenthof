@@ -126,9 +126,9 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 	}
 
 	// The disclose validator MUST be configFindings — registry.Build plus the
-	// no-apply floor, the same finding set apply's step 8 uses — never nil or
-	// Build-alone: the commit re-validates with configFindings, so a weaker
-	// disclose validator would disclose an edit its own commit then rejects.
+	// no-apply floor, the same finding set apply's step 8 commits with. Keep
+	// the two equal so disclose and commit judge an edit identically; a nil
+	// validator panics.
 	o := proposeEditValidating(req, snap.work, snap.inst, func(sf string) ([]byte, error) {
 		b, ok := snap.files[sf]
 		if !ok {

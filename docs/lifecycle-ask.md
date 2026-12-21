@@ -164,7 +164,11 @@ through this command.
    the role's `allowed_groups` would be decorative. The same stage also refuses
    a run that would reach an on-behalf-of resource without a verified human,
    exactly as at `run`. A no is recorded as a refusal with the classifying
-   reason, and nothing is spawned.
+   reason, and nothing is spawned. The orchestrator itself must also be enabled:
+   a disabled orchestrator agent is refused up front, after authorization (so a
+   caller who is not admitted learns nothing about its state). Natively that is
+   a recorded refusal on the ask ledger; over `serve` it is a synchronous 403
+   with the same refusal recorded.
 
 A refused route is written to a ledger of its own before `ask` stops, so even a
 request that never routes anywhere leaves an auditable record. (A few early
@@ -219,6 +223,11 @@ declared `exec:` grant, or an agent or workflow the registry cannot find means
 change your store and a write cannot be taken back, or the agent can run
 allowlisted commands through its exec runtime. A grounded leaf that can spawn an
 ungrounded, writing, or exec-capable helper therefore still confirms.
+
+Before any consent is asked for, the picked workflow must pass the same
+admission every run passes. A pick that can never run — for example because a
+step's agent is disabled, which pauses that workflow — is stopped there: the
+run finishes `failed` and no confirmation prompt is shown.
 
 When more than one reason is present, the order is write, then exec, then
 grounding, and **only the single most serious reason is named** in the prompt.
@@ -362,10 +371,16 @@ to your store has still written, and the receipt of a failed run says that no
 answer was printed and then reports what the leaf's ledger recorded, its
 succeeded writes included. A run that started no leaf — a refusal, a no-match,
 a declined confirmation, a failed classification, or a spawn the gate refused —
-ends with its own message on stderr and no receipt. The two kinds of spawn
-refusal differ here: a child refused by policy has a run id and a ledger of its
-own holding that refusal, so it still gets a receipt, while a spawn refused at
-the gate has no child run and gets none. It is a rollup of the run
+ends with its own message on stderr and no receipt. The kinds of refusal
+differ here: a child refused by policy has a run id and a ledger of its own
+holding that refusal, so it still gets a receipt, while a spawn refused at the
+gate has no child run and gets none. A third kind is a pick refused at
+admission (for example, its workflow is paused by a disabled agent): the ask
+run finishes `failed` with no child run and no receipt. Such a pick carries the
+full admission reason — including the role's allowed groups — in the message and
+in the run's `workflow_finished`, rather than the masked "refused by policy"
+wording. That is not a leak: the authenticated invoker would see the same text
+from a direct `run`. It is a rollup of the run
 subtree — the orchestrator's ledger and every child's — in two deliberately
 separated parts. Every fact in it is derived from the run ledgers (the records
 written as the run happened), never from an agent's grants or from the text of

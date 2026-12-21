@@ -83,8 +83,9 @@ func VerifyInstalled(store, hash string) error {
 // enumerated file, roles or not — decides nothing: the mismatch is the one
 // error returned, verbatim, and nothing is parsed. The PARSE stays lenient:
 // roles-only, never Build, so a snapshot whose agent or gateway files fail
-// Build under this binary (a kill-switch flip's snapshot; one written under
-// older load rules) still decides who may change it. A roles file that
+// Build under this binary (one written under older load rules, or with a
+// genuinely dangling reference — never a kill-switch flip, whose snapshot is
+// valid) still decides who may change it. A roles file that
 // cannot be parsed, or a pointer naming a snapshot that is gone, fails closed
 // with an error naming the snapshot; the caller states the escape hatch
 // (remove the pointer; re-bootstrap).

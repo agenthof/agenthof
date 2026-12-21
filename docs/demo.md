@@ -132,7 +132,7 @@ attributed to `--as`; the note names the workflows that now pause):
 ```
 agent coder disabled
 control head: seq=3 sha256=<hex>
-registry NOTE: workflow(s) fix-bug are now paused (they reference coder) — `registry enable coder` to resume
+registry NOTE: workflow fix-bug is now paused (it references coder) — `registry enable coder` to resume
 ```
 
 Now try to run:
