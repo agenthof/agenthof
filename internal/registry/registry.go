@@ -73,8 +73,10 @@ func (r *Registry) List() []string {
 	return out
 }
 
-// SetEnabled rewrites the agent's YAML file under <configRoot>/agents/.
-// Known limitation: round-tripping through a map drops YAML comments.
+// SetEnabled sets the enabled bit in the agent's YAML file under
+// <configRoot>/agents/, changing only that key's value (comments and every
+// other value are preserved). It fails closed: if the written file would not
+// decode with the requested state, nothing is written and an error returns.
 func SetEnabled(configRoot, agentName string, enabled bool) error {
 	dir := filepath.Join(configRoot, "agents")
 	entries, err := os.ReadDir(dir)
@@ -98,48 +100,15 @@ func SetEnabled(configRoot, agentName string, enabled bool) error {
 			continue // unparseable files are apply's problem, not the kill switch's
 		}
 		if name, _ := m["name"].(string); name == agentName {
-			// The decode/re-encode below reads only the first document and drops
+			// The edit below reads only the first document and drops
 			// null list elements, so refuse a file where that would quietly
 			// change the configuration — the same admission rule apply applies.
 			if err := config.CheckPlainKeys(data); err != nil {
 				return fmt.Errorf("%s: %w", p, err)
 			}
-			m["enabled"] = enabled
-			out, err := yaml.Marshal(m)
-			if err != nil {
-				return err
-			}
-			// Write atomically: temp file, sync, rename.
-			tmp, err := os.CreateTemp(dir, ".enabled-*")
-			if err != nil {
-				return err
-			}
-			tmpPath := tmp.Name()
-			defer func() {
-				if tmpPath != "" {
-					_ = os.Remove(tmpPath)
-				}
-			}()
-			if err := os.Chmod(tmpPath, 0o644); err != nil {
-				_ = tmp.Close()
-				return err
-			}
-			if _, err := tmp.Write(out); err != nil {
-				_ = tmp.Close()
-				return err
-			}
-			if err := tmp.Sync(); err != nil {
-				_ = tmp.Close()
-				return err
-			}
-			if err := tmp.Close(); err != nil {
-				return err
-			}
-			if err := os.Rename(tmpPath, p); err != nil {
-				return err
-			}
-			tmpPath = "" // prevent cleanup
-			return nil
+			// Set only the enabled value in place: every other value and
+			// comment in the operator's file is left as written.
+			return config.SetAgentEnabled(p, enabled)
 		}
 	}
 	return fmt.Errorf("agent %q not found in %s", agentName, dir)

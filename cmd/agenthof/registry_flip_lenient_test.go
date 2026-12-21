@@ -212,7 +212,7 @@ func TestRegistryFlipLenientLoadIgnoresNullElementStray(t *testing.T) {
 
 // TestRegistryFlipStrayInTargetFileStillRefused guards the deliberate other
 // half of the rule: SetEnabled runs CheckPlainKeys on the TARGET agent's own
-// file, because its decode/re-encode would silently drop a null element or a
+// file, because its rewrite would silently drop a null element or a
 // second document. Making the snapshot LOAD lenient must not loosen that — a
 // stray in the target's own file is still refused, recorded io_error, with the
 // agent untouched. The recorded reason must name the file relatively, never

@@ -766,7 +766,7 @@ func printPausedByDisable(out io.Writer, cfg config.Config, target string) {
 // Disabling an already-disabled agent whose snapshot a flip wrote yields the
 // same bytes → the same hash → CommitSnapshot's identical-snapshot branch
 // re-points; the first flip on apply-written bytes always yields a new hash
-// (SetEnabled re-marshals the file). After the success append, when a
+// (SetEnabled rewrites the file through the YAML encoder). After the success append, when a
 // signing key is configured beside the control ledger, the re-install is
 // signed exactly as an apply's is; a sign failure prints "signature NOT
 // written" with the remedy and exits 1 — the flip stands, recorded.
@@ -803,7 +803,7 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 	// document — constructs the strict admission rules reject but an older
 	// binary accepted — in a file OTHER than the target's must not lock it out.
 	// The target's own file is still held to those rules: SetEnabled runs
-	// CheckPlainKeys before re-marshalling it, so both constructs there are
+	// CheckPlainKeys before editing it, so both constructs there are
 	// still refused. A snapshot that no longer loads even leniently (a
 	// type-level decode error, broken YAML) is genuine damage: recorded io_error.
 	cfg, loadErrs := config.LoadInstalledDir(temp)

@@ -730,7 +730,7 @@ func TestRegistryFlipInstalledReSnapshotsAndRunsFollow(t *testing.T) {
 		t.Fatalf("audit control: %d\n%s", code, out.String())
 	}
 
-	// Idempotent: flip-written bytes re-marshal identically → same hash,
+	// Idempotent: flip-written bytes re-encode identically → same hash,
 	// a second success event.
 	flip("disable")
 	if readPointer(t, ctl) != disableHash {
@@ -743,7 +743,7 @@ func TestRegistryFlipInstalledReSnapshotsAndRunsFollow(t *testing.T) {
 	flip("enable")
 	enableHash := readPointer(t, ctl)
 	if enableHash == disableHash || enableHash == applyHash {
-		t.Fatalf("enable re-marshals the file: a third hash, not the apply's back (apply=%s disable=%s enable=%s)", applyHash, disableHash, enableHash)
+		t.Fatalf("enable rewrites the file: a third hash, not the apply's back (apply=%s disable=%s enable=%s)", applyHash, disableHash, enableHash)
 	}
 	if code, out := runFixBug(t, root, ctl); code != 0 {
 		t.Fatalf("run after enable: %d\n%s", code, out)
