@@ -211,3 +211,28 @@ func TestSetEnabledPreservesToolGrantShape(t *testing.T) {
 		t.Fatalf("after flip: %+v, want %+v", after.Agents[0].Tools, want)
 	}
 }
+
+func TestRegistryWorkflowDisabledAgents(t *testing.T) {
+	f := false
+	cfg := config.Config{
+		Agents: []config.AgentDef{{Name: "a", Enabled: &f}, {Name: "b"}},
+		Workflows: []config.WorkflowDef{{Name: "w", Steps: []config.Step{
+			{Name: "s1", Agent: "b"}, {Name: "s2", Agent: "a"}, {Name: "s3", Agent: "a"}, {Name: "s4", Agent: "ghost"},
+		}}},
+	}
+	reg := &Registry{
+		agents:    map[string]config.AgentDef{"a": cfg.Agents[0], "b": cfg.Agents[1]},
+		workflows: map[string]config.WorkflowDef{"w": cfg.Workflows[0]},
+	}
+	want := config.WorkflowDisabledAgents(cfg, "w")
+	if len(want) != 1 || want[0] != "a" {
+		t.Fatalf("config adapter: %v", want)
+	}
+	got := reg.WorkflowDisabledAgents("w")
+	if len(got) != 1 || got[0] != "a" {
+		t.Fatalf("registry adapter %v != %v", got, want)
+	}
+	if reg.WorkflowDisabledAgents("nope") != nil {
+		t.Fatal("unknown workflow must be nil")
+	}
+}
