@@ -16,7 +16,7 @@ stdout 'vouched: '
 installedhash control.jsonl
 exec sh -c 'grep "enabled: false" installed/${HASH#sha256:}/agents/coder.yaml'
 ! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
-stdout 'configuration invalid'
+stdout 'depends on agent "coder", which is disabled in the registry'
 exec agenthof audit control --control-log control.jsonl
 ! stdout 'enabled agent coder'
 stdout 'vouched for installed config'

@@ -587,6 +587,70 @@ func TestSpawnRefusedChildHasOwnLedgerLinkedToParent(t *testing.T) {
 	}
 }
 
+// A child whose workflow depends on a disabled agent is refused without
+// provisioning any compartments: the engine's Admit refuses it (in order,
+// after authz), the full disabled reason is recorded in the child's own
+// ledger linked to the parent, and the wire reason is masked.
+func TestSpawn_DisabledStepChild_SkipsProvision(t *testing.T) {
+	dir := t.TempDir()
+	cfg := spawnTestConfig()
+	f := false
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "child" {
+			cfg.Agents[i].Enabled = &f
+		}
+	}
+	stub := &stubProvisioner{err: errors.New("Provision must not be called for a paused child")}
+	deps := buildDeps(t, cfg, dir, stub)
+
+	// An authorized child of a paused workflow records the full disabled
+	// reason in its own ledger; the wire reason is masked.
+	res, err := deps.Spawn(context.Background(), "worker", "child-wf", "x", parentBinding())
+	if err != nil || res.Status != "refused" {
+		t.Fatalf("res=%+v err=%v, want a refused child with no error", res, err)
+	}
+	if stub.count() != 0 {
+		t.Fatalf("a paused child must not be provisioned: Provision called %d times", stub.count())
+	}
+	if res.Provisioned {
+		t.Fatal("a child refused before provisioning gives its spawn slot back")
+	}
+	if res.Reason != reasonChildRefusedByPolicy {
+		t.Fatalf("the wire reason must be masked to the parent: %q", res.Reason)
+	}
+	if res.ChildRunID == "" {
+		t.Fatal("the refused child still writes its own ledger")
+	}
+	events, _, err := engine.ReadLog(dir+"/runs", res.ChildRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != engine.DisabledAgentReason("child-wf", "child") {
+		t.Fatalf("child ledger must hold one run_refused with the full disabled reason: %+v", events)
+	}
+	if events[0].Binding.ParentRunID != "r-parent" {
+		t.Fatalf("the child refusal must be linked to its parent: %+v", events[0].Binding)
+	}
+
+	// Ordering: a child the invoker is not authorized for gets the groups
+	// reason, never a disclosure that the workflow is paused — even though
+	// locked-wf's step agent is also disabled. Still no provisioning.
+	res, err = deps.Spawn(context.Background(), "locked", "locked-wf", "x", parentBinding())
+	if err != nil || res.Status != "refused" || stub.count() != 0 {
+		t.Fatalf("res=%+v err=%v provisions=%d, want a refused, unprovisioned child", res, err, stub.count())
+	}
+	events, _, err = engine.ReadLog(dir+"/runs", res.ChildRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != "run_refused" || !strings.Contains(events[0].Reason, "allowed groups") {
+		t.Fatalf("an unauthorized child must record the groups reason, not the disabled one: %+v", events)
+	}
+	if strings.Contains(events[0].Reason, "disabled in the registry") {
+		t.Fatalf("the disabled state must not leak to an unauthorized child: %+v", events[0])
+	}
+}
+
 func TestSpawnLedgerFailureIsAnError(t *testing.T) {
 	deps, _ := liveDeps(t, spawnTestConfig(), t.TempDir())
 	deps.logDir = "/dev/null/not-a-dir" // no ledger can be opened here

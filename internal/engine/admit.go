@@ -27,15 +27,56 @@ func RefuseSpawnOnlyRoot(reg *registry.Registry, workflow string) (reason string
 	return "", false
 }
 
+// DisabledAgentReasonFormat is the fixed refusal recorded when a run is denied
+// because a step of its workflow names an agent that is disabled in the
+// registry. It is exported because both internal/engine and cmd/agenthof
+// format it, and it carries no path or secret — only the workflow and agent
+// names, already in the config.
+const DisabledAgentReasonFormat = "workflow %q depends on agent %q, which is disabled in the registry"
+
+// DisabledAgentReason builds the fixed refusal for a workflow that depends on
+// a disabled agent.
+func DisabledAgentReason(workflow, agent string) string {
+	return fmt.Sprintf(DisabledAgentReasonFormat, workflow, agent)
+}
+
+// RefuseDisabled is the paused-workflow gate: it refuses a workflow any of
+// whose step agents is disabled in the registry, naming the first such agent.
+// It mirrors RefuseSpawnOnlyRoot and is the helper Admit's final check calls.
+func RefuseDisabled(reg *registry.Registry, workflow string) (reason string, refused bool) {
+	disabled := reg.WorkflowDisabledAgents(workflow)
+	if len(disabled) == 0 {
+		return "", false
+	}
+	return DisabledAgentReason(workflow, disabled[0]), true
+}
+
+// stepAgentDisabled is the per-step form of the disabled check, for the
+// engine's defensive guard at the top of the step loop: an agent the registry
+// names and reports disabled yields its refusal reason and true. An agent the
+// registry does not name, or one that is enabled, yields ("", false) — a
+// dangling reference is already fatal at build, so a named-but-missing agent
+// never reaches the loop.
+func stepAgentDisabled(reg *registry.Registry, workflow, agent string) (reason string, disabled bool) {
+	a, ok := reg.Agent(agent)
+	if !ok || a.IsEnabled() {
+		return "", false
+	}
+	return DisabledAgentReason(workflow, agent), true
+}
+
 // Admit is the registry gate every run passes before it starts, asked in
 // this order: the role exists, the workflow exists, the role owns the
-// workflow, and the role's allowed_groups admit the invoker. It returns the
-// reason to record and false on the first "no", or ("", true). Run calls
-// it itself; a caller that must decide synchronously — a server choosing
-// whether to accept a run before it starts the goroutine — calls it first
-// and records the refusal with RecordRefused, which writes the same event
-// Run would have. A root run also passes RefuseSpawnOnlyRoot, which Admit
-// leaves out because child spawns pass Admit too.
+// workflow, the role's allowed_groups admit the invoker, and — last — no
+// step of the workflow names a disabled agent. The disabled check is last so
+// an unauthorized invoker gets the groups reason, never a disclosure that the
+// workflow is paused. It returns the reason to record and false on the first
+// "no", or ("", true). Run calls it itself; a caller that must decide
+// synchronously — a server choosing whether to accept a run before it starts
+// the goroutine — calls it first and records the refusal with RecordRefused,
+// which writes the same event Run would have. A root run also passes
+// RefuseSpawnOnlyRoot, which Admit leaves out because child spawns pass Admit
+// too.
 func Admit(reg *registry.Registry, role, workflow string, inv identity.Invoker) (reason string, ok bool) {
 	ro, ok := reg.Role(role)
 	if !ok {
@@ -51,6 +92,9 @@ func Admit(reg *registry.Registry, role, workflow string, inv identity.Invoker) 
 		return fmt.Sprintf(
 			"role %q requires membership in one of its allowed groups (%s); the invoker's groups don't qualify",
 			role, strings.Join(ro.AllowedGroups, ", ")), false
+	}
+	if reason, refused := RefuseDisabled(reg, workflow); refused {
+		return reason, false
 	}
 	return "", true
 }

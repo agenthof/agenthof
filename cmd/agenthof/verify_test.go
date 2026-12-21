@@ -1221,7 +1221,7 @@ func TestPinnedVerifyWholeRootRestoreIsNotSeen(t *testing.T) {
 // verified signatures, not valid configurations — a signed kill-switch flip
 // that disables an agent a workflow needs installs a snapshot that does not
 // Build; the run is refused "configuration invalid", and the floor advanced.
-func TestPinnedVerifyAdvancesTheFloorEvenWhenBuildFails(t *testing.T) {
+func TestPinnedVerifyAdvancesTheFloorOnAFlip(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	ctl, root, _ := pinnedRoot(t)
 	logID := controlLogID(t, ctl)
@@ -1232,8 +1232,11 @@ func TestPinnedVerifyAdvancesTheFloorEvenWhenBuildFails(t *testing.T) {
 	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "platform-eng"}, &out); code != 0 || !strings.Contains(out.String(), "signed: key_id") {
 		t.Fatalf("flip: %d\n%s", code, out.String())
 	}
+	// The flip's snapshot verifies and now Builds (a disabled dependency is no
+	// longer a Build error); the verified install advances the signature floor
+	// whatever the dependent workflow's later admission outcome.
 	_, reg, _, installed, errs, unverified := resolveAdvance(t, ctl)
-	if reg != nil || !installed || unverified != nil || len(errs) == 0 || !strings.Contains(errs[0].Error(), "disabled") {
+	if reg == nil || !installed || unverified != nil || len(errs) != 0 {
 		t.Fatalf("flip: reg=%v errs=%v unverified=%v", reg, errs, unverified)
 	}
 	if floorBytes(t, ctl) != logID+" 2\n" {

@@ -55,24 +55,28 @@ func TestValidateHappyPath(t *testing.T) {
 	}
 }
 
-func TestValidateDanglingAndDisabledRefs(t *testing.T) {
+func TestValidate_DanglingRef_StillFatal(t *testing.T) {
 	cfg := baseCfg()
-	f := false
-	cfg.Agents[1].Enabled = &f // disable coder
 	cfg.Workflows[0].Steps = append(cfg.Workflows[0].Steps, config.Step{Name: "ghost", Agent: "reviewer", OnFailure: "code"})
 	errs := Validate(cfg)
-	c := codes(errs)
-	if c["dangling-agent-ref"] != 1 || c["disabled-agent-ref"] != 1 {
-		t.Fatalf("codes: %v (%v)", c, errs)
+	if codes(errs)["dangling-agent-ref"] != 1 {
+		t.Fatalf("a step referencing a missing agent must stay a fatal dangling-agent-ref: %v", errs)
 	}
-	var disabledMsg string
-	for _, e := range errs {
-		if e.Code == "disabled-agent-ref" {
-			disabledMsg = e.Msg
-		}
+}
+
+// A disabled agent that a workflow still references is no longer a validation
+// finding: the configuration is valid and installable: the workflow is paused
+// at admission, not rejected at load.
+func TestValidate_DisabledRef_NotFatal(t *testing.T) {
+	cfg := baseCfg()
+	f := false
+	cfg.Agents[1].Enabled = &f // disable coder, which fix-bug's "code" step references
+	errs := Validate(cfg)
+	if hasCode(errs, "disabled-agent-ref") {
+		t.Fatalf("a disabled-but-referenced agent must no longer be a validation finding: %v", errs)
 	}
-	if !strings.Contains(disabledMsg, "fix-bug") {
-		t.Fatalf("disabled-agent error must name the dependent workflow: %q", disabledMsg)
+	if len(errs) != 0 {
+		t.Fatalf("a config whose only oddity is a disabled referenced agent must validate clean: %v", errs)
 	}
 }
 

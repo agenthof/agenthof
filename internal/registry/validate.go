@@ -467,13 +467,13 @@ func Validate(cfg config.Config) []ValidationError {
 			index[s.Name] = i
 		}
 		for i, s := range w.Steps {
-			if a, ok := agents[s.Agent]; !ok {
+			if _, ok := agents[s.Agent]; !ok {
 				add(w.SourceFile, w.Name, "dangling-agent-ref",
 					fmt.Sprintf("step %q references agent %q, which does not exist", s.Name, s.Agent))
-			} else if !a.IsEnabled() {
-				add(w.SourceFile, w.Name, "disabled-agent-ref",
-					fmt.Sprintf("workflow %q depends on agent %q, which is disabled in the registry", w.Name, s.Agent))
 			}
+			// A step whose agent is disabled is NOT a validation finding: the
+			// configuration stays valid and installable, and the dependent
+			// workflow is paused at admission rather than rejected at load.
 			if s.MaxBounces < 0 || s.MaxBounces > 10 {
 				add(w.SourceFile, w.Name, "bad-bounces",
 					fmt.Sprintf("step %q: max_bounces must be between 0 and 10", s.Name))

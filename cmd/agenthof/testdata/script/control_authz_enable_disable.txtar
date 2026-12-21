@@ -1,7 +1,7 @@
 # The kill switch is authorized default-deny against the INSTALLED configuration's
 # roles (the --config dir's only until something is installed): an unauthorized flip is
 # refused and recorded, the agent's state untouched, the agent list unprobed; and an
-# agent that has been disabled — which validation would reject — can still be re-enabled.
+# agent that has been disabled — which pauses its dependent workflow — can still be re-enabled.
 
 exec agenthof apply --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
 cp examples/config/agents/coder.yaml coder.before.yaml

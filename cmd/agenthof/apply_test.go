@@ -423,8 +423,8 @@ func TestApplyConfigStressSmoke(t *testing.T) {
 func TestNothing(t *testing.T) {}
 
 // disabledBaseline bootstraps the sample, then disables coder through the
-// kill switch, so the installed configuration carries a disabled-agent-ref
-// that a plain apply of the same directory would reject.
+// kill switch, so the installed configuration references a disabled agent —
+// a valid, installable configuration whose dependent workflow is paused.
 func disabledBaseline(t *testing.T) (root, ctl string) {
 	t.Helper()
 	t.Setenv("AGENTHOF_TOKEN", "")
@@ -447,34 +447,31 @@ func TestApplyTolerateBaseline(t *testing.T) {
 	}
 	req := applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root)}
 
-	if res := applyConfig(req, io.Discard); res.Kind != applyRejected {
-		t.Fatalf("without tolerance the pre-existing finding rejects: %+v", res)
+	// A disabled dependency is no longer a validation finding: apply installs
+	// the directory, with or without the tolerance flag.
+	if res := applyConfig(req, io.Discard); res.Kind != applyInstalled {
+		t.Fatalf("a disabled dependency must no longer reject: %+v", res)
 	}
 	req.TolerateBaseline = true
 	if res := applyConfig(req, io.Discard); res.Kind != applyInstalled {
-		t.Fatalf("pre-existing finding must be tolerated: %+v", res)
+		t.Fatalf("still installs under tolerance: %+v", res)
 	}
 
-	// A NEW finding is still rejected under tolerance.
+	// A NEW genuine finding is still rejected under tolerance.
 	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	var out bytes.Buffer
 	res := applyConfig(req, &out)
 	if res.Kind != applyRejected || !strings.Contains(out.String(), "ghost") {
 		t.Fatalf("introduced finding must reject: %+v\n%s", res, out.String())
 	}
-	if strings.Contains(out.String(), "disabled in the registry") {
-		t.Fatalf("tolerated finding must not be printed: %s", out.String())
-	}
 }
 
 func TestApplyTolerateBaselineNothingInstalledIsUnchanged(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
-	coder := filepath.Join(root, "agents", "coder.yaml")
-	data, _ := os.ReadFile(coder)
-	if err := os.WriteFile(coder, append(data, []byte("enabled: false\n")...), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// A genuine finding (a dangling reference) is still rejected with no
+	// baseline, tolerance flag or not.
+	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	ctl := filepath.Join(t.TempDir(), "control.jsonl")
 	res := applyConfig(applyRequest{ControlLog: ctl, Invoker: admin, Source: dirSource(root), AllowBootstrap: true, TolerateBaseline: true}, io.Discard)
 	if res.Kind != applyRejected {
@@ -596,75 +593,31 @@ func TestApplyCompanionHeadExposed(t *testing.T) {
 	}
 }
 
-// A baseline that is only partly loadable tolerates nothing: the candidate
-// equals a real baseline disabled-agent-ref finding, so only the load-error
-// guard can make it be rejected.
-func TestIntroducedFindingsUnloadableBaselineToleratesNothing(t *testing.T) {
-	t.Setenv("AGENTHOF_TOKEN", "")
-	root := writeSample(t)
-	ctl, h := bootstrapped(t, root)
-	store := installedStore(ctl)
-	snap := config.SnapshotDir(store, h)
-	coder := filepath.Join(snap, "agents", "coder.yaml")
-	data, _ := os.ReadFile(coder)
-	if err := os.WriteFile(coder, append(data, []byte("enabled: false\n")...), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, errs := config.LoadDir(snap)
-	if len(errs) > 0 {
-		t.Fatal(errs)
-	}
-	_, findings := registry.Build(cfg)
-	if len(findings) != 1 || findings[0].Code != "disabled-agent-ref" {
-		t.Fatalf("fixture: %v", findings)
-	}
-	if got := introducedFindings(findings, store, h); len(got) != 0 {
-		t.Fatalf("fixture: a loadable baseline tolerates its own finding: %v", got)
-	}
-	writeFileIn(t, snap, "agents/junk.yaml", "name: [unterminated\n  : : :\n")
-	if _, errs := config.LoadDir(snap); len(errs) == 0 {
-		t.Fatal("fixture: the junk file must fail to load")
-	}
-	if got := introducedFindings(findings, store, h); len(got) != 1 {
-		t.Fatalf("an unloadable baseline must tolerate nothing: %v", got)
-	}
-}
-
-// Only disabled-agent-ref is ever tolerated: a floor finding present in the
-// baseline is still rejected, and a baseline disabled-agent-ref is tolerated.
+// A floor finding present in the baseline is still rejected: the allow-list
+// tolerates nothing that is not explicitly tolerable.
 func TestIntroducedFindingsAllowList(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
 	ctl, h := bootstrapped(t, root)
 	store := installedStore(ctl)
 	snap := config.SnapshotDir(store, h)
-	// The baseline carries BOTH a floor violation and a disabled-agent-ref.
+	// A floor violation in the baseline: a role that grants disable but no
+	// role grants apply.
 	writeFileIn(t, snap, "roles/ops.yaml", "name: platform-admin\nallowed_groups: [platform-eng]\ncontrol: [disable]\n")
-	coder := filepath.Join(snap, "agents", "coder.yaml")
-	data, _ := os.ReadFile(coder)
-	if err := os.WriteFile(coder, append(data, []byte("enabled: false\n")...), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	cfg, errs := config.LoadDir(snap)
 	if len(errs) > 0 {
 		t.Fatal(errs)
 	}
 	_, base := registry.Build(cfg)
 	base = append(base, applyFloorErrors(cfg)...)
-	var disabled, floor []registry.ValidationError
+	var floor []registry.ValidationError
 	for _, f := range base {
-		switch f.Code {
-		case "disabled-agent-ref":
-			disabled = append(disabled, f)
-		case "no-apply-floor":
+		if f.Code == "no-apply-floor" {
 			floor = append(floor, f)
 		}
 	}
-	if len(disabled) != 1 || len(floor) != 1 {
+	if len(floor) != 1 {
 		t.Fatalf("fixture: %v", base)
-	}
-	if got := introducedFindings(disabled, store, h); len(got) != 0 {
-		t.Fatalf("baseline disabled-agent-ref must be tolerated: %v", got)
 	}
 	if got := introducedFindings(floor, store, h); len(got) != 1 {
 		t.Fatalf("a baseline floor finding must still be rejected: %v", got)

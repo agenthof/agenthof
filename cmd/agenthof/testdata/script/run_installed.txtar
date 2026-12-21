@@ -20,15 +20,17 @@ exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --c
 stdout 'finished: succeeded'
 cp gateway.good.yaml examples/config/gateway.yaml
 
-# the kill switch re-snapshots: the directory is untouched, runs are refused,
-# and the audit readers treat the flip as the install it is
+# the kill switch re-snapshots: the directory is untouched, the workflow that
+# depends on the disabled agent is refused while workflows that do not still
+# run, and the audit readers treat the flip as the install it is
 cp examples/config/agents/coder.yaml coder.before.yaml
 exec agenthof registry disable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
 stdout 'agent coder disabled'
 cmp examples/config/agents/coder.yaml coder.before.yaml
 ! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
-stdout 'depends on agent "coder", which is disabled in the registry'
-stdout 'run r-[0-9a-f]{16} refused: configuration invalid'
+stdout 'run r-[0-9a-f]{16} refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry'
+exec agenthof run accountant reconcile-lite --input hi --as dana@example.com --groups finance --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
 exec agenthof audit control --control-log control.jsonl
 stdout 'seq 2 .*disabled agent coder — dana@example.com \(asserted\)'
 stdout 'installed config: sha256:[0-9a-f]{64} — matches the last recorded install \(disable agent coder\)'

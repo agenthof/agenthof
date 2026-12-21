@@ -359,7 +359,7 @@ func TestConfigVouchHealsAKillSwitchCrashGapAndTheAgentStaysDisabled(t *testing.
 	}
 	// After the heal: the run is refused for the RIGHT reason — the kill
 	// switch's — and never executes.
-	if code, s := runFixBug(t, root, ctl); code != 1 || !strings.Contains(s, "configuration invalid") || !strings.Contains(s, `depends on agent "coder", which is disabled`) || strings.Contains(s, "finished") {
+	if code, s := runFixBug(t, root, ctl); code != 1 || !strings.Contains(s, `depends on agent "coder", which is disabled in the registry`) || strings.Contains(s, "finished") {
 		t.Fatalf("run after heal: %d\n%s", code, s)
 	}
 	out.Reset()

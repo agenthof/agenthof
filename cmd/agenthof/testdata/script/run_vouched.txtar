@@ -42,13 +42,12 @@ stdout 'finished: succeeded'
 exec agenthof audit verify control --control-log control.jsonl
 stdout 'matches the last recorded install \(vouch\)'
 
-# a kill-switch flip is a recorded install: the run is refused for what the
-# flip did ("configuration invalid"), never as not on record
+# a kill-switch flip is a recorded install: the dependent workflow's run is
+# refused for what the flip did (the disabled agent), never as not on record
 exec agenthof registry disable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
 stdout 'agent coder disabled'
 ! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
-stdout 'depends on agent "coder", which is disabled in the registry'
-stdout 'run r-[0-9a-f]{16} refused: configuration invalid'
+stdout 'run r-[0-9a-f]{16} refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry'
 ! stdout 'not on record'
 exec agenthof audit verify control --control-log control.jsonl
 stdout 'matches the last recorded install \(disable agent coder\)'

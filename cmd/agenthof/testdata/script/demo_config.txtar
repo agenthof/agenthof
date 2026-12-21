@@ -1,6 +1,8 @@
 # Demo Part 1: apply, kill switch, re-enable — docs/demo.md §1. The kill
 # switch re-snapshots the INSTALLED configuration: the directory is untouched,
-# runs are refused, and apply from the directory re-asserts the declared state.
+# the workflow that depends on the disabled agent is refused while workflows
+# that do not still run, and apply from the directory re-asserts the declared
+# state.
 
 exec agenthof apply --config examples/config --groups platform-eng
 stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
@@ -11,8 +13,12 @@ stdout 'agent coder disabled'
 cmp examples/config/agents/coder.yaml coder.before.yaml
 
 ! exec agenthof run software-engineer fix-bug --input 'fix the login bug' --as dana@example.com --config examples/config --log-dir logs --artifact-dir artifacts
-stdout 'workflows/fix-bug\.yaml: fix-bug: workflow "fix-bug" depends on agent "coder", which is disabled in the registry'
-stdout 'run r-[0-9a-f]{16} refused: configuration invalid'
+stdout 'run r-[0-9a-f]{16} refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry'
+
+# A workflow that does not reference coder still runs: disabling an agent
+# pauses only the workflow(s) that depend on it.
+exec agenthof run accountant reconcile-lite --input 'reconcile march' --as dana@example.com --groups finance --config examples/config --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
 
 exec agenthof audit control
 stdout 'disabled agent coder'
