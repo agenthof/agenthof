@@ -283,17 +283,18 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "ask: the installed configuration has no %q agent\n", orchestratorAgent)
 		return 1
 	}
-	// The orchestrator executes, so the kill switch covers it directly: the
-	// ask workflow's own steps may name a different agent, which Admit alone
-	// would not see.
-	if reason, refused := refuseDisabledOrchestrator(orch); refused {
-		return refuse(reason)
-	}
 	// The orchestrator run passes the registry gate every run does: the role
 	// exists, owns the ask workflow, and admits this invoker. Without this the
 	// orchestrator role's allowed_groups would be decorative — a stamped role
 	// never checked against the caller — so it runs before any spawn.
 	if reason, admitted := engine.Admit(reg, orchestratorRole, askWorkflow, inv); !admitted {
+		return refuse(reason)
+	}
+	// The orchestrator executes, so the kill switch covers it directly, after
+	// authorization so an unadmitted caller learns nothing about its state: the
+	// ask workflow's own steps may name a different agent, which Admit alone
+	// would not see.
+	if reason, refused := refuseDisabledOrchestrator(orch); refused {
 		return refuse(reason)
 	}
 	if reason, refused := preRunRefusal(cfg, reg, askWorkflow, inv); refused {
@@ -776,7 +777,8 @@ type servedLeaf struct {
 // dispatchPick acts on the classifier's pick: it must be one of the offered
 // menu entries; a pick that is ungrounded, holds a read-write tool grant,
 // declares an exec grant, or can reach such an agent through may_spawn is
-// confirmed; the leaf is spawned through the spawn gate, and its answer is
+// confirmed after the pick passes the same admission gate every run does (so
+// consent is never asked for a pick that cannot run); the leaf is spawned through the spawn gate, and its answer is
 // read from the store by digest and printed. A leaf run that was started is
 // recorded for the receipt whether or not it answered. It returns the run's
 // final status, reason and exit code.

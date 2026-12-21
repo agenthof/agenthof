@@ -394,6 +394,10 @@ func (s *Server) startAsk(w http.ResponseWriter, r *http.Request, inv identity.I
 		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
 		return
 	}
+	if reason, ok := prep.AdmitAsk(inv); !ok {
+		s.refuse(w, inv, req, origin, reason, reason, http.StatusForbidden)
+		return
+	}
 
 	runCtx, cancel := context.WithCancel(s.base)
 	id, err := s.runs.mint(s.cfg.LogDir, inv, cancel, time.Now().UTC())

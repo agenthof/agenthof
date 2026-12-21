@@ -44,10 +44,11 @@ func (f fakeAuth) Authenticate(_ context.Context, raw string) (identity.Invoker,
 // can refuse, and whose Run is whatever the test supplies (default: an
 // immediate success with no ledger — tests that need a ledger use engineRun).
 type fakeHost struct {
-	prepared    atomic.Int32
-	prepErr     error
-	admitReason string
-	run         func(ctx context.Context, runID string, origin *engine.Origin) (engine.Result, error)
+	prepared       atomic.Int32
+	prepErr        error
+	admitReason    string
+	askAdmitReason string // the ask-only gate after Admit
+	run            func(ctx context.Context, runID string, origin *engine.Origin) (engine.Result, error)
 	// ask stands in for Prepared.RunAsk; askCalls counts its invocations and
 	// admitted records the (role, workflow) every Admit saw.
 	ask      func(ctx context.Context, runID, prompt string, origin *engine.Origin, pause AskPause) (engine.Result, error)
@@ -62,6 +63,13 @@ func (h *fakeHost) Prepare(_ identity.Invoker, _ string) (Prepared, error) {
 		return nil, h.prepErr
 	}
 	return h, nil
+}
+
+func (h *fakeHost) AdmitAsk(identity.Invoker) (string, bool) {
+	if h.askAdmitReason != "" {
+		return h.askAdmitReason, false
+	}
+	return "", true
 }
 
 func (h *fakeHost) Admit(role, workflow string, _ identity.Invoker) (string, bool) {
