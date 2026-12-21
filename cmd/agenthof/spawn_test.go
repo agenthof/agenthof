@@ -1078,7 +1078,7 @@ func TestPreparedRunAdmitRefusesSpawnOnlyRootSynchronously(t *testing.T) {
 	role := cfg.Roles[0].Name
 	inv := identity.Static("dev@x")
 	if reason, kind, ok := p.Admit(role, "vendor-wf", inv); ok || kind != engine.RefuseAuthorization || !strings.Contains(reason, "spawn-only") {
-		t.Fatalf("a served root run of a spawn-only workflow must be refused synchronously: %q %v", reason, ok)
+		t.Fatalf("a served root run of a spawn-only workflow must be refused synchronously: %q kind=%v ok=%v", reason, kind, ok)
 	}
 	if reason, _, ok := p.Admit(role, cfg.Roles[0].Workflows[0], inv); !ok {
 		t.Fatalf("an ordinary workflow must still be admitted: %q", reason)
@@ -1107,7 +1107,7 @@ func TestPreparedRunAdmitRefusesDisabledWorkflowSynchronously(t *testing.T) {
 	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
 	inv := identity.Static("dev@x")
 	if reason, kind, ok := p.Admit("worker", "child-wf", inv); ok || kind != engine.RefuseConfigState || !strings.Contains(reason, `depends on agent "child", which is disabled in the registry`) {
-		t.Fatalf("a served root run of a paused workflow must be refused synchronously: %q %v", reason, ok)
+		t.Fatalf("a served root run of a paused workflow must be refused synchronously: %q kind=%v ok=%v", reason, kind, ok)
 	}
 	// An all-enabled workflow is still admitted.
 	if reason, _, ok := p.Admit("lead-role", "lead-wf", inv); !ok {
@@ -1137,5 +1137,11 @@ func TestPreparedRunAdmitUnadmittedInvokerOnPausedWorkflowIsAuthorization(t *tes
 	reason, kind, ok := p.Admit("locked", "locked-wf", inv)
 	if ok || kind != engine.RefuseAuthorization || !strings.Contains(reason, "allowed groups") {
 		t.Fatalf("Admit = (%q, %v, %v), want the groups reason as RefuseAuthorization", reason, kind, ok)
+	}
+	// Positive control: an invoker the role admits reaches the disabled check,
+	// so the test cannot pass if locked-wf stopped depending on the disabled agent.
+	member := identity.Invoker{Subject: "x", Issuer: "i", Method: "oidc", Groups: []string{"nobody"}}
+	if reason, kind, ok := p.Admit("locked", "locked-wf", member); ok || kind != engine.RefuseConfigState {
+		t.Fatalf("an admitted invoker on the paused workflow = (%q, %v, %v), want RefuseConfigState", reason, kind, ok)
 	}
 }

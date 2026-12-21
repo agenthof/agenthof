@@ -2797,7 +2797,7 @@ func TestAsk_DisabledOrchestrator_Serve(t *testing.T) {
 	// The ask door's own synchronous gate refuses it.
 	reason, kind, ok := p.AdmitAsk(inv)
 	if ok || kind != engine.RefuseConfigState || reason != engine.DisabledAgentReason(askWorkflow, orchestratorAgent) {
-		t.Fatalf("the ask gate must refuse a disabled orchestrator: %q %v", reason, ok)
+		t.Fatalf("the ask gate must refuse a disabled orchestrator: %q kind=%v ok=%v", reason, kind, ok)
 	}
 }
 

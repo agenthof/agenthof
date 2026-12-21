@@ -1156,3 +1156,22 @@ func TestStartRunConfigStateRefusalIs422AndLedgered(t *testing.T) {
 		t.Fatalf("ask door: %d", resp.StatusCode)
 	}
 }
+
+// TestStartAskAuthorizationRefusalBeatsConfigState: the ask door asks Admit
+// before AdmitAsk, so a caller refused for authorization gets 403 with the
+// groups reason and exactly one recorded refusal carrying it — never the
+// orchestrator's 422, even when the ask-only gate would also refuse.
+func TestStartAskAuthorizationRefusalBeatsConfigState(t *testing.T) {
+	groups := `role "orchestrator" requires membership in one of its allowed groups (eng); the invoker's groups don't qualify`
+	host := &fakeHost{admitReason: groups, askAdmitReason: "workflow ask depends on agent orchestrator, which is disabled", askAdmitKind: engine.RefuseConfigState}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "hi"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusForbidden || acc.Status != apiclient.StatusRefused || acc.Reason != groups {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil || len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != groups {
+		t.Fatalf("events=%+v err=%v", events, err)
+	}
+}

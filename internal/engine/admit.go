@@ -65,18 +65,8 @@ func disabledStepReason(workflow string, agent config.AgentDef) (reason string, 
 	return DisabledAgentReason(workflow, agent.Name), true
 }
 
-// Admit is the registry gate every run passes before it starts, asked in
-// this order: the role exists, the workflow exists, the role owns the
-// workflow, the role's allowed_groups admit the invoker, and — last — no
-// step of the workflow names a disabled agent. The disabled check is last so
-// an unauthorized invoker gets the groups reason, never a disclosure that the
-// workflow is paused. It returns the reason to record and false on the first
-// "no", or ("", true). Run calls it itself; a caller that must decide
-// synchronously — a server choosing whether to accept a run before it starts
-// the goroutine — calls it first and records the refusal with RecordRefused,
-// which writes the same event Run would have. A root run also passes
-// RefuseSpawnOnlyRoot, which Admit leaves out because child spawns pass Admit
-// too.
+// Admit is AdmitKind without the refusal kind, for callers that only need
+// the reason and the verdict. Run calls it itself.
 func Admit(reg *registry.Registry, role, workflow string, inv identity.Invoker) (reason string, ok bool) {
 	reason, _, ok = AdmitKind(reg, role, workflow, inv)
 	return reason, ok
@@ -99,7 +89,19 @@ const (
 	RefuseConfigState
 )
 
-// AdmitKind is Admit with the refusal's kind, taken from the same check that
+// AdmitKind is the registry gate every run passes before it starts, asked in
+// this order: the role exists, the workflow exists, the role owns the
+// workflow, the role's allowed_groups admit the invoker, and — last — no
+// step of the workflow names a disabled agent. The disabled check is last so
+// an unauthorized invoker gets the groups reason, never a disclosure that the
+// workflow is paused. It returns the reason to record and false on the first
+// "no", or ("", true). Run calls it itself; a caller that must decide
+// synchronously — a server choosing whether to accept a run before it starts
+// the goroutine — calls it first and records the refusal with RecordRefused,
+// which writes the same event Run would have. A root run also passes
+// RefuseSpawnOnlyRoot, which Admit leaves out because child spawns pass Admit
+// too.
+// It also returns the refusal's kind, taken from the same check that
 // produced the reason.
 func AdmitKind(reg *registry.Registry, role, workflow string, inv identity.Invoker) (reason string, kind RefusalKind, ok bool) {
 	ro, ok := reg.Role(role)
