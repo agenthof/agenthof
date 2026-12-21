@@ -79,6 +79,20 @@ stdout '- orch: was disabled, now enabled'
 exec agenthof run admin main --input hi --server $SERVER
 stdout 'run r-[0-9a-f]{16} finished: succeeded'
 
+# a DECLARED disable applied over the server is accepted: the answer carries
+# the paused-workflows advisory, the dependent workflow is refused and the
+# independent one still runs
+installedhash sctl/control.jsonl
+env HDECL=$HASH
+exec agenthof apply --config cfgdis --server $SERVER --if-installed $HDECL
+stdout 'registry ok'
+stdout 'apply NOTE: installed, but 1 workflow is paused because it references a disabled agent:'
+stdout '  - main: references disabled agent\(s\) orch'
+! exec agenthof run admin main --input hi --server $SERVER
+stdout 'run r-[0-9a-f]{16} refused: workflow "main" depends on agent "orch", which is disabled in the registry'
+exec agenthof run admin other --input hi --server $SERVER
+stdout 'run r-[0-9a-f]{16} finished: succeeded'
+
 -- askcfg/gateway.yaml --
 models:
   fast:
@@ -153,6 +167,35 @@ name: other
 steps:
   - {name: s, agent: helper}
 -- cfg/roles/admin.yaml --
+name: admin
+workflows: [main, other]
+allowed_groups: [engineering]
+control: [apply, disable]
+-- cfgdis/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- cfgdis/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+enabled: false
+-- cfgdis/agents/helper.yaml --
+name: helper
+model: fast
+instruction: help
+output: out
+execution: fronted
+-- cfgdis/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfgdis/workflows/other.yaml --
+name: other
+steps:
+  - {name: s, agent: helper}
+-- cfgdis/roles/admin.yaml --
 name: admin
 workflows: [main, other]
 allowed_groups: [engineering]

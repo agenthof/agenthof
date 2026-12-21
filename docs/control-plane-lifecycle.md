@@ -381,7 +381,7 @@ A `run` of one of those workflows is refused at admission: `workflow
 recorded as a refused run. A workflow that does not reference `coder` still
 runs, and `apply` still succeeds. The same gate holds on every door that
 starts work: `run`, `serve`, `ask` (a disabled orchestrator, or a paused
-pick, is refused before any consent is asked), and a child run an agent
+pick, is stopped before any consent is asked), and a child run an agent
 spawns — a parent whose own steps are all enabled runs, and a nested spawn of
 a paused workflow is refused mid-run. `audit control` shows who flipped it;
 and `apply` re-asserts the directory (or `enable` flips the bit back), which
@@ -413,9 +413,11 @@ minutes after the responder flipped the switch. Two correct responses: make the 
 
 Disabling an agent takes only the workflows that reference it out of service,
 until it is re-enabled; every other workflow keeps running. The pause is
-fail-closed — a paused workflow cannot start by any door — and narrow: the
-cost is the availability of the workflows that use the agent, not the whole
-configuration.
+fail-closed at admission — a paused workflow cannot be started by any door —
+and narrow: the cost is the availability of the workflows that use the agent,
+not the whole configuration. A run already in flight when the agent is
+disabled, and the children it spawns, finish under the configuration they
+started with; a flip takes effect on the next run.
 
 ## 4. Record it on the chain
 

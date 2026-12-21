@@ -58,7 +58,7 @@ the same loopback URL.
 
 ## Part 1: CONFIG Moment — Registry Management & Kill Switches
 
-Demonstrates how roles, workflows, and agents are defined in YAML and validated on apply; and how the kill switch takes a configuration out of service without touching the files on disk.
+Demonstrates how roles, workflows, and agents are defined in YAML and validated on apply; and how the kill switch pauses only the workflows that reference a disabled agent, without touching the files on disk.
 
 ### 1.1 Apply and verify the registry
 
@@ -491,8 +491,8 @@ run r-<id> refused: workflow "fix-bug" depends on agent "coder", which is disabl
 Expected output (timestamps and run ids vary; the sequence is the point):
 ```
 investigation timeline: 11 event(s) across 3 source(s)
-source: run .agenthof/runs/r-<healthy>.jsonl integrity=verified count=8
-source: run .agenthof/runs/r-<refused>.jsonl integrity=verified count=1
+source: run .agenthof/runs/r-<healthy>.jsonl integrity=verified completeness=complete count=8
+source: run .agenthof/runs/r-<refused>.jsonl integrity=verified completeness=complete count=1
 source: control .agenthof/control.jsonl integrity=verified count=2
 <ts> control apply — dana@example.com (asserted) [outcome=success]
 <ts> run workflow_started — dana@example.com (asserted)

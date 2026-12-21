@@ -81,9 +81,11 @@ A workflow step whose agent resolves to a disabled agent is valid:
 paused. Only those workflows — the ones with a step on the disabled agent — are
 refused at admission (`workflow "<name>" depends on agent "<agent>", which is
 disabled in the registry`); every other workflow still runs. A kill-switch
-`disable` installs the same state and prints a `registry NOTE`. An agent that
-is disabled cannot execute through `run`, `serve`, `ask`, or a spawned child
-run. Re-enable it (in the source, or with `registry enable`) to resume the
+`disable` installs the same state and prints a `registry NOTE`. A disabled
+agent cannot be started through `run`, `serve`, `ask`, or a spawned child run.
+A run already in flight when the agent is disabled — and the children it
+spawns — finishes under the configuration it started with; a flip takes effect
+on the next run. Re-enable it (in the source, or with `registry enable`) to resume the
 paused workflows. A binary that predates per-workflow pausing refuses every run
 on a snapshot installed this way (fail-closed), so upgrade every binary that
 reads the same installed store.

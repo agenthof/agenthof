@@ -626,8 +626,8 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 	// Nothing installed: load --config. It supplies the fallback roles the
 	// invoker is authorized against, the unknown-agent check and SetEnabled
 	// below. A plain load, never registry.Build: this path flips one bit on
-	// the directory, and a full validation here could only refuse a flip of an
-	// agent in an otherwise-imperfect config (a disabled agent a workflow
+	// the directory, and a full validation here could only refuse a flip of
+	// an agent in an otherwise-imperfect config (a disabled agent a workflow
 	// references is valid — that workflow is merely paused). The control chain is already known writable,
 	// so a config that fails to load at all is a recordable denial —
 	// outcome "error", reason io_error — never a silent exit and never
@@ -792,7 +792,8 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		}
 	}()
 
-	// Lenient load, never registry.Build (see cmdRegistryFlip: a full validation adds nothing a flip needs), AND never the
+	// Lenient load, never registry.Build (see cmdRegistryFlip: a full
+	// validation adds nothing a flip needs), AND never the
 	// strict admission loader: the kill switch is a break-glass override of an
 	// already-verified snapshot, so a null list element or a second YAML
 	// document — constructs the strict admission rules reject but an older

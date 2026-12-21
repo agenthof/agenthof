@@ -209,7 +209,7 @@ const (
 // verifyRefusal is the execution read's outcome short of a pass. Detail is
 // bounded: hex ids, decimals and this package's fixed phrases, an agent name
 // from installLabel (a kill-switch flip's target — a name the run ledger
-// already carries via "configuration invalid: … depends on agent …"), or a
+// already carries in a paused-workflow refusal, "… depends on agent …"), or a
 // parser's fixed vocabulary (ParseSignatureFile, ParseSigningPub incl.
 // x509's and a %T, ParseVerifyFloor, an OS error); never a key, never file
 // contents.

@@ -66,7 +66,7 @@ Try the kill switch:
 The disable is recorded in the control ledger, attributed to `--as`, and it
 changes the **installed** configuration, not `examples/config` on disk — so
 `git status` stays clean. `run` executes the installed configuration, which is
-why the run is refused (the workflow names the disabled agent it depends on;
+why the run is refused (the refusal names the workflow and the disabled agent;
 only the workflows that reference that agent pause, and the rest keep
 running). To put it back, either re-enable, or apply
 the directory again: `apply` re-asserts what the directory declares — agent
