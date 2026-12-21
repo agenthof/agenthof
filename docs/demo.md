@@ -128,10 +128,11 @@ Disable the coder agent:
 ```
 
 Expected output (the kill-switch flip is recorded in the control ledger,
-attributed to `--as`):
+attributed to `--as`; the note names the workflows that now pause):
 ```
 agent coder disabled
 control head: seq=3 sha256=<hex>
+registry NOTE: workflow(s) fix-bug are now paused (they reference coder) — `registry enable coder` to resume
 ```
 
 Now try to run:
@@ -142,16 +143,16 @@ Now try to run:
 
 Expected output:
 ```
-workflows/fix-bug.yaml: fix-bug: workflow "fix-bug" depends on agent "coder", which is disabled in the registry
-run <run-id> refused: configuration invalid
+run <run-id> refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry
 ```
 
 The run executes the **installed** configuration — the snapshot the kill
 switch just re-installed with `coder` disabled — so it is refused before
-anything starts, naming the broken workflow; the refusal is itself a recorded
-run. Note that disabling an agent takes every workflow that references it —
-and, today, every other workflow in the configuration — out of service until
-it is re-enabled or applied around.
+anything starts, naming the paused workflow and the disabled agent; the
+refusal is itself a recorded run. Disabling an agent pauses only the
+workflows that reference it: `reconcile-lite` does not use `coder`, so
+`./agenthof run accountant reconcile-lite --groups finance ...` still runs.
+The workflow resumes when the agent is re-enabled or the directory re-applied.
 
 See who flipped it, and what is installed now:
 
@@ -478,7 +479,7 @@ One identity pulls an agent's kill switch; another tries to run:
 
 The last run is refused:
 ```
-run r-<id> refused: configuration invalid
+run r-<id> refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry
 ```
 
 ### 4.2 Investigate the timeline
@@ -503,7 +504,7 @@ source: control .agenthof/control.jsonl integrity=verified count=2
 <ts> run step_succeeded — dana@example.com (asserted) [agent=reviewer]
 <ts> run workflow_finished — dana@example.com (asserted) [outcome=succeeded]
 <ts> control disable — ops@example.com (asserted) [agent=coder outcome=success]
-<ts> run run_refused — dana@example.com (asserted) [outcome=refused reason=configuration invalid: workflows/fix-bug.yaml: fix-bug: workflow "fix-bug" depends on agent "coder", which is disabled in the registry]
+<ts> run run_refused — dana@example.com (asserted) [outcome=refused reason=workflow "fix-bug" depends on agent "coder", which is disabled in the registry]
 integrity: OK
 ```
 

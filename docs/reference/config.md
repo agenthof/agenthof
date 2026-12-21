@@ -76,12 +76,17 @@ Optional, free text. Not checked by `apply`.
 
 Optional bool. Per the comment on `AgentDef.Enabled`, `enabled: null` (i.e.
 the key is omitted, or set to `null`) means **enabled** — `nil` means `true`.
-A workflow step whose agent resolves to a disabled agent fails `apply` with
-`disabled-agent-ref`; a kill-switch `disable` installs that state anyway (it is
-the one way a disabled, referenced agent is ever installed), after which every
-run on that configuration is refused `configuration invalid` until the agent is
-re-enabled or the directory re-applied — today the whole configuration, not
-only the workflows that reference it.
+A workflow step whose agent resolves to a disabled agent is valid:
+`apply` installs it and prints an `apply NOTE` naming each workflow that is now
+paused. Only those workflows — the ones with a step on the disabled agent — are
+refused at admission (`workflow "<name>" depends on agent "<agent>", which is
+disabled in the registry`); every other workflow still runs. A kill-switch
+`disable` installs the same state and prints a `registry NOTE`. An agent that
+is disabled cannot execute through `run`, `serve`, `ask`, or a spawned child
+run. Re-enable it (in the source, or with `registry enable`) to resume the
+paused workflows. A binary that predates per-workflow pausing refuses every run
+on a snapshot installed this way (fail-closed), so upgrade every binary that
+reads the same installed store.
 
 ### `model`
 
@@ -436,9 +441,9 @@ Required to be non-empty: a workflow with zero steps is rejected with
 ### `name` (step) / `agent`
 
 Each step names the agent that executes it. `apply` rejects a step whose
-`agent` does not match any defined agent name with `dangling-agent-ref`, and
-rejects a step whose agent exists but is disabled (see `enabled` above) with
-`disabled-agent-ref`. An omitted `agent` is itself a name that matches no
+`agent` does not match any defined agent name with `dangling-agent-ref`. A
+step whose agent exists but is disabled is accepted; that workflow is paused
+(see `enabled` above). An omitted `agent` is itself a name that matches no
 agent, so it is also caught by `dangling-agent-ref`.
 
 ### `on_success`
