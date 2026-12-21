@@ -377,10 +377,10 @@ holding that refusal, so it still gets a receipt, while a spawn refused at the
 gate has no child run and gets none. A third kind is a pick refused at
 admission (for example, its workflow is paused by a disabled agent): the ask
 run finishes `failed` with no child run and no receipt. Such a pick carries the
-full admission reason — including the role's allowed groups — in the message and
-in the run's `workflow_finished`, rather than the masked "refused by policy"
-wording. That is not a leak: the authenticated invoker would see the same text
-from a direct `run`. It is a rollup of the run
+full admission reason — including, where that is the cause, the role's allowed
+groups — in the message and in the run's `workflow_finished`, rather than the
+masked access-policy wording a spawn refusal records. That is not a leak: the
+authenticated invoker would see the same text from a direct `run`. It is a rollup of the run
 subtree — the orchestrator's ledger and every child's — in two deliberately
 separated parts. Every fact in it is derived from the run ledgers (the records
 written as the run happened), never from an agent's grants or from the text of
