@@ -259,7 +259,7 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 		opts.NewGateway = nil
 		return d.runChild(ctx, childRole, childWorkflow, input, parent, d.executor(), opts, false, "", nil, nil)
 	}
-	if len(config.WorkflowDisabledAgents(d.cfg, childWorkflow)) > 0 {
+	if len(d.reg.WorkflowDisabledAgents(childWorkflow)) > 0 {
 		// A step of this workflow names a disabled agent: it is paused, so
 		// provision nothing. Route to the engine exactly as an unknown
 		// workflow does — its Admit refuses in order (authz before the paused
