@@ -52,6 +52,25 @@ func LoadDir(root string) (Config, []error) {
 	return loadFiles(root, func(string) bool { return true }, true)
 }
 
+// LoadInstalledDir reads a whole configuration directory with the lenient
+// rules an already-verified installed snapshot is re-read under: checkDecodeKeys
+// rather than CheckPlainKeys, so a null list element or a second YAML document —
+// the two constructs CheckPlainKeys adds on top of the decode rules — in bytes
+// an older binary admitted do not fail a read under a stricter binary. It is
+// LoadDir's lenient sibling, the raw-directory entry point for a staged snapshot
+// copy; LoadInstalled and InstalledRoles read installed bytes the same way from
+// a store pointer. It does NOT verify bytes against a pointer or enforce the
+// no-roles floor: the caller must already have run VerifyInstalled on the
+// source. Only the two structural constructs above are forgiven — a type-level
+// decode error (for example a bare tool grant) or broken YAML still fails here,
+// exactly as it does for a run through LoadInstalled. Not every installed read
+// is lenient: apply's baseline-findings read (introducedFindings) and the serve
+// grant edit door deliberately stay strict; use this only where an already-
+// admitted snapshot is being re-read, such as the kill switch.
+func LoadInstalledDir(root string) (Config, []error) {
+	return loadFiles(root, func(string) bool { return true }, false)
+}
+
 // loadFiles is LoadDir over the subset of configFiles(root) that keep admits
 // (by slash-relative path): files keep rejects are neither read nor parsed.
 // LoadDir keeps everything; InstalledRoles keeps roles/ only, so a snapshot

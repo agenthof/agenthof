@@ -358,7 +358,12 @@ not an error swallowed at the door.
 > requires the ledger to vouch for that pointer; a byte mismatch stops the flip
 > and is recorded as an `error`, an unvouched pointer as a `refused`
 > (`not_on_record`), both before anything is staged, so a tampered or unrecorded
-> snapshot is never re-installed under a correct name. If the flip itself lands
+> snapshot is never re-installed under a correct name. The verified snapshot is
+> then read leniently: a null list element or a second YAML document — the two
+> constructs an older binary admitted that the current one rejects at `apply` —
+> in a file other than the agent being flipped does not block the override. The
+> flipped agent's own file must be free of both, since the flip rewrites it.
+> If the flip itself lands
 > but its record does not (`state changed; event NOT recorded`), `config vouch`
 > puts the flipped snapshot on record with the agent still disabled — see
 > "Recovering an unrecorded install".

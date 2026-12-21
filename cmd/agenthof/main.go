@@ -756,9 +756,16 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		}
 	}()
 
-	// Lenient load, never registry.Build (see cmdRegistryFlip). A snapshot
-	// that loaded at apply and no longer does is damage: recorded io_error.
-	cfg, loadErrs := config.LoadDir(temp)
+	// Lenient load, never registry.Build (see cmdRegistryFlip), AND never the
+	// strict admission loader: the kill switch is a break-glass override of an
+	// already-verified snapshot, so a null list element or a second YAML
+	// document — constructs the strict admission rules reject but an older
+	// binary accepted — in a file OTHER than the target's must not lock it out.
+	// The target's own file is still held to those rules: SetEnabled runs
+	// CheckPlainKeys before re-marshalling it, so both constructs there are
+	// still refused. A snapshot that no longer loads even leniently (a
+	// type-level decode error, broken YAML) is genuine damage: recorded io_error.
+	cfg, loadErrs := config.LoadInstalledDir(temp)
 	if len(loadErrs) > 0 {
 		for _, e := range loadErrs {
 			_, _ = fmt.Fprintln(out, e)
@@ -781,8 +788,13 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 
 	enabled := action == "enable"
 	if setErr := registry.SetEnabled(temp, target, enabled); setErr != nil {
-		_, _ = fmt.Fprintln(out, setErr)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(setErr)})
+		// SetEnabled names the file by its absolute staging path; make it
+		// relative so neither the operator nor the recorded reason leaks the
+		// host path or the random staging name (and so truncateErr's cap is
+		// spent on the cause, not the path).
+		msg := strings.ReplaceAll(setErr.Error(), temp+string(os.PathSeparator), "")
+		_, _ = fmt.Fprintln(out, msg)
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(errors.New(msg))})
 	}
 	// Through the hashConfigDir seam, so a hash failure is exercisable by a
 	// test; it precedes the commit, so it leaves the pointer untouched.
