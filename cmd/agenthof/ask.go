@@ -283,6 +283,12 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "ask: the installed configuration has no %q agent\n", orchestratorAgent)
 		return 1
 	}
+	// The orchestrator executes, so the kill switch covers it directly: the
+	// ask workflow's own steps may name a different agent, which Admit alone
+	// would not see.
+	if reason, refused := refuseDisabledOrchestrator(orch); refused {
+		return refuse(reason)
+	}
 	// The orchestrator run passes the registry gate every run does: the role
 	// exists, owns the ask workflow, and admits this invoker. Without this the
 	// orchestrator role's allowed_groups would be decorative — a stamped role
@@ -721,6 +727,17 @@ func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 	}
 }
 
+// refuseDisabledOrchestrator refuses an ask whose orchestrator agent is
+// disabled. engine.Admit covers the agents named by a workflow's steps; the
+// orchestrator is resolved by name, so it needs its own check on both the
+// native and the served path.
+func refuseDisabledOrchestrator(orch config.AgentDef) (reason string, refused bool) {
+	if orch.IsEnabled() {
+		return "", false
+	}
+	return engine.DisabledAgentReason(askWorkflow, orch.Name), true
+}
+
 // pickRun is everything dispatchPick needs: the spawn path, the offered and
 // admitted menus, the store the answer is read from, and the streams. The
 // answer goes to out alone; every other message goes to msg, so piping the
@@ -784,6 +801,12 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		return "succeeded", "", 0
 	}
 	_, _ = fmt.Fprintf(p.msg, "ask %s: picked %s/%s\n", p.runID, role, workflow)
+	// A pick that can never run is refused before any consent is asked for:
+	// the run already has workflow_started, so it finishes failed.
+	if why, ok := engine.Admit(p.reg, role, workflow, p.invoker); !ok {
+		_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s cannot run: %s\n", p.runID, role, workflow, why)
+		return "failed", why, 1
+	}
 	d := decideConfirm(p.reg, workflow)
 	if d.confirm {
 		subject := role + "/" + workflow

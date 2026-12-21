@@ -286,6 +286,16 @@ func (p preparedRun) Admit(role, workflow string, inv identity.Invoker) (string,
 	if reason, refused := engine.RefuseSpawnOnlyRoot(p.deps.reg, workflow); refused {
 		return reason, false
 	}
+	// The ask orchestrator is resolved by name rather than named by a step of
+	// the ask workflow, so Admit does not see it: check it here, still
+	// synchronously, so a disabled one is a 403 with a recorded refusal.
+	if role == orchestratorRole && workflow == askWorkflow {
+		if orch, ok := p.deps.reg.Agent(orchestratorAgent); ok {
+			if reason, refused := refuseDisabledOrchestrator(orch); refused {
+				return reason, false
+			}
+		}
+	}
 	return "", true
 }
 
