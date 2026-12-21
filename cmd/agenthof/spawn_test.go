@@ -854,6 +854,46 @@ func TestRunSpawnsGovernedChild(t *testing.T) {
 	}
 }
 
+// TestRunSpawnOfPausedChildIsRefusedMidRun: the parent workflow's own steps are
+// all enabled, so the root run is admitted and runs; the child workflow it
+// spawns has a disabled step agent, so the NESTED spawn is refused mid-run —
+// the parent's spawn event says refused, the child writes its own refused
+// ledger with the full disabled reason, and the parent still finishes.
+func TestRunSpawnOfPausedChildIsRefusedMidRun(t *testing.T) {
+	root, _ := writeSpawnSample(t)
+	childFile := filepath.Join(root, "agents", "child.yaml")
+	b, err := os.ReadFile(childFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(childFile, append(b, []byte("enabled: false\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// runLead requires the ROOT run to finish succeeded: it is not refused
+	// before it starts, even though a workflow it can spawn is paused.
+	parentID, logDir, events := runLead(t, root, "spawn:worker/child-wf:hello")
+	sp := onlySpawn(t, events)
+	if sp.Status != "refused" || sp.ChildRole != "worker" || sp.ChildWorkflow != "child-wf" || sp.Depth != 1 {
+		t.Fatalf("spawn event = %+v, want a refused nested spawn of the paused child workflow", sp)
+	}
+	if sp.Reason != reasonChildRefusedByPolicy {
+		t.Fatalf("the parent's recorded spawn reason must be the masked policy reason: %q", sp.Reason)
+	}
+	if events[0].Type != "workflow_started" || events[len(events)-1].Type != "workflow_finished" || events[len(events)-1].Status != "succeeded" {
+		t.Fatalf("the parent runs to completion around the refused spawn: %+v", events)
+	}
+	if sp.ChildRunID == "" {
+		t.Fatal("the refused child still writes its own ledger")
+	}
+	child, _, err := engine.ReadLog(logDir, sp.ChildRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(child) != 1 || child[0].Type != "run_refused" || child[0].Reason != engine.DisabledAgentReason("child-wf", "child") || child[0].Binding.ParentRunID != parentID {
+		t.Fatalf("child ledger = %+v, want one run_refused naming the disabled agent, linked to the parent", child)
+	}
+}
+
 func TestRunNestedSpawnStopsAtMaxDepth(t *testing.T) {
 	root, _ := writeSpawnSample(t)
 	_, logDir, events := runLead(t, root, "spawn:worker/child-wf:spawn:worker/child-wf:spawn:worker/child-wf:deep")

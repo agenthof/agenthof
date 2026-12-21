@@ -1,0 +1,113 @@
+# A source configuration may DECLARE `enabled: false` on an agent a workflow
+# still references. apply accepts it, installs it, and prints a loud NOTE
+# naming the workflows that are paused; the dependent workflow is refused at
+# admission while every other workflow runs. When the same apply also changes
+# an installed enabled-state, the kill-switch-revert WARNING and the paused
+# NOTE both appear.
+
+# bootstrap from a source that declares writer disabled: accepted, with the NOTE
+# (a bootstrap overwrites nothing, so no WARNING)
+exec agenthof apply --config src-disabled --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'registry ok: 2 agents, 2 workflows, 2 roles'
+stdout 'apply NOTE: installed, but 1 workflow is paused because it references a disabled agent:'
+stdout '  - write-wf: references disabled agent\(s\) writer'
+stdout 'Enable the named agent\(s\)'
+! stdout 'apply WARNING'
+
+# the dependent workflow is refused; the independent one runs
+! exec agenthof run dev write-wf --input hi --as dana@example.com --config src-disabled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'run r-[0-9a-f]{16} refused: workflow "write-wf" depends on agent "writer", which is disabled in the registry'
+exec agenthof run dev read-wf --input hi --as dana@example.com --config src-disabled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# a source that enables writer resumes it: the installed bit was false, the
+# source says true, so the WARNING fires and there is nothing left to pause
+exec agenthof apply --config src-enabled --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'apply WARNING: this apply overwrote the installed enabled-state of 1 agent'
+stdout '- writer: was disabled, now enabled'
+! stdout 'apply NOTE'
+exec agenthof run dev write-wf --input hi --as dana@example.com --config src-enabled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# the COMPOSED case: installed enabled, source declares it disabled — one apply
+# prints the WARNING (what it overwrote) AND the NOTE (what it paused)
+exec agenthof apply --config src-disabled --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'apply WARNING: this apply overwrote the installed enabled-state of 1 agent'
+stdout '- writer: was enabled, now disabled'
+stdout 'declare `enabled: false` on the agent in the source and apply'
+! stdout 'cannot be disabled in the source alone'
+stdout 'apply NOTE: installed, but 1 workflow is paused because it references a disabled agent:'
+stdout '  - write-wf: references disabled agent\(s\) writer'
+! exec agenthof run dev write-wf --input hi --as dana@example.com --config src-disabled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'run r-[0-9a-f]{16} refused: workflow "write-wf" depends on agent "writer", which is disabled in the registry'
+exec agenthof run dev read-wf --input hi --as dana@example.com --config src-disabled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# re-applying the same source is in agreement: no WARNING, the NOTE remains
+exec agenthof apply --config src-disabled --control-log control.jsonl --as dana@example.com --groups platform-eng
+! stdout 'apply WARNING'
+stdout 'apply NOTE'
+
+-- src-disabled/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- src-disabled/agents/writer.yaml --
+name: writer
+model: fast
+instruction: write
+output: out
+execution: fronted
+enabled: false
+-- src-disabled/agents/reader.yaml --
+name: reader
+model: fast
+instruction: read
+output: out
+execution: fronted
+-- src-disabled/workflows/write-wf.yaml --
+name: write-wf
+steps:
+  - {name: s, agent: writer}
+-- src-disabled/workflows/read-wf.yaml --
+name: read-wf
+steps:
+  - {name: s, agent: reader}
+-- src-disabled/roles/dev.yaml --
+name: dev
+workflows: [write-wf, read-wf]
+allowed_groups: ["*"]
+-- src-disabled/roles/platform-admin.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply]
+-- src-enabled/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- src-enabled/agents/writer.yaml --
+name: writer
+model: fast
+instruction: write
+output: out
+execution: fronted
+-- src-enabled/agents/reader.yaml --
+name: reader
+model: fast
+instruction: read
+output: out
+execution: fronted
+-- src-enabled/workflows/write-wf.yaml --
+name: write-wf
+steps:
+  - {name: s, agent: writer}
+-- src-enabled/workflows/read-wf.yaml --
+name: read-wf
+steps:
+  - {name: s, agent: reader}
+-- src-enabled/roles/dev.yaml --
+name: dev
+workflows: [write-wf, read-wf]
+allowed_groups: ["*"]
+-- src-enabled/roles/platform-admin.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply]

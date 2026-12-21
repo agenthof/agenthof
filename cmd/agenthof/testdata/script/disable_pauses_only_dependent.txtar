@@ -1,0 +1,159 @@
+# The kill switch is per workflow: disabling an agent pauses ONLY the
+# workflow(s) whose steps reference it. Every other workflow still runs, and
+# apply is never blocked. This journey follows one disable end to end —
+# natively (run, ask) and over serve (run, apply) — and shows the resume.
+
+# --- native: the shipped example configuration ---------------------------
+
+exec agenthof apply --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
+
+# disabling coder names the workflow it pauses (fix-bug uses coder;
+# reconcile-lite does not)
+exec agenthof registry disable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'agent coder disabled'
+stdout 'registry NOTE: workflow\(s\) fix-bug are now paused \(they reference coder\) — `registry enable coder` to resume'
+
+# the dependent workflow is refused with the disabled reason ...
+! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'run r-[0-9a-f]{16} refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry'
+
+# ... while the independent workflow still runs
+exec agenthof run accountant reconcile-lite --input hi --as dana@example.com --groups finance --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# apply from the unchanged source (coder enabled there) re-asserts it: the
+# kill-switch-revert warning fires and the paused workflow resumes
+exec agenthof apply --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
+stdout 'apply WARNING: this apply overwrote the installed enabled-state of 1 agent'
+stdout '- coder: was disabled, now enabled'
+! stdout 'apply NOTE'
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# enable is the other way to resume: disable again, then enable
+exec agenthof registry disable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof registry enable coder --config examples/config --control-log control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# --- native ask: a disabled orchestrator is refused before any consent ----
+
+exec agenthof apply --config askcfg --control-log askctl/control.jsonl --as dana@example.com --groups eng
+exec agenthof registry disable orchestrator --config askcfg --control-log askctl/control.jsonl --as dana@example.com --groups eng
+stdout 'agent orchestrator disabled'
+stdout 'registry NOTE: workflow\(s\) ask are now paused \(they reference orchestrator\)'
+! exec agenthof ask --approve dev/generic-chat --as dana@example.com --groups eng --config askcfg --control-log askctl/control.jsonl --log-dir logs --artifact-dir artifacts 'what is a mutex'
+! stdout '.|\n'
+stderr 'ask r-[0-9a-f]{16} refused: workflow "ask" depends on agent "orchestrator", which is disabled in the registry'
+
+# --- serve: the same disable, over the API --------------------------------
+
+env AGENTHOF_OIDC_ISSUER=$OIDC_ISSUER
+env AGENTHOF_OIDC_CLIENT_ID=agenthof
+env AGENTHOF_TOKEN=$OIDC_TOKEN
+
+exec agenthof apply --config cfg --control-log sctl/control.jsonl --as dana@example.com --groups engineering
+stdout 'registry ok: 2 agents, 2 workflows, 1 roles'
+exec agenthof serve --addr 127.0.0.1:0 --addr-file addr.txt --log-dir slogs --artifact-dir sarts --control-log sctl/control.jsonl &
+waitaddr addr.txt
+
+exec agenthof registry disable orch --config cfg --control-log sctl/control.jsonl --as dana@example.com --groups engineering
+stdout 'registry NOTE: workflow\(s\) main are now paused \(they reference orch\)'
+
+# the server refuses the paused workflow synchronously and still runs the other
+! exec agenthof run admin main --input hi --server $SERVER
+stdout 'run r-[0-9a-f]{16} refused: workflow "main" depends on agent "orch", which is disabled in the registry'
+exec agenthof run admin other --input hi --server $SERVER
+stdout 'run r-[0-9a-f]{16} finished: succeeded'
+
+# an apply over the server re-enables orch and warns; nothing is paused after
+installedhash sctl/control.jsonl
+env HFLIP=$HASH
+exec agenthof apply --config cfg --server $SERVER --if-installed $HFLIP
+stdout 'registry ok'
+stdout 'apply WARNING: this apply overwrote the installed enabled-state of 1 agent'
+stdout '- orch: was disabled, now enabled'
+! stdout 'apply NOTE'
+exec agenthof run admin main --input hi --server $SERVER
+stdout 'run r-[0-9a-f]{16} finished: succeeded'
+
+-- askcfg/gateway.yaml --
+models:
+  fast:
+    endpoint: http://localhost:4000
+    model: fast
+spawn:
+  max_depth: 2
+  max_parallel: 2
+  max_total_spawns: 4
+spawn_supervisor: unix:///nonexistent/agenthof-spawn/refspawn.sock
+-- askcfg/agents/orchestrator.yaml --
+name: orchestrator
+model: fast
+instruction: route
+output: text
+endpoint: http://127.0.0.1:8080/
+may_spawn:
+  - {role: dev, workflow: generic-chat}
+-- askcfg/agents/chat.yaml --
+name: chat
+description: a general chat agent
+model: fast
+instruction: answer
+output: text
+grounding: generated
+endpoint: http://127.0.0.1:8080/
+-- askcfg/workflows/ask.yaml --
+name: ask
+steps:
+  - name: s
+    agent: orchestrator
+-- askcfg/workflows/generic-chat.yaml --
+name: generic-chat
+description: answers general questions
+steps:
+  - name: s
+    agent: chat
+-- askcfg/roles/orchestrator.yaml --
+name: orchestrator
+workflows: [ask]
+allowed_groups: [eng]
+-- askcfg/roles/dev.yaml --
+name: dev
+workflows: [generic-chat]
+allowed_groups: ["*"]
+-- askcfg/roles/admin.yaml --
+name: admin
+description: applies configuration and flips the kill switch
+allowed_groups: [eng]
+control: [apply, enable, disable]
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/agents/helper.yaml --
+name: helper
+model: fast
+instruction: help
+output: out
+execution: fronted
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/workflows/other.yaml --
+name: other
+steps:
+  - {name: s, agent: helper}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main, other]
+allowed_groups: [engineering]
+control: [apply, disable]

@@ -572,7 +572,7 @@ func renderKillSwitchWarning(out io.Writer, changes []enabledChange) {
 	for _, c := range changes {
 		_, _ = fmt.Fprintf(out, "  - %s: was %s, now %s\n", c.Agent, enabledWord(c.WasEnabled), enabledWord(c.NowEnabled))
 	}
-	_, _ = fmt.Fprintln(out, "This is how a `registry disable|enable` (kill-switch) flip gets overwritten — the flip writes the installed snapshot, which the source does not record — but a declared `enabled:` change in the source produces the same result. If a flip was overwritten, re-run `registry disable|enable <agent>` to re-apply it; to make a disable stick across applies, disable the agent in the source AND remove or repoint the workflow(s) that reference it (an agent a workflow uses cannot be disabled in the source alone), then apply.")
+	_, _ = fmt.Fprintln(out, "This is how a `registry disable|enable` (kill-switch) flip gets overwritten — the flip writes the installed snapshot, which the source does not record — but a declared `enabled:` change in the source produces the same result. If a flip was overwritten, re-run `registry disable|enable <agent>` to re-apply it; to make a disable stick across applies, declare `enabled: false` on the agent in the source and apply: that is accepted, and only the workflow(s) that reference the agent are paused.")
 }
 
 func enabledWord(b bool) string {
