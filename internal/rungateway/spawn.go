@@ -32,7 +32,8 @@ const (
 // body. Reason is Agenthof's own text for a refused child; the door caps it
 // before recording. Provisioned reports whether a compartment set was
 // consumed for this child: it is what max_total_spawns counts. A child
-// refused before provisioning (the pre-run gate), a provision that failed,
+// refused before provisioning (the pre-run gate, or a child workflow paused
+// by a disabled step agent), a provision that failed,
 // or an internal failure before provisioning gives its slot back; a
 // provisioned child counts whatever happened next, even a registry refusal.
 // ChildConfiner and ChildConfinerOpts are the isolation tier the child's

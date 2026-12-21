@@ -14,7 +14,6 @@ import (
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
 	"github.com/agenthof/agenthof/internal/origin"
-	"github.com/agenthof/agenthof/internal/registry"
 )
 
 // reasonInstalledInvalid is the machine reason for a refusal because the
@@ -126,13 +125,17 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 		return *early
 	}
 
-	o := proposeEditTolerating(req, snap.work, snap.inst, func(sf string) ([]byte, error) {
+	// The disclose validator MUST be configFindings — registry.Build plus the
+	// no-apply floor, the same finding set apply's step 8 commits with. Keep
+	// the two equal so disclose and commit judge an edit identically; a nil
+	// validator panics.
+	o := proposeEditValidating(req, snap.work, snap.inst, func(sf string) ([]byte, error) {
 		b, ok := snap.files[sf]
 		if !ok {
 			return nil, errors.New("the agent file is not in the installed configuration")
 		}
 		return b, nil
-	}, baselineTolerance(snap.work))
+	}, configFindings)
 	switch o.kind {
 	case outcomeRefusal:
 		return c.refuseReason(o.reason)
@@ -191,26 +194,15 @@ func (h *configHost) Grant(inv identity.Invoker, verb string, wire apiclient.Gra
 		grantBeforeApply()
 	}
 	out := h.runApply(applyRequest{
-		ControlLog:       h.controlLog,
-		Invoker:          inv,
-		Source:           bundleSource(files),
-		Precondition:     &applyPrecondition{ExpectInstalled: snap.hash},
-		AllowBootstrap:   false,
-		Origin:           via,
-		TolerateBaseline: true,
-		Companion:        &ev,
+		ControlLog:     h.controlLog,
+		Invoker:        inv,
+		Source:         bundleSource(files),
+		Precondition:   &applyPrecondition{ExpectInstalled: snap.hash},
+		AllowBootstrap: false,
+		Origin:         via,
+		Companion:      &ev,
 	})
 	return grantApplyResult(out, res.Change)
-}
-
-// baselineTolerance is the disclose-time twin of applyRequest.TolerateBaseline:
-// it drops the candidate findings the installed configuration (base) already
-// carries and the allow-list tolerates, via the one shared filter.
-func baselineTolerance(base config.Config) func(config.Config) []registry.ValidationError {
-	baseErrs := configFindings(base)
-	return func(cand config.Config) []registry.ValidationError {
-		return filterIntroduced(configFindings(cand), baseErrs)
-	}
 }
 
 // grantSnapshot is the one installed read every later step uses.

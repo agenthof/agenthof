@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -2716,5 +2717,209 @@ func TestAnnounceAnswerOnlyForAnsweredRun(t *testing.T) {
 				t.Fatalf("Answered calls = %v, want %v", tc.pause.answered, want)
 			}
 		})
+	}
+}
+
+// askDisableFiles is an installable configuration whose ask workflow's own
+// step names "front", NOT the orchestrator agent: disabling the orchestrator
+// therefore pauses no step of the ask workflow, so only the orchestrator-
+// specific check can refuse it.
+var askDisableFiles = map[string]string{
+	"gateway.yaml":                "models:\n  fast:\n    endpoint: http://localhost:4000\n    model: fast\nspawn:\n  max_depth: 2\n  max_parallel: 2\n  max_total_spawns: 4\nspawn_supervisor: unix:///nonexistent/agenthof-spawn/refspawn.sock\n",
+	"agents/orchestrator.yaml":    "name: orchestrator\nmodel: fast\ninstruction: route\noutput: text\nendpoint: http://127.0.0.1:8080/\nmay_spawn:\n  - {role: router-chat, workflow: router-chat}\n  - {role: dev, workflow: generic-chat}\n",
+	"agents/front.yaml":           "name: front\nmodel: fast\ninstruction: front\noutput: text\nendpoint: http://127.0.0.1:8080/\n",
+	"agents/router.yaml":          "name: router\nmodel: fast\ninstruction: classify\noutput: text\nendpoint: http://127.0.0.1:8080/\n",
+	"agents/chat.yaml":            "name: chat\ndescription: a general chat agent\nmodel: fast\ninstruction: answer\noutput: text\ngrounding: generated\nendpoint: http://127.0.0.1:8080/\n",
+	"workflows/ask.yaml":          "name: ask\nsteps:\n  - name: s\n    agent: front\n",
+	"workflows/router-chat.yaml":  "name: router-chat\ndescription: classifies a request\nsteps:\n  - name: s\n    agent: router\n",
+	"workflows/generic-chat.yaml": "name: generic-chat\ndescription: answers general questions\nsteps:\n  - name: s\n    agent: chat\n",
+	"roles/orchestrator.yaml":     "name: orchestrator\nworkflows: [ask]\nallowed_groups: [eng]\n",
+	"roles/router-chat.yaml":      "name: router-chat\nworkflows: [router-chat]\nallowed_groups: [\"*\"]\n",
+	"roles/dev.yaml":              "name: dev\nworkflows: [generic-chat]\nallowed_groups: [\"*\"]\n",
+	"roles/admin.yaml":            "name: admin\ndescription: applies configuration\nallowed_groups: [eng]\ncontrol: [apply, enable, disable]\n",
+}
+
+func TestAsk_DisabledOrchestrator_Native(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := t.TempDir()
+	for name, body := range askDisableFiles {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "eng"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	if code := cmdRegistry([]string{"disable", "orchestrator", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "eng"}, &out); code != 0 {
+		t.Fatalf("disable: %d\n%s", code, out.String())
+	}
+	logs := t.TempDir()
+	var stderr bytes.Buffer
+	code := cmdAsk([]string{"--approve", "dev/generic-chat", "--as", "dana@example.com", "--groups", "eng", "--config", root, "--control-log", ctl, "--log-dir", logs, "--artifact-dir", t.TempDir(), "what is a mutex"}, io.Discard, &stderr)
+	want := engine.DisabledAgentReason(askWorkflow, orchestratorAgent)
+	m := regexp.MustCompile(`ask (r-[0-9a-f]{16}) refused: `).FindStringSubmatch(stderr.String())
+	if code != 1 || m == nil || !strings.Contains(stderr.String(), want) {
+		t.Fatalf("a disabled orchestrator must be a recorded refusal: code=%d\n%s", code, stderr.String())
+	}
+	ev, _, err := engine.ReadLog(logs, m[1])
+	if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Reason != want {
+		t.Fatalf("ledger: %+v %v", ev, err)
+	}
+}
+
+func TestAsk_DisabledOrchestrator_Serve(t *testing.T) {
+	cfg := askCfg()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == orchestratorAgent {
+			f := false
+			cfg.Agents[i].Enabled = &f
+		}
+	}
+	// The ask workflow's own step names a different, enabled agent.
+	cfg.Workflows[0].Steps[0].Agent = "chat"
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
+	inv := identity.Static("dana@example.com")
+	// A plain run of the ask workflow never executes the orchestrator: the
+	// shared gate admits it.
+	if reason, ok := p.Admit(orchestratorRole, askWorkflow, inv); !ok {
+		t.Fatalf("a plain run must not be refused by the orchestrator check: %q", reason)
+	}
+	// The ask door's own synchronous gate refuses it.
+	reason, ok := p.AdmitAsk(inv)
+	if ok || reason != engine.DisabledAgentReason(askWorkflow, orchestratorAgent) {
+		t.Fatalf("the ask gate must refuse a disabled orchestrator: %q %v", reason, ok)
+	}
+}
+
+func TestAsk_PausedPick_RefusedBeforeConsent(t *testing.T) {
+	cfg := askCfg()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "chat" {
+			f := false
+			cfg.Agents[i].Enabled = &f
+			cfg.Agents[i].Grounding = "generated" // would normally need confirmation
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	store, err := artifact.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &answerSpawner{store: store, answer: "x"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	orch, _ := reg.Agent(orchestratorAgent)
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
+	menu := projectMenu(orch, reg)
+	var events []engine.Event
+	var out, msg strings.Builder
+	status, reason, code := dispatchPick(context.Background(), pickRun{
+		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
+		reg:   reg, menu: menu, admitted: menu, prompt: "hello", store: store,
+		appendEvent: func(e engine.Event) { events = append(events, e) }, interactive: true,
+		in: strings.NewReader("y\n"), out: &out, msg: &msg, runID: "r-orch", logger: logger,
+	}, "dev", "generic-chat", true)
+	want := engine.DisabledAgentReason("generic-chat", "chat")
+	if status != "failed" || reason != want || code == 0 {
+		t.Fatalf("a paused pick must finish failed with the disabled reason: %q %q %d", status, reason, code)
+	}
+	for _, e := range events {
+		if e.Type == "approval_requested" || e.Type == "approval_resolved" {
+			t.Fatalf("no consent may be requested for a pick that cannot run: %+v", e)
+		}
+	}
+	if sp.role != "" || strings.Contains(msg.String(), "[y/N]") {
+		t.Fatalf("nothing may be asked or spawned: role=%q msg=%q", sp.role, msg.String())
+	}
+}
+
+// An invoker outside the orchestrator role's groups gets the authorization
+// refusal, never the kill-switch state of the orchestrator.
+func TestAsk_DisabledOrchestrator_UnadmittedGetsAuthReason(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := t.TempDir()
+	for name, body := range askDisableFiles {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "eng"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	if code := cmdRegistry([]string{"disable", "orchestrator", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "eng"}, &out); code != 0 {
+		t.Fatalf("disable: %d\n%s", code, out.String())
+	}
+	logs := t.TempDir()
+	var stderr bytes.Buffer
+	code := cmdAsk([]string{"--approve", "dev/generic-chat", "--as", "mallory", "--groups", "other", "--config", root, "--control-log", ctl, "--log-dir", logs, "--artifact-dir", t.TempDir(), "what is a mutex"}, io.Discard, &stderr)
+	m := regexp.MustCompile(`ask (r-[0-9a-f]{16}) refused: `).FindStringSubmatch(stderr.String())
+	if code != 1 || m == nil || !strings.Contains(stderr.String(), "requires membership") || strings.Contains(stderr.String(), "disabled") {
+		t.Fatalf("an unadmitted caller must get the authorization reason: code=%d\n%s", code, stderr.String())
+	}
+	ev, _, err := engine.ReadLog(logs, m[1])
+	if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || !strings.Contains(ev[0].Reason, "requires membership") {
+		t.Fatalf("ledger: %+v %v", ev, err)
+	}
+}
+
+// A pick the invoker is not admitted to finishes failed with the
+// authorization reason, before any consent is requested.
+func TestAsk_UnadmittedPick_RefusedBeforeConsent(t *testing.T) {
+	cfg := askCfg()
+	for i := range cfg.Roles {
+		if cfg.Roles[i].Name == "dev" {
+			cfg.Roles[i].AllowedGroups = []string{"nobody"}
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	store, err := artifact.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &answerSpawner{store: store, answer: "x"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	orch, _ := reg.Agent(orchestratorAgent)
+	gw := rungateway.New(cfg.Gateway, ".", nil, logger, "").WithSpawner(sp)
+	menu := projectMenu(orch, reg)
+	var events []engine.Event
+	var out, msg strings.Builder
+	status, reason, code := dispatchPick(context.Background(), pickRun{
+		spawn: askSpawn(gw, engine.Binding{RunID: "r-orch"}, orch, func(engine.Event) {}),
+		reg:   reg, menu: menu, admitted: menu, prompt: "hello", store: store,
+		invoker:     identity.Static("mallory"),
+		appendEvent: func(e engine.Event) { events = append(events, e) }, interactive: true,
+		in: strings.NewReader("y\n"), out: &out, msg: &msg, runID: "r-orch", logger: logger,
+	}, "dev", "generic-chat", true)
+	if status != "failed" || code == 0 || !strings.Contains(reason, "requires membership") {
+		t.Fatalf("an unadmitted pick must finish failed with the authorization reason: %q %q %d", status, reason, code)
+	}
+	for _, e := range events {
+		if e.Type == "approval_requested" {
+			t.Fatalf("no consent may be requested: %+v", e)
+		}
+	}
+	if sp.role != "" {
+		t.Fatal("nothing may be spawned")
 	}
 }

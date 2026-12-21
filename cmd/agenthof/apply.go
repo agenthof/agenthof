@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/agenthof/agenthof/internal/authz"
 	"github.com/agenthof/agenthof/internal/config"
@@ -128,11 +129,6 @@ type applyRequest struct {
 	AllowBootstrap bool
 	// Origin is nil on the CLI; via:"api" from the server.
 	Origin *origin.Origin
-	// TolerateBaseline (door-only, default off) rejects the candidate only on
-	// validation findings the edit INTRODUCES: findings already present in the
-	// installed configuration (a kill-switch disabled-agent-ref) are tolerated.
-	// With nothing installed there is no baseline and the apply is unchanged.
-	TolerateBaseline bool
 	// Companion (door-only, default nil) is one extra event — a grant/revoke
 	// record — appended inside the writer lock after the install event, so no
 	// other install can land between them (unlocked refusal records may
@@ -189,6 +185,19 @@ type applyOutcome struct {
 	// non-installed outcome. The CLI prints the loud warning; the server
 	// surfaces it on the wire and logs it.
 	KillSwitchReverts []enabledChange
+	// PausedWorkflows: after a successful install, the workflows whose steps
+	// reference a disabled agent — installed and valid, but paused at admission
+	// until the agent is enabled. Set on every installed-class outcome (a
+	// bootstrap included), empty otherwise. The CLI prints the advisory; the
+	// server surfaces it on the wire and logs it.
+	PausedWorkflows []pausedWorkflow
+}
+
+// pausedWorkflow is one workflow left paused because one or more of its steps
+// reference a disabled agent.
+type pausedWorkflow struct {
+	Workflow       string
+	DisabledAgents []string
 }
 
 // enabledChange is one agent whose enabled bit the installed snapshot and the
@@ -366,9 +375,6 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 
 	// 8. Build + the no-apply floor.
 	valErrs := configFindings(cfg)
-	if req.TolerateBaseline && installed && len(valErrs) > 0 {
-		valErrs = introducedFindings(valErrs, store, currentHash)
-	}
 	for _, e := range valErrs {
 		_, _ = fmt.Fprintln(out, e.Error())
 		a.res.Errors = append(a.res.Errors, e)
@@ -429,6 +435,18 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 		}
 	}
 
+	// 10c. The paused-workflows advisory: the source is installed and valid, but
+	// any workflow whose step references a disabled agent is paused at admission
+	// until that agent is enabled. Computed from the source just installed, so it
+	// covers a bootstrap too (a bootstrap has no kill-switch baseline but can
+	// still carry a disabled reference). Never fatal: it is an advisory about a
+	// valid install. The server reads PausedWorkflows off the outcome (out is
+	// io.Discard there); the CLI prints these lines.
+	if paused := pausedWorkflows(cfg); len(paused) > 0 {
+		a.res.PausedWorkflows = paused
+		renderPausedWorkflows(out, paused)
+	}
+
 	// 11. Test-only crash hook (the apply twin of cmdRegistryFlip's): the
 	// process dies after the snapshot is installed and the pointer flipped
 	// but before the success append — the documented residual window,
@@ -464,16 +482,6 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	return a.sign()
 }
 
-// findingKey identifies a validation finding by code, entity and message —
-// not file, so a finding that merely moved files is still the same finding.
-func findingKey(e registry.ValidationError) [3]string { return [3]string{e.Code, e.Entity, e.Msg} }
-
-// tolerableCodes is the allow-list of baseline findings an edit may inherit:
-// only the kill switch's disabled-agent-ref. Every other finding — each
-// compliance floor and anything added later — is never tolerated, even when
-// the baseline carries it, so a floor can never be waived by omission.
-var tolerableCodes = map[string]bool{"disabled-agent-ref": true}
-
 // configFindings is the one validation an installed configuration must pass:
 // the registry's own checks plus the no-apply floor. apply and the grant
 // door's disclose both call it, so they cannot disagree about what a
@@ -483,32 +491,37 @@ func configFindings(cfg config.Config) []registry.ValidationError {
 	return append(errs, applyFloorErrors(cfg)...)
 }
 
-// introducedFindings returns the candidate findings absent from the installed
-// baseline's own findings (same Build + apply-floor validation). A baseline
-// that cannot be loaded tolerates nothing.
-func introducedFindings(candidate []registry.ValidationError, store, installedHash string) []registry.ValidationError {
-	base, loadErrs := config.LoadDir(config.SnapshotDir(store, installedHash))
-	if len(loadErrs) > 0 {
-		return candidate
-	}
-	return filterIntroduced(candidate, configFindings(base))
-}
-
-// filterIntroduced returns the candidate findings that are not an
-// allow-listed finding already present in the baseline: the one tolerance rule
-// shared by apply and the grant door's disclose.
-func filterIntroduced(candidate, baseErrs []registry.ValidationError) []registry.ValidationError {
-	known := map[[3]string]bool{}
-	for _, e := range baseErrs {
-		known[findingKey(e)] = true
-	}
-	var out []registry.ValidationError
-	for _, e := range candidate {
-		if !known[findingKey(e)] || !tolerableCodes[e.Code] {
-			out = append(out, e)
+// pausedWorkflows returns, in config order, every workflow whose steps
+// reference a disabled agent — the workflows a valid install leaves paused at
+// admission. A workflow with no disabled reference contributes nothing.
+func pausedWorkflows(cfg config.Config) []pausedWorkflow {
+	var out []pausedWorkflow
+	for _, wf := range cfg.Workflows {
+		if disabled := config.WorkflowDisabledAgents(cfg, wf.Name); len(disabled) > 0 {
+			out = append(out, pausedWorkflow{Workflow: wf.Name, DisabledAgents: disabled})
 		}
 	}
 	return out
+}
+
+// renderPausedWorkflows prints the advisory for an install whose workflows
+// reference a disabled agent: the config installed and is valid, but those
+// workflows are paused until the named agent is enabled. applyConfig calls it
+// natively; printApplyResult renders the same lines from the wire field, so the
+// two paths are byte-identical.
+func renderPausedWorkflows(out io.Writer, paused []pausedWorkflow) {
+	subject, isAre, reference := "workflows", "are", "they reference"
+	if len(paused) == 1 {
+		subject, isAre, reference = "workflow", "is", "it references"
+	}
+	_, _ = fmt.Fprintf(out, "apply NOTE: installed, but %d %s %s paused because %s a disabled agent:\n", len(paused), subject, isAre, reference)
+	for _, p := range paused {
+		_, _ = fmt.Fprintf(out, "  - %s: references disabled agent(s) %s\n", p.Workflow, strings.Join(p.DisabledAgents, ", "))
+	}
+	// Two ways to unpause: enable the agent in the source config (the next apply
+	// reinstates it), or flip it with `registry enable` — a source that still
+	// declares enabled: false is reverted by the next apply (which warns).
+	_, _ = fmt.Fprintln(out, "Enable the named agent(s) — in the source config, or with `registry enable <agent>` — to resume.")
 }
 
 // msgKillSwitchCompareFailed is printed, after an install, when the snapshot
@@ -559,7 +572,7 @@ func renderKillSwitchWarning(out io.Writer, changes []enabledChange) {
 	for _, c := range changes {
 		_, _ = fmt.Fprintf(out, "  - %s: was %s, now %s\n", c.Agent, enabledWord(c.WasEnabled), enabledWord(c.NowEnabled))
 	}
-	_, _ = fmt.Fprintln(out, "This is how a `registry disable|enable` (kill-switch) flip gets overwritten — the flip writes the installed snapshot, which the source does not record — but a declared `enabled:` change in the source produces the same result. If a flip was overwritten, re-run `registry disable|enable <agent>` to re-apply it; to make a disable stick across applies, disable the agent in the source AND remove or repoint the workflow(s) that reference it (an agent a workflow uses cannot be disabled in the source alone), then apply.")
+	_, _ = fmt.Fprintln(out, "This is how a `registry disable|enable` (kill-switch) flip gets overwritten — the flip writes the installed snapshot, which the source does not record — but a declared `enabled:` change in the source produces the same result. If a flip was overwritten, re-run `registry disable|enable <agent>` to re-apply it; to make a disable stick across applies, declare `enabled: false` on the agent in the source and apply: that is accepted, and only the workflow(s) that reference the agent are paused.")
 }
 
 func enabledWord(b bool) string {

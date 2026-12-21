@@ -42,7 +42,8 @@ const reasonArtifactNotConsented = "spawn artifact not consented"
 
 // reasonChildRefusedByPolicy is the fixed reason the parent's spawn event and
 // the door's answer carry when the engine refuses the child at its registry
-// gate (RBAC, role/workflow ownership, an unknown role). It classifies the
+// gate (RBAC, role/workflow ownership, an unknown role, or a workflow paused
+// because a step agent is disabled). It classifies the
 // refusal — policy, so retrying with the same binding will not help — without
 // disclosing the role's required groups to the spawning agent, which is
 // untrusted and cannot act on that detail anyway. The FULL engine reason is
@@ -219,8 +220,9 @@ func preRunRefusal(cfg config.Config, reg *registry.Registry, workflow string, i
 // process, under the parent's invoker (unchanged — a child never gains
 // authority the human lacks), linked to the parent's binding, and served
 // in compartments of its own. Order matters: the pre-run gate first (an
-// on-behalf-of refusal provisions nothing), then the supervisor, then the
-// engine. Any failure to provision is a recorded refusal with a fixed
+// on-behalf-of refusal provisions nothing), then the paused-workflow check
+// (a disabled step agent provisions nothing either), then the supervisor,
+// then the engine. Any failure to provision is a recorded refusal with a fixed
 // reason and Provisioned false, so the door gives the max_total_spawns
 // slot back; a provisioned child counts whatever happens next. Closing the
 // lease is the teardown: the supervisor removes the set when the child is
@@ -253,6 +255,18 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 		// its own recorded reason — before it ever builds a gateway. Null the
 		// factory anyway so this path cannot run a child on the ROOT gateway
 		// (unreachable today; impossible rather than merely unreachable).
+		opts := d.options(&parent)
+		opts.NewGateway = nil
+		return d.runChild(ctx, childRole, childWorkflow, input, parent, d.executor(), opts, false, "", nil, nil)
+	}
+	if len(d.reg.WorkflowDisabledAgents(childWorkflow)) > 0 {
+		// A step of this workflow names a disabled agent: it is paused, so
+		// provision nothing. Route to the engine exactly as an unknown
+		// workflow does — its Admit refuses in order (authz before the paused
+		// check, so a locked role never learns the workflow is paused) and
+		// records the full reason in the child's own ledger; runChild masks
+		// the wire reason to reasonChildRefusedByPolicy. Null the factory so
+		// no child can run on the ROOT gateway.
 		opts := d.options(&parent)
 		opts.NewGateway = nil
 		return d.runChild(ctx, childRole, childWorkflow, input, parent, d.executor(), opts, false, "", nil, nil)

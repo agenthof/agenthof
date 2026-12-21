@@ -716,11 +716,11 @@ installing is a separate `apply` (the native flow above).
   an edit that would not validate, one a YAML anchor would spread) print and
   are not recorded, as natively.
 - **A disabled agent does not block an edit.** While the kill switch holds an
-  agent disabled, the installed configuration carries a finding that a
-  workflow still references it. An edit over `serve` is judged on what it
-  introduces: that one inherited finding is tolerated, the agent stays
-  disabled, and every other validation finding (each compliance floor
-  included) still refuses the edit.
+  agent disabled, a workflow that still references it is simply paused — a
+  disabled-but-referenced agent is a valid installed state. An edit over
+  `serve` is accepted on that footing, the agent stays disabled, and every
+  validation finding (each compliance floor included) still refuses the
+  edit.
 - **Exit codes.** `0` for a disclosure, a no-op, or an installed change; `1`
   for a refusal, a failed precondition, or a rejected token; `2` for a usage
   error (a commit needs both `--accept` and `--if-installed`); `13` when the

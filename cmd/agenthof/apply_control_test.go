@@ -51,31 +51,22 @@ func TestApplyRecordsSuccessEvent(t *testing.T) {
 }
 
 // TestApplyRecordsRejectedEventWithConfigHash covers apply's validation
-// failure branch: a config that fails registry.Build validation (a role
-// naming a workflow that references a disabled agent, reusing
-// TestApplyOKAndFailure's fixture) is still recorded — outcome
+// failure branch: a config that fails registry.Build validation (a workflow
+// step naming an agent that does not exist) is still recorded — outcome
 // "rejected", reason validation_failed — and config_hash is the hash of
 // the REJECTED bytes.
 func TestApplyRecordsRejectedEventWithConfigHash(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
-	// Disable coder directly (not via cmdRegistry, to keep this test's
-	// control log free of an extra disable event) so fix-bug's step
-	// references a disabled dependency and registry.Build rejects it.
-	coderPath := filepath.Join(root, "agents", "coder.yaml")
-	data, err := os.ReadFile(coderPath)
-	if err != nil {
-		t.Fatalf("read coder.yaml: %v", err)
-	}
-	if err := os.WriteFile(coderPath, append(data, []byte("enabled: false\n")...), 0o644); err != nil {
-		t.Fatalf("disable coder: %v", err)
-	}
+	// Point a workflow step at an agent that does not exist so registry.Build
+	// rejects the configuration (a dangling reference is still fatal).
+	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	controlLog := filepath.Join(t.TempDir(), "control.jsonl")
 
 	var out bytes.Buffer
 	code := cmdApply([]string{"--config", root, "--control-log", controlLog, "--groups", "platform-eng"}, &out)
 	if code != 1 {
-		t.Fatalf("apply must fail with a disabled dependency: exit %d\n%s", code, out.String())
+		t.Fatalf("apply must fail with a dangling reference: exit %d\n%s", code, out.String())
 	}
 	if !strings.Contains(out.String(), "control head: seq=1 sha256=") {
 		t.Fatalf("missing control head line: %s", out.String())

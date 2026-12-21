@@ -1071,16 +1071,25 @@ type grantOutcome struct {
 // nothing and never exits. Everything after the mutation (direction, consent
 // digest, validation candidate) derives from the bytes the node serializes to.
 func proposeEdit(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error)) grantOutcome {
-	return proposeEditTolerating(req, workCfg, instCfg, readAgentFile, nil)
+	return proposeEditValidating(req, workCfg, instCfg, readAgentFile, buildFindings)
 }
 
-// proposeEditTolerating is proposeEdit with an optional validator that returns
-// the findings which should refuse the candidate: the serve door passes one
-// that drops the findings the installed baseline already carries (a kill-switch
-// disabled-agent-ref), so an edit made during an incident is judged on what it
-// introduces. nil is the native behaviour: registry.Build alone, every finding
-// refuses.
-func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), validate func(config.Config) []registry.ValidationError) grantOutcome {
+// buildFindings is the native grant/revoke validator: registry.Build alone, the
+// finding set a local edit is judged on. The serve door uses configFindings
+// instead (Build plus the no-apply floor), the same set apply's step 8 runs.
+func buildFindings(cfg config.Config) []registry.ValidationError {
+	_, errs := registry.Build(cfg)
+	return errs
+}
+
+// proposeEditValidating is proposeEdit with a REQUIRED validator that returns
+// the findings which refuse the candidate. Both callers pass one explicitly, so
+// a weaker validator can never be selected by omission: the native path passes
+// buildFindings (registry.Build alone) and the serve disclose passes
+// configFindings (Build plus the no-apply floor), the same set apply itself
+// runs, so a disclose and its commit cannot disagree about a configuration's
+// findings.
+func proposeEditValidating(req grantRequest, workCfg, instCfg config.Config, readAgentFile func(sourceFile string) ([]byte, error), validate func(config.Config) []registry.ValidationError) grantOutcome {
 	refuse := func(r grantReason) grantOutcome { return grantOutcome{kind: outcomeRefusal, reason: r} }
 	verb, agent := req.verb, req.agent
 	// Fail closed: only the two known verbs have a direction; any other value
@@ -1223,12 +1232,7 @@ func proposeEditTolerating(req grantRequest, workCfg, instCfg config.Config, rea
 	cand := workCfg
 	cand.Agents = append([]config.AgentDef(nil), workCfg.Agents...)
 	cand.Agents[idx] = out.def
-	var verrs []registry.ValidationError
-	if validate != nil {
-		verrs = validate(cand)
-	} else {
-		_, verrs = registry.Build(cand)
-	}
+	verrs := validate(cand)
 	if len(verrs) > 0 {
 		errs := make([]string, len(verrs))
 		for i, e := range verrs {

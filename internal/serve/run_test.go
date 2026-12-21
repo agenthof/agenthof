@@ -1114,3 +1114,23 @@ func TestGetAnswerStoreErrors(t *testing.T) {
 		t.Fatalf("a GET must not recreate the store directory (%d entries before)", len(entries))
 	}
 }
+
+// The ask-only gate after Admit refuses synchronously, like Admit: 403, a
+// recorded run_refused, nothing run.
+func TestPostAskAskGateRefusedSynchronously(t *testing.T) {
+	reason := "workflow ask depends on agent orchestrator, which is disabled"
+	host := &fakeHost{askAdmitReason: reason}
+	ts := newTestServer(t, host, fakeAuth{}, 1)
+	resp, body := ts.do(t, http.MethodPost, "/v1/ask", goodToken, map[string]string{"prompt": "hi"})
+	acc := decode[apiclient.RunAccepted](t, body)
+	if resp.StatusCode != http.StatusForbidden || acc.Status != apiclient.StatusRefused || acc.Reason != reason {
+		t.Fatalf("%d %+v", resp.StatusCode, acc)
+	}
+	events, _, err := engine.ReadLog(ts.logDir, acc.RunID)
+	if err != nil || len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != reason {
+		t.Fatalf("events=%+v err=%v", events, err)
+	}
+	if host.askCalls.Load() != 0 {
+		t.Fatal("a refused ask must not run")
+	}
+}

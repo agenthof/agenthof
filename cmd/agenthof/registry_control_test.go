@@ -497,9 +497,11 @@ func TestRegistryFlipNotAuthorizedPrecedesAgentLookup(t *testing.T) {
 	}
 }
 
-// TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation: with coder
-// disabled, registry.Build would reject the config (disabled-agent-ref); the
-// kill switch authorizes against LoadDir's roles, so re-enabling still works.
+// TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation: the kill switch
+// authorizes against LoadDir's roles without running registry validation. With
+// a still-fatal finding in the directory (a step naming an agent that does not
+// exist), a plain apply rejects it, yet enable/disable still flip the bit —
+// proving the flip path does not Build.
 func TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
@@ -508,13 +510,19 @@ func TestRegistryEnableAfterDisableIsAuthorizedWithoutValidation(t *testing.T) {
 	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 0 {
 		t.Fatalf("disable: %d\n%s", code, out.String())
 	}
+	// A still-fatal finding: a workflow step naming an agent that does not
+	// exist (a dangling reference). A plain apply of the directory rejects it.
+	writeFileIn(t, root, "workflows/bad.yaml", "name: bad\nsteps:\n  - name: s\n    agent: ghost\n")
 	out.Reset()
-	if code := cmdApply([]string{"--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 1 || !strings.Contains(out.String(), "depends on agent") {
-		t.Fatalf("apply must reject the disabled dependency: %d\n%s", code, out.String())
+	if code := cmdApply([]string{"--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 1 || !strings.Contains(out.String(), "does not exist") {
+		t.Fatalf("apply must reject the dangling reference: %d\n%s", code, out.String())
 	}
+	// enable authorizes against LoadDir's roles without Building, so re-enabling
+	// still succeeds even with the dangling reference present and nothing
+	// installed.
 	out.Reset()
 	if code := cmdRegistry([]string{"enable", "coder", "--config", root, "--control-log", controlPath, "--groups", "platform-eng"}, &out); code != 0 {
-		t.Fatalf("enable after disable must succeed: %d\n%s", code, out.String())
+		t.Fatalf("enable after disable must succeed without validation: %d\n%s", code, out.String())
 	}
 }
 
@@ -668,8 +676,8 @@ func runFixBug(t *testing.T, root, ctl string) (int, string) {
 // TestRegistryFlipInstalledReSnapshotsAndRunsFollow: with something
 // installed, disable stages a copy of the installed snapshot, flips the bit
 // on the copy and installs it — the directory is untouched, the event
-// carries the new pointer, runs are refused (disabled-agent-ref, the whole
-// configuration), the audit readers do not false-alarm, enable installs a
+// carries the new pointer, a run of the dependent workflow is refused (it
+// depends on the disabled agent), the audit readers do not false-alarm, enable installs a
 // third snapshot and runs succeed again, and a repeated flip is idempotent.
 func TestRegistryFlipInstalledReSnapshotsAndRunsFollow(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
@@ -710,8 +718,8 @@ func TestRegistryFlipInstalledReSnapshotsAndRunsFollow(t *testing.T) {
 			t.Fatal("the installed snapshot must say disabled")
 		}
 	}
-	if code, out := runFixBug(t, root, ctl); code != 1 || !strings.Contains(out, "disabled in the registry") || !strings.Contains(out, "refused: configuration invalid") {
-		t.Fatalf("a run must be refused configuration invalid: %d\n%s", code, out)
+	if code, out := runFixBug(t, root, ctl); code != 1 || !strings.Contains(out, `refused: workflow "fix-bug" depends on agent "coder", which is disabled in the registry`) {
+		t.Fatalf("the run of the paused workflow must be refused with the disabled reason: %d\n%s", code, out)
 	}
 	var out bytes.Buffer
 	if code := cmdAuditVerify([]string{"control", "--control-log", ctl}, &out); code != 0 || !strings.Contains(out.String(), "matches the last recorded install (disable agent coder)") {

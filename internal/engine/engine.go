@@ -198,6 +198,25 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 		step := wf.Steps[i]
 		agent, _ := reg.Agent(step.Agent)
 		execTier := agent.EffectiveExecution()
+		// Defensive invariant: Admit refuses a workflow with any disabled step
+		// agent before the loop starts, on the same reg, so a disabled agent
+		// cannot reach here through Run. Should one ever arrive, fail the
+		// workflow outright before step_started and before gw.Start (which
+		// mints a token and makes credentialed upstream connects) — never run
+		// it, and never bounce it to a prior step. The terminal pair mirrors
+		// the configuration-error branch below. Because this is before
+		// step_started, a step_failed it emits has no matching step_started;
+		// a step_failed without a preceding step_started is a completeness gap —
+		// acceptable only because this branch is unreachable given Admit.
+		if reason, disabled := disabledStepReason(workflow, agent); disabled {
+			logger.Error("disabled step agent reached the step loop", "step", step.Name, "agent", agent.Name)
+			finishStep(false, Event{Step: step.Name, Agent: agent.Name, Reason: reason, Execution: execTier}, 0)
+			emit(Event{Type: "workflow_finished", Status: "failed", Reason: reason})
+			if logErr != nil {
+				return ledgerFailed()
+			}
+			return failed(nil)
+		}
 		emit(Event{Type: "step_started", Step: step.Name, Agent: agent.Name, Execution: execTier, DeclaredGrounding: declaredGroundingToken(agent.Grounding)})
 		logger.Debug("step started", "step", step.Name, "agent", agent.Name, "execution", execTier)
 

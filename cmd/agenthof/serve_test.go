@@ -128,7 +128,7 @@ func TestResolveRunConfigReadsTheInstalledSnapshot(t *testing.T) {
 	// Verify-on-read: an in-place edit under installed/<hex>/ is a mismatch
 	// against the pointer, refused before the bytes are parsed — so the
 	// edit's own effect (a disabled agent) is never what surfaces. A real
-	// kill-switch flip is what makes disabled-agent-ref reach a run.
+	// kill-switch flip is what makes a disabled agent reach a run.
 	store := installedStore(ctl)
 	coder := filepath.Join(config.SnapshotDir(store, hash), "agents", "coder.yaml")
 	data, err := os.ReadFile(coder)
@@ -268,9 +268,9 @@ func TestResolveRunConfigRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) 
 
 // TestResolveRunConfigPrecedenceAroundTheVouch: load errors come BEFORE the
 // vouch (an in-place edit AND a hand-aimed pointer → the mismatch alone,
-// unverified nil), and validation comes AFTER it (a hand-aimed pointer at a
-// kill-switch re-snapshot that fails Build → not on record, errs nil — Build
-// never ran on an unvouched install).
+// unverified nil), and the vouch comes BEFORE Build (a hand-aimed pointer at a
+// kill-switch re-snapshot → not on record, errs nil — Build never ran on an
+// unvouched install).
 func TestResolveRunConfigPrecedenceAroundTheVouch(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
@@ -278,14 +278,17 @@ func TestResolveRunConfigPrecedenceAroundTheVouch(t *testing.T) {
 	hashA := readPointer(t, ctl)
 	store := installedStore(ctl)
 
-	// A flip against the install: snapshot F (coder disabled) does not Build.
+	// A flip against the install: snapshot F (coder disabled) is vouched (it is
+	// the last recorded install) and now Builds to a usable registry — a
+	// disabled dependency is no longer a Build error; the dependent workflow is
+	// refused later, at the run's admission gate.
 	var out bytes.Buffer
 	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "platform-eng"}, &out); code != 0 {
 		t.Fatalf("flip: %d\n%s", code, out.String())
 	}
 	hashF := readPointer(t, ctl)
-	if _, reg, _, installed, errs, unverified := resolveRunConfig(ctl, "", verifyAndAdvance); reg != nil || !installed || unverified != nil || len(errs) == 0 || !strings.Contains(errs[0].Error(), "disabled") {
-		t.Fatalf("the recorded flip is vouched and then fails Build: reg=%v errs=%v unverified=%v", reg, errs, unverified)
+	if _, reg, h, installed, errs, unverified := resolveRunConfig(ctl, "", verifyAndAdvance); reg == nil || !installed || unverified != nil || len(errs) != 0 || h != hashF {
+		t.Fatalf("the recorded flip is vouched and Builds: reg=%v errs=%v unverified=%v", reg, errs, unverified)
 	}
 	// Re-apply (the directory is unchanged: back to A, seq 3), then hand-aim at F.
 	applyAs(t, root, ctl)

@@ -332,11 +332,12 @@ func TestGrantStrayInInstalledConfigRefusedAtDisclose(t *testing.T) {
 	}
 }
 
-// B1: while an agent is disabled by the kill switch the installed config
-// carries a disabled-agent-ref; an edit over the door is judged on what it
-// introduces, so it is disclosed AND committed, and the agent stays disabled.
-func TestGrantToleratesBaselineDisabledAgentRef(t *testing.T) {
-	h, ctl, _ := grantHost(t, "control: [apply, grant, revoke, disable]", "")
+// While an agent is disabled by the kill switch the installed config
+// references a disabled agent; that is not a validation finding, so an edit
+// over the door is disclosed AND committed, the agent stays disabled, and the
+// host logs the paused-workflow warning so an older client is not left silent.
+func TestGrantWithDisabledAgentRef(t *testing.T) {
+	h, ctl, logs := grantHost(t, "control: [apply, grant, revoke, disable]", "")
 	cfg := t.TempDir()
 	b, err := config.SnapshotBundle(installedStore(ctl), readPointer(t, ctl))
 	if err != nil {
@@ -350,9 +351,18 @@ func TestGrantToleratesBaselineDisabledAgentRef(t *testing.T) {
 		t.Fatalf("disable: %d\n%s", code, out.String())
 	}
 	hs := readPointer(t, ctl)
+	// Non-vacuity: the installed config really does reference the disabled agent,
+	// so the test cannot pass for the wrong reason.
+	inst, _, _, instErrs := config.LoadInstalled(installedStore(ctl))
+	if len(instErrs) > 0 {
+		t.Fatalf("load installed: %v", instErrs)
+	}
+	if got := config.WorkflowDisabledAgents(inst, "main"); len(got) == 0 {
+		t.Fatalf("precondition: workflow main must reference the disabled orch, got %v", got)
+	}
 	d := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), "", "", apiVia())
 	if d.Outcome != apiclient.GrantDisclosure {
-		t.Fatalf("a baseline disabled-agent-ref must not block the disclose: %+v", d)
+		t.Fatalf("a disabled-agent reference must not block the disclose: %+v", d)
 	}
 	res := h.Grant(grantOps, "grant", toolReq("orch", "docs", "read"), d.Digest, hs, apiVia())
 	if res.Outcome != apiclient.GrantInstalled {
@@ -361,6 +371,11 @@ func TestGrantToleratesBaselineDisabledAgentRef(t *testing.T) {
 	got := installedAgentFile(t, ctl, "orch")
 	if !strings.Contains(got, "enabled: false") {
 		t.Fatalf("the agent must stay disabled:\n%s", got)
+	}
+	// The host logs the paused-workflow warning for the committed apply, so an
+	// older client that ignores the wire field is not left silent.
+	if l := logs.String(); !strings.Contains(l, "paused") || !strings.Contains(l, "main") {
+		t.Fatalf("host must log the paused-workflow warning:\n%s", l)
 	}
 }
 
@@ -614,31 +629,23 @@ func TestGrantWireProblemsSpeakWireVocabulary(t *testing.T) {
 }
 
 // The door's disclose judges a candidate with the same findings apply does
-// (Build plus the no-apply floor), and never tolerates a floor finding even
-// when the baseline lacks it too: a floor-lacking baseline is refused at
-// disclose, not disclosed clean and rejected at commit.
-func TestBaselineToleranceRefusesFloorLackingBaseline(t *testing.T) {
+// (Build plus the no-apply floor): configFindings carries the floor, so a
+// floor-lacking candidate is refused at disclose, not disclosed clean and
+// rejected at commit. The validator choice (configFindings, not Build-alone) is pinned
+// at the function level by TestGrantDisclose_StillCatchesApplyFloor; the door
+// itself cannot reach a floor-lacking snapshot, because authorizing apply
+// already requires a role that grants apply to a named group.
+func TestConfigFindingsCarriesApplyFloor(t *testing.T) {
 	noFloor := config.Config{Roles: []config.RoleDef{
 		{Name: "ops", AllowedGroups: []string{"*"}, Workflows: []string{"w"}},
 	}}
-	got := baselineTolerance(noFloor)(noFloor)
 	var floor bool
-	for _, e := range got {
+	for _, e := range configFindings(noFloor) {
 		if e.Code == "no-apply-floor" {
 			floor = true
 		}
 	}
 	if !floor {
-		t.Fatalf("a candidate lacking the apply floor must be refused at disclose, got %v", got)
-	}
-	// The same function apply uses yields the same finding.
-	var viaApply bool
-	for _, e := range configFindings(noFloor) {
-		if e.Code == "no-apply-floor" {
-			viaApply = true
-		}
-	}
-	if !viaApply {
 		t.Fatal("configFindings must carry the floor")
 	}
 }

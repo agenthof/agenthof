@@ -212,7 +212,7 @@ control` is the one exception: it verifies the bytes but does not consult the
 ledger, because the ledger it would consult is the one it exists to repair.
 Third, the roles are **parsed leniently** — roles only, never the full
 validation `apply` runs — so an installed configuration written under older
-rules, or a kill-switch snapshot that references a disabled agent, still
+rules, or an installed snapshot that references a disabled agent, still
 decides who may change it. The control plane reads the snapshot's roles to
 authorize; `run` and `serve` read the whole snapshot to execute — the data
 plane runs the installed configuration too, not the `--config` directory.
@@ -353,9 +353,9 @@ not an error swallowed at the door.
 > naming each agent whose installed enabled-state it overwrote — on the CLI,
 > and over the serve door through the apply answer — so an override surfaces
 > rather than reverting unseen. To make a disable stick, set `enabled: false`
-> in the agent's file and apply it; an agent a workflow references cannot be
-> disabled in the directory alone (remove or repoint the workflow too), so the
-> simplest break-glass undo is to re-run the flip. To see the override's history,
+> in the agent's file and apply it: that is accepted even while a workflow
+> still references the agent, and only the workflows that reference it pause.
+> The break-glass undo is to re-run the flip. To see the override's history,
 > `audit control` shows the flip and the apply that superseded it, each
 > attributed.
 >
@@ -373,11 +373,34 @@ not an error swallowed at the door.
 > puts the flipped snapshot on record with the agent still disabled — see
 > "Recovering an unrecorded install".
 
-The sequence is short. A `disable coder` re-installs the configuration with
-`coder` disabled; a `run` of any workflow is then refused `configuration
-invalid: … workflow "fix-bug" depends on agent "coder", which is disabled in
-the registry`, recorded as a refused run; `audit control` shows who flipped it;
-and `apply` re-asserts the directory (or `enable` flips the bit back).
+The sequence is short, and the switch is per workflow. A `disable coder`
+re-installs the configuration with `coder` disabled and prints a `registry
+NOTE` naming the workflows that now pause — the ones with a step on `coder`.
+A `run` of one of those workflows is refused at admission: `workflow
+"fix-bug" depends on agent "coder", which is disabled in the registry`,
+recorded as a refused run. A workflow that does not reference `coder` still
+runs, and `apply` still succeeds. The same gate holds on every door that
+starts work: `run`, `serve`, `ask` (a disabled orchestrator, or a paused
+pick, is stopped before any consent is asked), and a child run an agent
+spawns — a parent whose own steps are all enabled runs, and a nested spawn of
+a paused workflow is refused mid-run. `audit control` shows who flipped it;
+and `apply` re-asserts the directory (or `enable` flips the bit back), which
+resumes the paused workflows.
+
+The same pause can be declared rather than flipped. A source whose agent
+carries `enabled: false` is accepted by `apply` even though a workflow still
+references that agent; `apply` installs it and prints an `apply NOTE` naming
+each paused workflow and the disabled agent(s) behind it (over `serve`, the
+same lines from the apply answer). When one apply both changes an installed
+enabled-state and leaves workflows paused, both the `apply WARNING` and the
+`apply NOTE` print. Enabling the agent — in the source, or with `registry
+enable` — resumes the workflows.
+
+A mixed-version note: a binary that predates per-workflow pausing still treats
+a disabled-but-referenced agent as an invalid configuration, so reading a
+snapshot that a newer binary applied that way it refuses every run. That is
+fail-closed, not unsafe; upgrade every binary that reads the same installed
+store.
 
 The realistic hazard is not an operator who forgets but a **scheduled or
 pipeline `apply`** — a configuration directory under version control, applied
@@ -388,10 +411,13 @@ the server; but a local pipeline that discards stdout surfaces it nowhere,
 minutes after the responder flipped the switch. Two correct responses: make the disable declared
 (`enabled: false` committed and applied), or pause the pipeline.
 
-Disabling an agent takes every workflow that references it — and, today, every
-other workflow in the configuration — out of service until it is re-enabled or
-applied around: a kill switch that stops everything is fail-closed; the cost is
-availability, not containment.
+Disabling an agent takes only the workflows that reference it out of service,
+until it is re-enabled; every other workflow keeps running. The pause is
+fail-closed at admission — a paused workflow cannot be started by any door —
+and narrow: the cost is the availability of the workflows that use the agent,
+not the whole configuration. A run already in flight when the agent is
+disabled, and the children it spawns, finish under the configuration they
+started with; a flip takes effect on the next run.
 
 ## 4. Record it on the chain
 

@@ -625,9 +625,10 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 
 	// Nothing installed: load --config. It supplies the fallback roles the
 	// invoker is authorized against, the unknown-agent check and SetEnabled
-	// below. Never registry.Build: with the target agent disabled, Build
-	// rejects the config (disabled-agent-ref), which would make a disabled
-	// agent un-re-enableable. The control chain is already known writable,
+	// below. A plain load, never registry.Build: this path flips one bit on
+	// the directory, and a full validation here could only refuse a flip of
+	// an agent in an otherwise-imperfect config (a disabled agent a workflow
+	// references is valid — that workflow is merely paused). The control chain is already known writable,
 	// so a config that fails to load at all is a recordable denial —
 	// outcome "error", reason io_error — never a silent exit and never
 	// conflated with "agent not found", which is reserved for a config that
@@ -707,7 +708,46 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 		return 1
 	}
 	_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
+	if !enabled {
+		printPausedByDisable(out, cfg, target)
+	}
 	return 0
+}
+
+// printPausedByDisable is the kill switch's best-effort notice: it names the
+// workflows the just-committed disable of target paused (those with a step on
+// target), so the operator sees the effect. cfg is the configuration loaded
+// BEFORE the flip, so target is marked disabled on a copy here. It only reads
+// cfg and writes to out: it cannot fail or change the flip's exit code, and it
+// prints nothing when no workflow references target.
+func printPausedByDisable(out io.Writer, cfg config.Config, target string) {
+	post := cfg
+	post.Agents = make([]config.AgentDef, len(cfg.Agents))
+	copy(post.Agents, cfg.Agents)
+	off := false
+	for i := range post.Agents {
+		if post.Agents[i].Name == target {
+			post.Agents[i].Enabled = &off
+		}
+	}
+	var paused []string
+	for _, wf := range post.Workflows {
+		for _, a := range config.WorkflowDisabledAgents(post, wf.Name) {
+			if a == target {
+				paused = append(paused, wf.Name)
+				break
+			}
+		}
+	}
+	if len(paused) == 0 {
+		return
+	}
+	subject, isAre, reference := "workflows", "are", "they reference"
+	if len(paused) == 1 {
+		subject, isAre, reference = "workflow", "is", "it references"
+	}
+	_, _ = fmt.Fprintf(out, "registry NOTE: %s %s %s now paused (%s %s) — `registry enable %s` to resume\n",
+		subject, strings.Join(paused, ", "), isAre, reference, target, target)
 }
 
 // flipInstalled is the kill switch against an installed snapshot (every
@@ -756,7 +796,8 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		}
 	}()
 
-	// Lenient load, never registry.Build (see cmdRegistryFlip), AND never the
+	// Lenient load, never registry.Build (see cmdRegistryFlip: a full
+	// validation adds nothing a flip needs), AND never the
 	// strict admission loader: the kill switch is a break-glass override of an
 	// already-verified snapshot, so a null list element or a second YAML
 	// document — constructs the strict admission rules reject but an older
@@ -837,6 +878,9 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		return 1
 	}
 	_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
+	if !enabled {
+		printPausedByDisable(out, cfg, target)
+	}
 	// The flip is an install the pull's version follows, so it signs as
 	// apply does — after the record, under the writer lock cmdRegistryFlip
 	// holds. A failure leaves the flip installed and recorded; only the
@@ -1094,7 +1138,8 @@ const msgProvisionNotRecorded = "provision ran; event NOT recorded"
 // installed configuration exactly once, through config.InstalledRoles — the
 // lenient roles-only read, never Build, never LoadInstalled — and uses that
 // one result both to authorize the caller and as the roles to mint for: a
-// kill-switch flip (after which the snapshot fails Build) never blocks key
+// kill-switch flip (a snapshot may reference a disabled agent; only the
+// dependent workflows pause) never blocks key
 // rotation, and the roles authorized against are, by identity, the roles
 // minted for. That read verifies the bytes against the pointer and requires
 // the ledger's vouch, under installed.lock shared across the two reads

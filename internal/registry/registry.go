@@ -144,3 +144,16 @@ func SetEnabled(configRoot, agentName string, enabled bool) error {
 	}
 	return fmt.Errorf("agent %q not found in %s", agentName, dir)
 }
+
+// WorkflowDisabledAgents returns the disabled agents among the named
+// workflow's steps, in step order, each once; nil for an unknown workflow.
+func (r *Registry) WorkflowDisabledAgents(workflow string) []string {
+	w, ok := r.workflows[workflow]
+	if !ok {
+		return nil
+	}
+	return config.DisabledStepAgents(w.Steps, func(agent string) bool {
+		a, ok := r.agents[agent]
+		return !ok || a.IsEnabled()
+	})
+}

@@ -290,6 +290,13 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	if reason, admitted := engine.Admit(reg, orchestratorRole, askWorkflow, inv); !admitted {
 		return refuse(reason)
 	}
+	// The orchestrator executes, so the kill switch covers it directly, after
+	// authorization so an unadmitted caller learns nothing about its state: the
+	// ask workflow's own steps may name a different agent, which Admit alone
+	// would not see.
+	if reason, refused := refuseDisabledOrchestrator(orch); refused {
+		return refuse(reason)
+	}
 	if reason, refused := preRunRefusal(cfg, reg, askWorkflow, inv); refused {
 		return refuse(reason)
 	}
@@ -721,6 +728,17 @@ func decideConfirm(reg *registry.Registry, workflow string) confirmDecision {
 	}
 }
 
+// refuseDisabledOrchestrator refuses an ask whose orchestrator agent is
+// disabled. engine.Admit covers the agents named by a workflow's steps; the
+// orchestrator is resolved by name, so it needs its own check on both the
+// native and the served path.
+func refuseDisabledOrchestrator(orch config.AgentDef) (reason string, refused bool) {
+	if orch.IsEnabled() {
+		return "", false
+	}
+	return engine.DisabledAgentReason(askWorkflow, orch.Name), true
+}
+
 // pickRun is everything dispatchPick needs: the spawn path, the offered and
 // admitted menus, the store the answer is read from, and the streams. The
 // answer goes to out alone; every other message goes to msg, so piping the
@@ -759,7 +777,8 @@ type servedLeaf struct {
 // dispatchPick acts on the classifier's pick: it must be one of the offered
 // menu entries; a pick that is ungrounded, holds a read-write tool grant,
 // declares an exec grant, or can reach such an agent through may_spawn is
-// confirmed; the leaf is spawned through the spawn gate, and its answer is
+// confirmed after the pick passes the same admission gate every run does (so
+// consent is never asked for a pick that cannot run); the leaf is spawned through the spawn gate, and its answer is
 // read from the store by digest and printed. A leaf run that was started is
 // recorded for the receipt whether or not it answered. It returns the run's
 // final status, reason and exit code.
@@ -784,6 +803,12 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 		return "succeeded", "", 0
 	}
 	_, _ = fmt.Fprintf(p.msg, "ask %s: picked %s/%s\n", p.runID, role, workflow)
+	// A pick that can never run is refused before any consent is asked for:
+	// the run already has workflow_started, so it finishes failed.
+	if why, ok := engine.Admit(p.reg, role, workflow, p.invoker); !ok {
+		_, _ = fmt.Fprintf(p.msg, "ask %s: %s/%s cannot run: %s\n", p.runID, role, workflow, why)
+		return "failed", why, 1
+	}
 	d := decideConfirm(p.reg, workflow)
 	if d.confirm {
 		subject := role + "/" + workflow

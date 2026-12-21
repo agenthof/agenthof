@@ -289,6 +289,19 @@ func (p preparedRun) Admit(role, workflow string, inv identity.Invoker) (string,
 	return "", true
 }
 
+// AdmitAsk is the ask-only synchronous gate that follows Admit: the
+// orchestrator executes, and it is resolved by name rather than named by a
+// step of the ask workflow, so Admit does not see it. A plain run of the ask
+// workflow never executes the orchestrator and is not subject to this.
+func (p preparedRun) AdmitAsk(identity.Invoker) (string, bool) {
+	if orch, ok := p.deps.reg.Agent(orchestratorAgent); ok {
+		if reason, refused := refuseDisabledOrchestrator(orch); refused {
+			return reason, false
+		}
+	}
+	return "", true
+}
+
 func (p preparedRun) Run(ctx context.Context, runID, role, workflow, input string, inv identity.Invoker, origin *engine.Origin) (engine.Result, error) {
 	// deps is this run's alone (one Prepare per POST), so setting the
 	// origin here reaches every child the run spawns through options().

@@ -64,9 +64,9 @@ func LoadDir(root string) (Config, []error) {
 // source. Only the two structural constructs above are forgiven — a type-level
 // decode error (for example a bare tool grant) or broken YAML still fails here,
 // exactly as it does for a run through LoadInstalled. Not every installed read
-// is lenient: apply's baseline-findings read (introducedFindings) and the serve
-// grant edit door deliberately stay strict; use this only where an already-
-// admitted snapshot is being re-read, such as the kill switch.
+// is lenient: the serve grant edit door deliberately stays strict; use this
+// only where an already-admitted snapshot is being re-read, such as the kill
+// switch.
 func LoadInstalledDir(root string) (Config, []error) {
 	return loadFiles(root, func(string) bool { return true }, false)
 }

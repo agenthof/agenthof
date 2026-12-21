@@ -45,6 +45,22 @@ func TestBuildRefusesInvalidConfig(t *testing.T) {
 	}
 }
 
+// A config whose workflow references a disabled agent is valid, so Build
+// returns a usable registry (not nil): the kill switch pauses the dependent
+// workflow at admission, it does not null the whole registry.
+func TestBuild_DisabledRef_NonNil(t *testing.T) {
+	cfg := baseCfg()
+	f := false
+	cfg.Agents[1].Enabled = &f // disable coder, which fix-bug's "code" step references
+	reg, errs := Build(cfg)
+	if reg == nil || len(errs) != 0 {
+		t.Fatalf("a disabled-but-referenced config must still build a usable registry: reg=%v errs=%v", reg, errs)
+	}
+	if got := reg.WorkflowDisabledAgents("fix-bug"); len(got) != 1 || got[0] != "coder" {
+		t.Fatalf("the built registry must report the disabled dependent agent: %v", got)
+	}
+}
+
 func TestSetEnabledRewritesYAML(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "agents")
@@ -209,5 +225,30 @@ func TestSetEnabledPreservesToolGrantShape(t *testing.T) {
 	}
 	if !reflect.DeepEqual(after.Agents[0].Tools, want) {
 		t.Fatalf("after flip: %+v, want %+v", after.Agents[0].Tools, want)
+	}
+}
+
+func TestRegistryWorkflowDisabledAgents(t *testing.T) {
+	f := false
+	cfg := config.Config{
+		Agents: []config.AgentDef{{Name: "a", Enabled: &f}, {Name: "b"}},
+		Workflows: []config.WorkflowDef{{Name: "w", Steps: []config.Step{
+			{Name: "s1", Agent: "b"}, {Name: "s2", Agent: "a"}, {Name: "s3", Agent: "a"}, {Name: "s4", Agent: "ghost"},
+		}}},
+	}
+	reg := &Registry{
+		agents:    map[string]config.AgentDef{"a": cfg.Agents[0], "b": cfg.Agents[1]},
+		workflows: map[string]config.WorkflowDef{"w": cfg.Workflows[0]},
+	}
+	want := config.WorkflowDisabledAgents(cfg, "w")
+	if len(want) != 1 || want[0] != "a" {
+		t.Fatalf("config adapter: %v", want)
+	}
+	got := reg.WorkflowDisabledAgents("w")
+	if len(got) != 1 || got[0] != "a" {
+		t.Fatalf("registry adapter %v != %v", got, want)
+	}
+	if reg.WorkflowDisabledAgents("nope") != nil {
+		t.Fatal("unknown workflow must be nil")
 	}
 }

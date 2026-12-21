@@ -587,6 +587,70 @@ func TestSpawnRefusedChildHasOwnLedgerLinkedToParent(t *testing.T) {
 	}
 }
 
+// A child whose workflow depends on a disabled agent is refused without
+// provisioning any compartments: the engine's Admit refuses it (in order,
+// after authz), the full disabled reason is recorded in the child's own
+// ledger linked to the parent, and the wire reason is masked.
+func TestSpawn_DisabledStepChild_SkipsProvision(t *testing.T) {
+	dir := t.TempDir()
+	cfg := spawnTestConfig()
+	f := false
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "child" {
+			cfg.Agents[i].Enabled = &f
+		}
+	}
+	stub := &stubProvisioner{err: errors.New("Provision must not be called for a paused child")}
+	deps := buildDeps(t, cfg, dir, stub)
+
+	// An authorized child of a paused workflow records the full disabled
+	// reason in its own ledger; the wire reason is masked.
+	res, err := deps.Spawn(context.Background(), "worker", "child-wf", "x", parentBinding())
+	if err != nil || res.Status != "refused" {
+		t.Fatalf("res=%+v err=%v, want a refused child with no error", res, err)
+	}
+	if stub.count() != 0 {
+		t.Fatalf("a paused child must not be provisioned: Provision called %d times", stub.count())
+	}
+	if res.Provisioned {
+		t.Fatal("a child refused before provisioning gives its spawn slot back")
+	}
+	if res.Reason != reasonChildRefusedByPolicy {
+		t.Fatalf("the wire reason must be masked to the parent: %q", res.Reason)
+	}
+	if res.ChildRunID == "" {
+		t.Fatal("the refused child still writes its own ledger")
+	}
+	events, _, err := engine.ReadLog(dir+"/runs", res.ChildRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != "run_refused" || events[0].Reason != engine.DisabledAgentReason("child-wf", "child") {
+		t.Fatalf("child ledger must hold one run_refused with the full disabled reason: %+v", events)
+	}
+	if events[0].Binding.ParentRunID != "r-parent" {
+		t.Fatalf("the child refusal must be linked to its parent: %+v", events[0].Binding)
+	}
+
+	// Ordering: a child the invoker is not authorized for gets the groups
+	// reason, never a disclosure that the workflow is paused — even though
+	// locked-wf's step agent is also disabled. Still no provisioning.
+	res, err = deps.Spawn(context.Background(), "locked", "locked-wf", "x", parentBinding())
+	if err != nil || res.Status != "refused" || stub.count() != 0 {
+		t.Fatalf("res=%+v err=%v provisions=%d, want a refused, unprovisioned child", res, err, stub.count())
+	}
+	events, _, err = engine.ReadLog(dir+"/runs", res.ChildRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Type != "run_refused" || !strings.Contains(events[0].Reason, "allowed groups") {
+		t.Fatalf("an unauthorized child must record the groups reason, not the disabled one: %+v", events)
+	}
+	if strings.Contains(events[0].Reason, "disabled in the registry") {
+		t.Fatalf("the disabled state must not leak to an unauthorized child: %+v", events[0])
+	}
+}
+
 func TestSpawnLedgerFailureIsAnError(t *testing.T) {
 	deps, _ := liveDeps(t, spawnTestConfig(), t.TempDir())
 	deps.logDir = "/dev/null/not-a-dir" // no ledger can be opened here
@@ -790,6 +854,46 @@ func TestRunSpawnsGovernedChild(t *testing.T) {
 	}
 }
 
+// TestRunSpawnOfPausedChildIsRefusedMidRun: the parent workflow's own steps are
+// all enabled, so the root run is admitted and runs; the child workflow it
+// spawns has a disabled step agent, so the NESTED spawn is refused mid-run —
+// the parent's spawn event says refused, the child writes its own refused
+// ledger with the full disabled reason, and the parent still finishes.
+func TestRunSpawnOfPausedChildIsRefusedMidRun(t *testing.T) {
+	root, _ := writeSpawnSample(t)
+	childFile := filepath.Join(root, "agents", "child.yaml")
+	b, err := os.ReadFile(childFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(childFile, append(b, []byte("enabled: false\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// runLead requires the ROOT run to finish succeeded: it is not refused
+	// before it starts, even though a workflow it can spawn is paused.
+	parentID, logDir, events := runLead(t, root, "spawn:worker/child-wf:hello")
+	sp := onlySpawn(t, events)
+	if sp.Status != "refused" || sp.ChildRole != "worker" || sp.ChildWorkflow != "child-wf" || sp.Depth != 1 {
+		t.Fatalf("spawn event = %+v, want a refused nested spawn of the paused child workflow", sp)
+	}
+	if sp.Reason != reasonChildRefusedByPolicy {
+		t.Fatalf("the parent's recorded spawn reason must be the masked policy reason: %q", sp.Reason)
+	}
+	if events[0].Type != "workflow_started" || events[len(events)-1].Type != "workflow_finished" || events[len(events)-1].Status != "succeeded" {
+		t.Fatalf("the parent runs to completion around the refused spawn: %+v", events)
+	}
+	if sp.ChildRunID == "" {
+		t.Fatal("the refused child still writes its own ledger")
+	}
+	child, _, err := engine.ReadLog(logDir, sp.ChildRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(child) != 1 || child[0].Type != "run_refused" || child[0].Reason != engine.DisabledAgentReason("child-wf", "child") || child[0].Binding.ParentRunID != parentID {
+		t.Fatalf("child ledger = %+v, want one run_refused naming the disabled agent, linked to the parent", child)
+	}
+}
+
 func TestRunNestedSpawnStopsAtMaxDepth(t *testing.T) {
 	root, _ := writeSpawnSample(t)
 	_, logDir, events := runLead(t, root, "spawn:worker/child-wf:spawn:worker/child-wf:spawn:worker/child-wf:deep")
@@ -982,5 +1086,31 @@ func TestPreparedRunAdmitRefusesSpawnOnlyRootSynchronously(t *testing.T) {
 	// The child spawn path (engine.Admit) must not carry the root-only gate.
 	if reason, ok := engine.Admit(reg, role, "vendor-wf", inv); !ok {
 		t.Fatalf("engine.Admit must still admit it, since children pass through it: %q", reason)
+	}
+}
+
+// TestPreparedRunAdmitRefusesDisabledWorkflowSynchronously: the serve
+// synchronous admission path shares engine.Admit, so a root run of a workflow
+// whose step agent is disabled is refused before the run goroutine starts.
+func TestPreparedRunAdmitRefusesDisabledWorkflowSynchronously(t *testing.T) {
+	cfg := spawnTestConfig()
+	f := false
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "child" {
+			cfg.Agents[i].Enabled = &f
+		}
+	}
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	p := preparedRun{deps: &runDeps{cfg: cfg, reg: reg}}
+	inv := identity.Static("dev@x")
+	if reason, ok := p.Admit("worker", "child-wf", inv); ok || !strings.Contains(reason, `depends on agent "child", which is disabled in the registry`) {
+		t.Fatalf("a served root run of a paused workflow must be refused synchronously: %q %v", reason, ok)
+	}
+	// An all-enabled workflow is still admitted.
+	if reason, ok := p.Admit("lead-role", "lead-wf", inv); !ok {
+		t.Fatalf("an all-enabled workflow must still be admitted: %q", reason)
 	}
 }

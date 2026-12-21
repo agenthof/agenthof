@@ -19,8 +19,11 @@ The governed core is real and runnable today:
   validated by `apply` before anything runs; every problem is reported with the
   file and entity it came from.
 - **The registry & kill switch** — agents carry identity, privileges, and an
-  enabled/disabled state; disabling an agent a workflow depends on fails
-  loudly, naming every dependent workflow.
+  enabled/disabled state; disabling an agent pauses only the workflow(s) that
+  reference it — other workflows keep running and `apply` still succeeds —
+  and no new run (via run, serve, ask, or a child spawn) can start the agent
+  until it is re-enabled; a run already in flight finishes under the
+  configuration it started with.
 - **Event-sourced engine** — workflows execute with success/failure handoffs
   (linear + fail-back today) and bounded retries.
 - **Hash-chained ledger, honestly scoped** — every action and every refusal is

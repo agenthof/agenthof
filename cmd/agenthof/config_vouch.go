@@ -17,8 +17,8 @@ import (
 // record lost to a torn tail, a hand re-aim the operator judges legitimate).
 // It byte-verifies the pointer, confirms the apply floor on the roles (some
 // role grants apply to a named group — the one validation the roles alone can
-// answer; Build is NOT run, so a flipped snapshot that references a disabled
-// agent heals exactly as flipInstalled installed it), and, if and only if the
+// answer; Build is NOT run, so the snapshot heals exactly as it was installed,
+// whatever its agents' enabled state), and, if and only if the
 // ledger does not vouch for the pointer, appends a `vouch` install event for
 // that exact hash. It moves no pointer, stages no bytes, touches no
 // configuration directory. It is a bootstrap-class act (constitution,

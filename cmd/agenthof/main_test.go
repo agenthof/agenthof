@@ -1631,31 +1631,30 @@ func TestGatewayProvisionMintFailureIsPartialAndFixedInTheLedger(t *testing.T) {
 	}
 }
 
-// TestGatewayProvisionIsNotBlockedByAKillSwitchFlip: after `registry disable
-// coder` the installed snapshot fails Build (disabled-agent-ref), which is
-// irrelevant to whether a role gets a key — provision reads roles only and
-// records the flip's pointer.
-func TestGatewayProvisionIsNotBlockedByAKillSwitchFlip(t *testing.T) {
+// TestGatewayProvisionIsNotBlockedByABuildFailingInstall: a verified install
+// that fails registry.Build (a workflow step names an agent that does not
+// exist) is irrelevant to whether a role gets a key — provision reads roles
+// only and records the install's pointer.
+func TestGatewayProvisionIsNotBlockedByABuildFailingInstall(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("LITELLM_MASTER_KEY", "sk-master-test")
 	root := budgetedSample(t)
 	ctl := applied(t, root)
-	var out bytes.Buffer
-	if code := cmdRegistry([]string{"disable", "coder", "--config", root, "--control-log", ctl, "--as", "dana@example.com", "--groups", "platform-eng"}, &out); code != 0 {
-		t.Fatalf("disable: %d\n%s", code, out.String())
-	}
-	flipPointer := readPointer(t, ctl)
+	// Plant a Build-failing snapshot and vouch it on record, so provision's
+	// authorization read passes and only the roles-vs-Build question is tested.
+	danglingHash := installDanglingSnapshot(t, ctl)
+	vouchAs(t, ctl)
 	srv, _ := adminMock(t, 0, "")
 	t.Chdir(t.TempDir())
-	out.Reset()
+	var out bytes.Buffer
 	if code := cmdGateway(provisionArgs(ctl, srv.URL), &out); code != 0 {
-		t.Fatalf("provision after a flip: %d\n%s", code, out.String())
+		t.Fatalf("provision with a Build-failing install: %d\n%s", code, out.String())
 	}
 	if _, err := os.Stat(filepath.Join(".agenthof", "keys", "software-engineer.key")); err != nil {
 		t.Fatalf("key: %v", err)
 	}
-	if e := lastControlEvent(t, ctl); e.Outcome != "success" || e.ConfigHash != flipPointer {
-		t.Fatalf("want success with the flip's pointer %s: %+v", flipPointer, e)
+	if e := lastControlEvent(t, ctl); e.Outcome != "success" || e.ConfigHash != danglingHash {
+		t.Fatalf("want success with the install's pointer %s: %+v", danglingHash, e)
 	}
 }
 

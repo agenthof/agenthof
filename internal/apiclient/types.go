@@ -259,6 +259,12 @@ type ApplyResult struct {
 	// (Article VI): an older client ignores it; the current client renders the
 	// same warning the local apply prints.
 	KillSwitchReverts []ApplyEnabledChange `json:"kill_switch_reverts,omitempty"`
+	// PausedWorkflows: after a successful install, the workflows whose steps
+	// reference a disabled agent — installed and valid, but paused at admission
+	// until the named agent is enabled. Additive (Article VI): an older client
+	// ignores it; the current client renders the same advisory the local apply
+	// prints.
+	PausedWorkflows []ApplyPausedWorkflow `json:"paused_workflows,omitempty"`
 }
 
 // ApplyEnabledChange is one agent whose enabled bit an apply overwrote
@@ -268,6 +274,13 @@ type ApplyEnabledChange struct {
 	Agent            string `json:"agent"`
 	InstalledEnabled bool   `json:"installed_enabled"` // the state the installed snapshot carried
 	SourceEnabled    bool   `json:"source_enabled"`    // the state the source installed
+}
+
+// ApplyPausedWorkflow is one workflow the installed configuration leaves paused
+// because one or more of its steps reference a disabled agent.
+type ApplyPausedWorkflow struct {
+	Workflow       string   `json:"workflow"`
+	DisabledAgents []string `json:"disabled_agents"`
 }
 
 // Apply statuses.
