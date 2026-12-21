@@ -42,6 +42,17 @@ func (h *configHost) Apply(inv identity.Invoker, files map[string][]byte, pre ap
 // are logged here, where the operator who has the host reads them.
 func (h *configHost) runApply(req applyRequest) applyOutcome {
 	out := applyConfig(req, io.Discard)
+	if len(out.KillSwitchReverts) > 0 {
+		// The client renders the full warning from the wire field; the host logs
+		// that it happened, for the operator reading the server's own log. The
+		// message states only what the diff proves — a kill-switch flip being
+		// overwritten looks exactly like a declared enabled change.
+		agents := make([]string, len(out.KillSwitchReverts))
+		for i, c := range out.KillSwitchReverts {
+			agents[i] = c.Agent
+		}
+		h.logger.Warn("apply overwrote the installed enabled-state of agents (kill-switch flip overwritten, or a declared enabled change)", "agents", agents, "config_hash", out.ConfigHash)
+	}
 	if out.Kind == applyLedgerDamaged {
 		h.logger.Error("control ledger damaged; run: agenthof audit repair control --control-log " + h.controlLog)
 	}
@@ -67,6 +78,12 @@ func (h *configHost) runApply(req applyRequest) applyOutcome {
 // are cleaned the way their recorded reason is.
 func applyResult(o applyOutcome) apiclient.ApplyResult {
 	res := apiclient.ApplyResult{ConfigHash: o.ConfigHash, Agents: o.Agents, Workflows: o.Workflows, Roles: o.Roles}
+	// The kill-switch advisory rides along on every installed-class outcome;
+	// it is only ever set there, so the non-installed cases below that rebuild
+	// res wholesale correctly drop an already-empty field.
+	for _, c := range o.KillSwitchReverts {
+		res.KillSwitchReverts = append(res.KillSwitchReverts, apiclient.ApplyEnabledChange{Agent: c.Agent, InstalledEnabled: c.WasEnabled, SourceEnabled: c.NowEnabled})
+	}
 	if o.Head.Count > 0 {
 		res.Head = &apiclient.Head{Hash: o.Head.Hash, Count: o.Head.Count}
 	}

@@ -252,6 +252,22 @@ type ApplyResult struct {
 	Workflows   int      `json:"workflows,omitempty"`
 	Roles       int      `json:"roles,omitempty"`
 	KeyID       string   `json:"key_id,omitempty"` // installed: the operator's signing key id, when the server signs
+	// KillSwitchReverts: on an install over an existing snapshot, the agents
+	// whose enabled bit this apply overwrote relative to the installed snapshot
+	// — the signature of a kill-switch (registry enable|disable) flip being
+	// overwritten (a declared enabled change produces the same diff). Additive
+	// (Article VI): an older client ignores it; the current client renders the
+	// same warning the local apply prints.
+	KillSwitchReverts []ApplyEnabledChange `json:"kill_switch_reverts,omitempty"`
+}
+
+// ApplyEnabledChange is one agent whose enabled bit an apply overwrote
+// relative to the installed snapshot — what a kill-switch flip being
+// overwritten, or a declared enabled change, looks like.
+type ApplyEnabledChange struct {
+	Agent            string `json:"agent"`
+	InstalledEnabled bool   `json:"installed_enabled"` // the state the installed snapshot carried
+	SourceEnabled    bool   `json:"source_enabled"`    // the state the source installed
 }
 
 // Apply statuses.

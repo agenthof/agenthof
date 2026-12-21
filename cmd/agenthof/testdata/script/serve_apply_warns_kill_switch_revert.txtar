@@ -1,0 +1,52 @@
+# The kill-switch advisory crosses the serve door: an apply over --server that
+# re-enables an agent the kill switch disabled warns in exactly the words a
+# local apply would. The warning is an additive field on the apply answer
+# (apiclient.ApplyResult.kill_switch_reverts); the client renders it with the
+# same helper the local path uses.
+
+env AGENTHOF_OIDC_ISSUER=$OIDC_ISSUER
+env AGENTHOF_OIDC_CLIENT_ID=agenthof
+env AGENTHOF_TOKEN=$OIDC_TOKEN
+
+# bootstrap locally, then serve the same control root
+exec agenthof apply --config cfg --control-log control.jsonl --as dana@example.com --groups engineering
+stdout 'registry ok'
+exec agenthof serve --addr 127.0.0.1:0 --addr-file addr.txt --log-dir logs --artifact-dir artifacts --control-log control.jsonl &
+waitaddr addr.txt
+
+# the kill switch disables orch on the installed snapshot (the directory still
+# declares it enabled)
+exec agenthof registry disable orch --config cfg --control-log control.jsonl --as dana@example.com --groups engineering
+stdout 'agent orch disabled'
+installedhash control.jsonl
+env HFLIP=$HASH
+
+# applying the unchanged directory OVER THE SERVER re-enables orch; the
+# server's answer carries the advisory and the client renders it loudly
+exec agenthof apply --config cfg --server $SERVER --if-installed $HFLIP
+stdout 'registry ok'
+stdout 'apply WARNING: this apply overwrote the installed enabled-state of 1 agent'
+stdout '- orch: was disabled, now enabled'
+stdout 'registry disable\|enable'
+stdout 'installed: sha256:[0-9a-f]{64}'
+
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+tools:
+  docs: {kind: mcp, url: https://mcp.example.internal/docs, credential_source: static_env, token_env: T, read_only_tools: [read, list]}
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [engineering]
+control: [apply, disable]
