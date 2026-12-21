@@ -274,32 +274,32 @@ func (h *runHost) Prepare(_ identity.Invoker, subjectToken string) (serve.Prepar
 // the on-behalf-of check, then the engine's registry gate.
 type preparedRun struct{ deps *runDeps }
 
-func (p preparedRun) Admit(role, workflow string, inv identity.Invoker) (string, bool) {
+func (p preparedRun) Admit(role, workflow string, inv identity.Invoker) (string, engine.RefusalKind, bool) {
 	if reason, refused := preRunRefusal(p.deps.cfg, p.deps.reg, workflow, inv); refused {
-		return reason, false
+		return reason, engine.RefuseAuthorization, false
 	}
-	if reason, ok := engine.Admit(p.deps.reg, role, workflow, inv); !ok {
-		return reason, false
+	if reason, kind, ok := engine.AdmitKind(p.deps.reg, role, workflow, inv); !ok {
+		return reason, kind, false
 	}
 	// A served run is always a root run, so a spawn-only agent is refused
 	// here, synchronously, like every other policy refusal.
 	if reason, refused := engine.RefuseSpawnOnlyRoot(p.deps.reg, workflow); refused {
-		return reason, false
+		return reason, engine.RefuseAuthorization, false
 	}
-	return "", true
+	return "", engine.RefuseAuthorization, true
 }
 
 // AdmitAsk is the ask-only synchronous gate that follows Admit: the
 // orchestrator executes, and it is resolved by name rather than named by a
 // step of the ask workflow, so Admit does not see it. A plain run of the ask
 // workflow never executes the orchestrator and is not subject to this.
-func (p preparedRun) AdmitAsk(identity.Invoker) (string, bool) {
+func (p preparedRun) AdmitAsk(identity.Invoker) (string, engine.RefusalKind, bool) {
 	if orch, ok := p.deps.reg.Agent(orchestratorAgent); ok {
 		if reason, refused := refuseDisabledOrchestrator(orch); refused {
-			return reason, false
+			return reason, engine.RefuseConfigState, false
 		}
 	}
-	return "", true
+	return "", engine.RefuseAuthorization, true
 }
 
 func (p preparedRun) Run(ctx context.Context, runID, role, workflow, input string, inv identity.Invoker, origin *engine.Origin) (engine.Result, error) {

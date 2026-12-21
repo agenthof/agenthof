@@ -51,12 +51,14 @@ type RunHost interface {
 type Prepared interface {
 	// Admit is the pre-run gate: the host's own checks (an on-behalf-of
 	// workflow needs a verified token) and then engine.Admit. It returns
-	// the reason to record and false on refusal.
-	Admit(role, workflow string, inv identity.Invoker) (reason string, ok bool)
+	// the reason to record and false on refusal, with the refusal's kind
+	// from the decision that produced the reason: RefuseConfigState (a
+	// disabled agent) answers 422, anything else 403.
+	Admit(role, workflow string, inv identity.Invoker) (reason string, kind engine.RefusalKind, ok bool)
 	// AdmitAsk is the ask-only gate that runs after Admit succeeds for the
 	// ask door: checks that apply to the orchestrator an ask executes but not
 	// to a plain run of the ask workflow.
-	AdmitAsk(inv identity.Invoker) (reason string, ok bool)
+	AdmitAsk(inv identity.Invoker) (reason string, kind engine.RefusalKind, ok bool)
 	// Run executes the run under runID with origin stamped, blocking until
 	// it is over. ctx is the run's context: cancel it to cancel the run.
 	Run(ctx context.Context, runID, role, workflow, input string, inv identity.Invoker, origin *engine.Origin) (engine.Result, error)

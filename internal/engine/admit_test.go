@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,4 +118,46 @@ func gatedCfg(t *testing.T) *registry.Registry {
 		t.Fatal(errs)
 	}
 	return reg
+}
+
+// TestAdmitKindClassifiesFromTheDecision: the kind comes from the same check
+// that produced the reason. A disabled step is a config-state refusal; every
+// authorization refusal stays RefuseAuthorization, and because authorization
+// is asked before the disabled check, an unadmitted invoker on a paused
+// workflow gets the groups reason and the authorization kind.
+func TestAdmitKindClassifiesFromTheDecision(t *testing.T) {
+	cfg := config.Config{
+		Agents: []config.AgentDef{
+			{Name: "planner", Model: "fast", Output: "plan", Endpoint: "https://example.test/run", SourceFile: "a"},
+		},
+		Workflows: []config.WorkflowDef{{Name: "fix-bug", SourceFile: "w", Steps: []config.Step{{Name: "plan", Agent: "planner"}}}},
+		Roles: []config.RoleDef{
+			{Name: "finance-role", Workflows: []string{"fix-bug"}, AllowedGroups: []string{"finance"}, SourceFile: "r"},
+		},
+		Gateway: config.GatewayConfig{Models: map[string]config.ModelRoute{"fast": {Endpoint: "https://x/v1", Model: "m", APIKeyEnv: "K"}}},
+	}
+	off := false
+	cfg.Agents[0].Enabled = &off
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	admitted := identity.Invoker{Subject: "x", Issuer: "i", Method: "oidc", Groups: []string{"finance"}}
+	stranger := identity.Invoker{Subject: "y", Issuer: "i", Method: "oidc", Groups: []string{"marketing"}}
+
+	reason, kind, ok := AdmitKind(reg, "finance-role", "fix-bug", admitted)
+	if ok || kind != RefuseConfigState || reason != DisabledAgentReason("fix-bug", "planner") {
+		t.Fatalf("admitted invoker, paused workflow = (%q, %v, %v), want the disabled reason as RefuseConfigState", reason, kind, ok)
+	}
+	reason, kind, ok = AdmitKind(reg, "finance-role", "fix-bug", stranger)
+	if ok || kind != RefuseAuthorization || !strings.Contains(reason, "allowed groups") {
+		t.Fatalf("unadmitted invoker, paused workflow = (%q, %v, %v), want the groups reason as RefuseAuthorization", reason, kind, ok)
+	}
+	if _, kind, ok := AdmitKind(reg, "nobody", "fix-bug", admitted); ok || kind != RefuseAuthorization {
+		t.Fatalf("unknown role must be RefuseAuthorization, got %v %v", kind, ok)
+	}
+	// Admit is the same decision without the kind.
+	if r, ok := Admit(reg, "finance-role", "fix-bug", admitted); ok || r != DisabledAgentReason("fix-bug", "planner") {
+		t.Fatalf("Admit = (%q, %v)", r, ok)
+	}
 }
