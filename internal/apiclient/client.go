@@ -1,6 +1,7 @@
 package apiclient
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -461,4 +463,151 @@ func (c *Client) getSnapshot(ctx context.Context, path string) (ConfigSnapshot, 
 		return ConfigSnapshot{}, fmt.Errorf("server: malformed answer: %w", err)
 	}
 	return snap, nil
+}
+
+// ErrStreamClosedWithoutClose is a followed stream that ended with no "done"
+// or "end" frame: the connection dropped, so the caller decides whether to
+// reconnect from the last id it saw.
+var ErrStreamClosedWithoutClose = errors.New("server: event stream closed without a closing frame")
+
+// RetryableError is a 429 or 503 on a follow request: the server's pool is
+// full or the run's log is not ready yet. RetryAfter is the server's
+// Retry-After hint, zero when absent.
+type RetryableError struct {
+	Code       int
+	RetryAfter time.Duration
+	Body       string
+}
+
+func (e *RetryableError) Error() string {
+	return fmt.Sprintf("server answered %d (retry after %s): %s", e.Code, e.RetryAfter, e.Body)
+}
+
+// FollowEvents streams a run's ledger events over SSE until the server's
+// closing frame. onEvent is called per event in order with its 1-based id and
+// raw JSON; an error from it stops the stream and is returned. A "done" or
+// "end" frame returns its FollowClose with a nil error. A stream that ends
+// without one returns ErrStreamClosedWithoutClose; resume with fromID set to
+// the last id seen. The stream runs until ctx is cancelled: it uses a copy of
+// the client's http.Client with the overall Timeout cleared (keeping its
+// Transport), which would otherwise kill every stream.
+func (c *Client) FollowEvents(ctx context.Context, runID string, fromID uint64, onEvent func(id uint64, raw []byte) error) (FollowClose, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/v1/runs/"+runID+"/events?follow=1", nil)
+	if err != nil {
+		return FollowClose{}, fmt.Errorf("server: bad request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "text/event-stream")
+	if fromID > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatUint(fromID, 10))
+	}
+	hc := *c.http
+	hc.Timeout = 0
+	resp, err := hc.Do(req)
+	if err != nil {
+		return FollowClose{}, fmt.Errorf("server: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return FollowClose{}, ErrUnauthorized
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		re := &RetryableError{Code: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+			re.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return FollowClose{}, re
+	default:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		return FollowClose{}, statusError(resp, body)
+	}
+	return parseFollow(ctx, resp.Body, onEvent)
+}
+
+// parseFollow reads SSE frames from r. It reads whole lines with no length
+// cap: one event can be far larger than a Scanner's default token limit.
+func parseFollow(ctx context.Context, r io.Reader, onEvent func(id uint64, raw []byte) error) (FollowClose, error) {
+	br := bufio.NewReader(r)
+	var (
+		idStr, event string
+		data         []byte
+		haveData     bool
+		brokenLine   int
+	)
+	reset := func() { idStr, event, data, haveData = "", "", nil, false }
+	dispatch := func() (FollowClose, bool, error) {
+		defer reset()
+		switch event {
+		case "":
+			if !haveData {
+				return FollowClose{}, false, nil
+			}
+			id, err := strconv.ParseUint(idStr, 10, 64)
+			if err != nil {
+				return FollowClose{}, false, fmt.Errorf("server: malformed event id %q", idStr)
+			}
+			return FollowClose{}, false, onEvent(id, data)
+		case "integrity":
+			var b struct {
+				BrokenLine int `json:"broken_line"`
+			}
+			if err := json.Unmarshal(data, &b); err != nil {
+				return FollowClose{}, false, fmt.Errorf("server: malformed integrity frame: %w", err)
+			}
+			brokenLine = b.BrokenLine
+		case "done", "end":
+			var fc FollowClose
+			if err := json.Unmarshal(data, &fc); err != nil {
+				return FollowClose{}, false, fmt.Errorf("server: malformed closing frame: %w", err)
+			}
+			if fc.BrokenLine == 0 {
+				fc.BrokenLine = brokenLine
+			}
+			return fc, true, nil
+		}
+		return FollowClose{}, false, nil
+	}
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 && (err == nil || !errors.Is(err, io.EOF)) {
+			l := string(bytes.TrimRight(line, "\r\n"))
+			switch {
+			case l == "":
+				fc, done, derr := dispatch()
+				if derr != nil {
+					return FollowClose{}, derr
+				}
+				if done {
+					return fc, nil
+				}
+			case l[0] == ':':
+			default:
+				field, val, _ := strings.Cut(l, ":")
+				val = strings.TrimPrefix(val, " ")
+				switch field {
+				case "id":
+					idStr = val
+				case "event":
+					event = val
+				case "data":
+					if haveData {
+						data = append(data, '\n')
+					}
+					data = append(data, val...)
+					haveData = true
+				}
+			}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return FollowClose{}, ctx.Err()
+			}
+			if errors.Is(err, io.EOF) {
+				return FollowClose{}, ErrStreamClosedWithoutClose
+			}
+			return FollowClose{}, fmt.Errorf("server: %w", err)
+		}
+	}
 }
