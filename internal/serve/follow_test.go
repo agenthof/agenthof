@@ -2,9 +2,11 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/investigate"
 )
 
@@ -324,6 +327,535 @@ func TestFollow_CRInRecordIsOneFrame(t *testing.T) {
 	}
 	if dataLines != 1 {
 		t.Fatalf("want exactly one record frame, got %d in %q", dataLines, norm)
+	}
+}
+
+// followServerCfg is followServer with a hook to tune the follow knobs.
+func followServerCfg(t *testing.T, maxRuns int, mutate func(*Config)) *testServer {
+	t.Helper()
+	return newTestServerCfg(t, &fakeHost{}, fakeAuth{}, maxRuns, investigate.Options{}, func(c *Config) {
+		c.FollowPoll = 5 * time.Millisecond
+		c.FollowMaxIdle = 200 * time.Millisecond
+		if mutate != nil {
+			mutate(c)
+		}
+	})
+}
+
+// nonTerminalRunEvents is a run ledger with no terminal record, so a file-only
+// follow tails it open until maxIdle (or shutdown) rather than closing.
+func nonTerminalRunEvents() []engine.Event {
+	return []engine.Event{
+		{Type: "workflow_started", DoorAccounting: engine.DoorAccountingAdmission},
+		{Type: "step_started", Step: "c"},
+	}
+}
+
+// bigBackfill is a valid, hash-linkable run ledger of at least total bytes: a
+// non-reading client cannot drain it, so the server's frame write blocks and
+// the per-frame deadline must trip.
+func bigBackfill(total int) []engine.Event {
+	const pad = 4096
+	big := strings.Repeat("x", pad)
+	n := total/pad + 1
+	evs := make([]engine.Event, 0, n+3)
+	evs = append(evs, engine.Event{Type: "workflow_started", DoorAccounting: engine.DoorAccountingAdmission})
+	for i := 0; i < n; i++ {
+		evs = append(evs, engine.Event{Type: "step_started", Step: "c", Reason: big})
+	}
+	n0 := 0
+	evs = append(evs, engine.Event{Type: "step_succeeded", Step: "c", DoorCalls: &n0}, engine.Event{Type: "workflow_finished", Status: "succeeded"})
+	return evs
+}
+
+// startRawFollow opens a followed stream that stays open (draining in the
+// background so the server can write) and returns a cancel that ends it. It
+// fails the test if the stream does not start 200.
+func startRawFollow(t *testing.T, ts *testServer, run string) context.CancelFunc {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.http.URL+"/v1/runs/"+run+"/events?follow=1", nil)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+goodToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("follow start = %d", resp.StatusCode)
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	return cancel
+}
+
+// followLines issues a follow request under ctx and streams its raw SSE lines
+// on the returned channel (closed when the stream ends or ctx is cancelled).
+// The reader goroutine never touches t, so the caller may cancel from the test
+// goroutine.
+func followLines(t *testing.T, ctx context.Context, ts *testServer, run string) <-chan string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.http.URL+"/v1/runs/"+run+"/events?follow=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+goodToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("follow start = %d", resp.StatusCode)
+	}
+	ch := make(chan string, 256)
+	go func() {
+		defer close(ch)
+		defer func() { _ = resp.Body.Close() }()
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		for sc.Scan() {
+			select {
+			case ch <- sc.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+// TestFollow_Cap: the (MaxFollowConns+1)th follow is refused 429 + Retry-After;
+// a normal run still gets its run slot (separate pools); releasing a follow
+// frees a cap token.
+func TestFollow_Cap(t *testing.T) {
+	ts := followServerCfg(t, 2, func(c *Config) {
+		c.MaxFollowConns = 2
+		c.FollowMaxIdle = 10 * time.Second // keep the file-only follows open
+	})
+	writeLinked(t, ts.logDir, followRun, "", nonTerminalRunEvents()...)
+
+	c1 := startRawFollow(t, ts, followRun)
+	c2 := startRawFollow(t, ts, followRun)
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 2 })
+
+	// The third follow is over the cap.
+	resp, frames := getFollow(t, ts, "/v1/runs/"+followRun+"/events?follow=1", nil)
+	if resp.StatusCode != http.StatusTooManyRequests || frames != nil {
+		t.Fatalf("over-cap follow = %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("429 must carry Retry-After")
+	}
+
+	// A normal run still gets its slot: follows are a separate pool.
+	runResp, _ := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	if runResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /v1/runs with the follow pool full = %d, want 202", runResp.StatusCode)
+	}
+
+	// Releasing one follow frees a token for a new follow.
+	c1()
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 1 })
+	c3 := startRawFollow(t, ts, followRun)
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 2 })
+	c2()
+	c3()
+}
+
+// TestFollow_WriteDeadline: a client that never reads, with a multi-MB backfill
+// and a tiny per-frame deadline, is closed by the handler — the goroutine
+// returns (the follow slot frees) and the stream carries no clean close.
+func TestFollow_WriteDeadline(t *testing.T) {
+	ts := followServerCfg(t, 1, func(c *Config) {
+		c.MaxFollowConns = 4
+		c.FollowWriteTimeout = 250 * time.Millisecond
+	})
+	writeLinked(t, ts.logDir, followRun, "", bigBackfill(8<<20)...)
+
+	conn, err := net.Dial("tcp", ts.http.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	req := "GET /v1/runs/" + followRun + "/events?follow=1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + goodToken + "\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	// Never read: the server's write buffer fills, the deadline trips, and the
+	// handler returns — freeing the slot. (With a huge timeout this wedges and
+	// the wait below fails, which is the non-vacuity check.)
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 1 })
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 0 })
+
+	// The server, not our read deadline, closed the conn: ReadAll returns nil.
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read closed conn: %v (the server did not close it)", err)
+	}
+	if !bytes.Contains(buf, []byte("text/event-stream")) {
+		t.Fatalf("the stream never started before the deadline tripped: %q", buf)
+	}
+	if bytes.Contains(buf, []byte("event: done")) {
+		t.Fatalf("a non-reading client must not receive a clean close")
+	}
+}
+
+// TestFollow_Heartbeat: an idle live run emits SSE comment heartbeats at the
+// FollowHeartbeat cadence (not on every poll); while events flow faster than
+// the cadence none appear, and a terminal run emits none.
+func TestFollow_Heartbeat(t *testing.T) {
+	// Part A: a hosted, Active, silent run heartbeats ON THE CADENCE. The
+	// heartbeat (200ms) is far above the poll (5ms), so consecutive comments a
+	// cadence apart prove the throttle — not onIdle firing every poll.
+	ts := followServerCfg(t, 1, func(c *Config) { c.FollowHeartbeat = 200 * time.Millisecond })
+	release := make(chan struct{})
+	ts.host.run = engineRun(t, ts.logDir, gateExec{release: release})
+
+	_, body := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	acc := decode[apiclient.RunAccepted](t, body)
+	path := filepath.Join(ts.logDir, acc.RunID+".jsonl")
+	waitFor(t, func() bool { b, _ := os.ReadFile(path); return strings.Count(string(b), "\n") >= 2 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ch := followLines(t, ctx, ts, acc.RunID)
+	var stamps []time.Time
+	deadline := time.After(4 * time.Second)
+readLoop:
+	for {
+		select {
+		case line, ok := <-ch:
+			if !ok {
+				break readLoop
+			}
+			if line == ":" {
+				stamps = append(stamps, time.Now())
+				if len(stamps) >= 3 {
+					break readLoop
+				}
+			}
+		case <-deadline:
+			break readLoop
+		}
+	}
+	cancel()
+	close(release)
+	ts.waitStatus(t, acc.RunID)
+	if len(stamps) < 3 {
+		t.Fatalf("idle live run heartbeats = %d, want >= 3", len(stamps))
+	}
+	// Each gap must be about one cadence — a per-poll (5ms) onIdle would be far
+	// tighter. Load only widens the gap, so a floor cannot flake.
+	for i := 1; i < len(stamps); i++ {
+		if gap := stamps[i].Sub(stamps[i-1]); gap < 150*time.Millisecond {
+			t.Fatalf("heartbeat gap %v < cadence floor; throttle not applied", gap)
+		}
+	}
+
+	// Part B: while events flow faster than the cadence, no comment appears; one
+	// appears only after the run goes quiet.
+	ts3 := followServerCfg(t, 1, func(c *Config) {
+		c.FollowHeartbeat = 500 * time.Millisecond
+		c.FollowMaxIdle = 10 * time.Second
+	})
+	const flowID = "r-00000000000000bb"
+	log, err := engine.OpenLog(ts3.logDir, flowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Append(engine.Event{Type: "workflow_started", DoorAccounting: engine.DoorAccountingAdmission}); err != nil {
+		t.Fatal(err)
+	}
+	fctx, fcancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer fcancel()
+	fch := followLines(t, fctx, ts3, flowID)
+	appendErr := make(chan error, 1)
+	go func() {
+		for i := 0; i < 10; i++ { // 10 * 30ms = 300ms of flow, well under the 500ms cadence
+			time.Sleep(30 * time.Millisecond)
+			if err := log.Append(engine.Event{Type: "step_started", Step: "c"}); err != nil {
+				appendErr <- err
+				return
+			}
+		}
+		appendErr <- nil
+	}()
+	flowing := true
+	var duringFlow, afterFlow int
+	ftimeout := time.After(4 * time.Second)
+flowLoop:
+	for {
+		select {
+		case line, ok := <-fch:
+			if !ok {
+				break flowLoop
+			}
+			if line == ":" {
+				if flowing {
+					duringFlow++
+				} else {
+					afterFlow++
+					break flowLoop
+				}
+			}
+		case err := <-appendErr:
+			if err != nil {
+				t.Fatal(err)
+			}
+			flowing = false
+		case <-ftimeout:
+			break flowLoop
+		}
+	}
+	fcancel()
+	_ = log.Close()
+	if duringFlow != 0 {
+		t.Fatalf("heartbeat while events flowed: %d comments", duringFlow)
+	}
+	if afterFlow == 0 {
+		t.Fatalf("no heartbeat after the run went quiet")
+	}
+
+	// Part C: a terminal run streams to done with no heartbeat at all.
+	ts2 := followServerCfg(t, 1, func(c *Config) { c.FollowHeartbeat = 5 * time.Millisecond })
+	writeLinked(t, ts2.logDir, followRun, "", simpleRunEvents("succeeded")...)
+	resp, comments2, status, err := streamFollow(context.Background(), ts2.http.URL+"/v1/runs/"+followRun+"/events?follow=1", goodToken)
+	if err != nil || status != 200 {
+		t.Fatalf("stream err=%v status=%d", err, status)
+	}
+	if comments2 != 0 {
+		t.Fatalf("a terminal run must not heartbeat, got %d comments", comments2)
+	}
+	if n := len(resp); n == 0 || resp[n-1].event != "done" {
+		t.Fatalf("terminal run close = %+v", resp)
+	}
+}
+
+// streamFollow reads a followed stream to its close, returning the parsed
+// frames and the count of comment (heartbeat) lines. Safe from the test
+// goroutine; it never calls t.
+func streamFollow(ctx context.Context, url, token string) (frames []sseFrame, comments, status int, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, 0, resp.StatusCode, nil
+	}
+	var cur sseFrame
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if cur != (sseFrame{}) {
+				frames = append(frames, cur)
+			}
+			cur = sseFrame{}
+		case line == ":":
+			comments++
+		case strings.HasPrefix(line, "id: "):
+			cur.id = line[4:]
+		case strings.HasPrefix(line, "event: "):
+			cur.event = line[7:]
+		case strings.HasPrefix(line, "data: "):
+			cur.data = line[6:]
+		}
+	}
+	return frames, comments, http.StatusOK, sc.Err()
+}
+
+// TestFollow_ConnectRace: a run registered and Active but whose ledger is not
+// yet created waits (bounded) then streams — no spurious 404; an absent id
+// 404s; a run that goes inactive before its file exists stops.
+func TestFollow_ConnectRace(t *testing.T) {
+	ts := followServerCfg(t, 1, func(c *Config) { c.FollowFileWait = 5 * time.Second })
+
+	// Active in the table, no file yet: the follow must wait, not 404.
+	id, err := ts.srv.runs.mint(ts.logDir, testInvoker, func() {}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		frames []sseFrame
+		status int
+	}
+	done := make(chan res, 1)
+	go func() {
+		f, _, st, _ := streamFollow(context.Background(), ts.http.URL+"/v1/runs/"+id+"/events?follow=1", goodToken)
+		done <- res{f, st}
+	}()
+	// The handler holds a follow slot while it waits for the file.
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 1 })
+	// Now the ledger appears; the follow must proceed and stream.
+	writeLinked(t, ts.logDir, id, "", simpleRunEvents("succeeded")...)
+	select {
+	case r := <-done:
+		if r.status != 200 {
+			t.Fatalf("connect-race follow = %d, want 200", r.status)
+		}
+		if n := len(r.frames); n == 0 || r.frames[n-1].event != "done" {
+			t.Fatalf("connect-race frames = %+v", r.frames)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("connect-race follow never completed")
+	}
+
+	// An absent id 404s at once.
+	resp, _ := getFollow(t, ts, "/v1/runs/r-00000000000000ff/events?follow=1", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("absent id = %d, want 404", resp.StatusCode)
+	}
+
+	// A run that goes inactive WHILE a follow is waiting for its file stops: 404.
+	id2, err := ts.srv.runs.mint(ts.logDir, testInvoker, func() {}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done2 := make(chan int, 1)
+	go func() {
+		_, _, st, _ := streamFollow(context.Background(), ts.http.URL+"/v1/runs/"+id2+"/events?follow=1", goodToken)
+		done2 <- st
+	}()
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 1 })
+	ts.srv.runs.finish(id2, engine.Result{RunID: id2, Status: "failed"}, "run error", time.Now().UTC())
+	select {
+	case st := <-done2:
+		if st != http.StatusNotFound {
+			t.Fatalf("inactive-while-waiting = %d, want 404", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follow never stopped after the run went inactive")
+	}
+
+	// The wait is BOUNDED: a tiny FollowFileWait with a file that never appears
+	// answers 503 + Retry-After for an Active run that exists.
+	tsBound := followServerCfg(t, 1, func(c *Config) { c.FollowFileWait = 20 * time.Millisecond })
+	idB, err := tsBound.srv.runs.mint(tsBound.logDir, testInvoker, func() {}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	respB, _ := getFollow(t, tsBound, "/v1/runs/"+idB+"/events?follow=1", nil)
+	if respB.StatusCode != http.StatusServiceUnavailable || respB.Header.Get("Retry-After") == "" {
+		t.Fatalf("bounded wait = %d retry-after %q, want 503 + Retry-After", respB.StatusCode, respB.Header.Get("Retry-After"))
+	}
+}
+
+// TestFollow_ShutdownDrain: a file-only follow on a live-but-silent file ends
+// promptly on shutdown (not pinned to FollowMaxIdle), and a hosted run drains
+// its cancelled terminal to the follower.
+func TestFollow_ShutdownDrain(t *testing.T) {
+	// File-only: a non-terminal ledger with a long maxIdle would hang without
+	// the s.base watch; shutdown must abort it.
+	ts := followServerCfg(t, 1, func(c *Config) { c.FollowMaxIdle = 30 * time.Second })
+	writeLinked(t, ts.logDir, followRun, "", nonTerminalRunEvents()...)
+	done := make(chan sseFrame, 1)
+	go func() {
+		f, _, _, _ := streamFollow(context.Background(), ts.http.URL+"/v1/runs/"+followRun+"/events?follow=1", goodToken)
+		if len(f) > 0 {
+			done <- f[len(f)-1]
+		} else {
+			done <- sseFrame{}
+		}
+	}()
+	waitFor(t, func() bool { return len(ts.srv.followSlots) == 1 })
+	if err := ts.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case last := <-done:
+		if last.event != "end" {
+			t.Fatalf("file-only shutdown close = %+v, want end", last)
+		}
+		var cl apiclient.FollowClose
+		if err := json.Unmarshal([]byte(last.data), &cl); err != nil {
+			t.Fatal(err)
+		}
+		if cl.Reason != "aborted" {
+			t.Fatalf("file-only shutdown reason = %q, want aborted", cl.Reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("file-only follow did not end on shutdown (pinned to maxIdle?)")
+	}
+
+	// A connect-race WAIT also rides s.base: a hosted, Active run with no file
+	// yet, caught waiting when shutdown begins, ends promptly with 503 (the
+	// client is still connected) rather than hanging to FollowFileWait.
+	tsW := followServerCfg(t, 1, func(c *Config) { c.FollowFileWait = 30 * time.Second })
+	idW, err := tsW.srv.runs.mint(tsW.logDir, testInvoker, func() {}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone := make(chan int, 1)
+	go func() {
+		_, _, st, _ := streamFollow(context.Background(), tsW.http.URL+"/v1/runs/"+idW+"/events?follow=1", goodToken)
+		waitDone <- st
+	}()
+	waitFor(t, func() bool { return len(tsW.srv.followSlots) == 1 })
+	if err := tsW.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case st := <-waitDone:
+		if st != http.StatusServiceUnavailable {
+			t.Fatalf("connect-race wait on shutdown = %d, want 503", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("connect-race wait did not end on shutdown (pinned to FollowFileWait?)")
+	}
+
+	// Hosted: shutdown cancels the run, which appends its cancelled terminal;
+	// the follower reads it and closes done (NOT aborted).
+	ts2 := followServerCfg(t, 1, nil)
+	ts2.host.run = engineRun(t, ts2.logDir, gateExec{release: make(chan struct{})})
+	_, body := ts2.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	acc := decode[apiclient.RunAccepted](t, body)
+	path := filepath.Join(ts2.logDir, acc.RunID+".jsonl")
+	waitFor(t, func() bool { b, _ := os.ReadFile(path); return strings.Count(string(b), "\n") >= 2 })
+
+	framesCh := make(chan []sseFrame, 1)
+	go func() {
+		f, _, _, _ := streamFollow(context.Background(), ts2.http.URL+"/v1/runs/"+acc.RunID+"/events?follow=1", goodToken)
+		framesCh <- f
+	}()
+	waitFor(t, func() bool { return len(ts2.srv.followSlots) == 1 })
+	if err := ts2.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frames := <-framesCh:
+		n := len(frames)
+		if n == 0 || frames[n-1].event != "done" {
+			t.Fatalf("hosted shutdown close = %+v, want done", frames)
+		}
+		var sawCancelled bool
+		for _, f := range frames {
+			if strings.Contains(f.data, `"workflow_finished"`) && strings.Contains(f.data, "cancelled") {
+				sawCancelled = true
+			}
+		}
+		if !sawCancelled {
+			t.Fatalf("hosted follower never saw the cancelled terminal: %+v", frames)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("hosted follow did not drain on shutdown")
 	}
 }
 
