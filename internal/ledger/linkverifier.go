@@ -16,6 +16,12 @@ import (
 //
 // A LinkVerifier is not safe for concurrent use. Copying the value snapshots
 // its state.
+//
+// A REJECTED line can still change state: the first line a fresh verifier
+// sees fixes the chain's seq mode before the later checks run, even if one of
+// them then rejects it. A caller must therefore either treat the first
+// rejection as terminal, or Step a COPY and keep it only on success (as
+// Chain.Append does). The head and count are never moved by a rejected line.
 type LinkVerifier struct {
 	base           uint64
 	prevHash       string
@@ -24,22 +30,23 @@ type LinkVerifier struct {
 	seqMode        bool
 }
 
-// NewLinkVerifier returns a verifier for a chain from nothing (empty head)
-// whose first seq-carrying record must be base+1; a non-zero base fixes seq
-// mode, as Start.Base does.
-func NewLinkVerifier(base uint64) *LinkVerifier {
-	return NewLinkVerifierFrom(Start{Base: base})
-}
+// NewLinkVerifier returns a verifier for a chain from nothing: empty head, and
+// seq mode decided by its first line.
+func NewLinkVerifier() *LinkVerifier { return &LinkVerifier{} }
 
 // NewLinkVerifierFrom returns a verifier beginning at s: head s.Prev, first
-// seq s.Base+1.
-func NewLinkVerifierFrom(s Start) *LinkVerifier {
+// seq s.Base+1 (a non-zero Base fixes seq mode). It returns ErrBadStart for a
+// mixed Start, exactly as Open does.
+func NewLinkVerifierFrom(s Start) (*LinkVerifier, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
 	return &LinkVerifier{
 		base:           s.Base,
 		prevHash:       s.Prev,
 		seqEstablished: s.Base > 0,
 		seqMode:        s.Base > 0,
-	}
+	}, nil
 }
 
 // resumeLink rebuilds a verifier from a verified head and its resolved seq mode.
@@ -80,8 +87,16 @@ type LinkError struct {
 func (e *LinkError) Error() string {
 	switch e.Kind {
 	case LinkParse:
+		if e.Err == nil {
+			return "invalid record"
+		}
 		return e.Err.Error()
-	case LinkSeqMode, LinkSeq:
+	case LinkSeqMode:
+		if !e.ChainSeqMode {
+			return "chain is not in seq mode"
+		}
+		return fmt.Sprintf("seq must be %d", e.WantSeq)
+	case LinkSeq:
 		return fmt.Sprintf("seq must be %d", e.WantSeq)
 	default:
 		return fmt.Sprintf("line prev %q != chain head %q", e.LinePrev, e.Head)
@@ -94,7 +109,8 @@ func (e *LinkError) Unwrap() error { return e.Err }
 // Step verifies one raw record line (no trailing newline) against the chain
 // so far. On success it advances and returns the new head hash. On failure it
 // returns a *LinkError and leaves the head and count unchanged; the seq mode
-// may already have been established by the line, as it always has been.
+// may already have been established by the line (see LinkVerifier), so step a
+// copy if the verifier must survive a rejection.
 func (v *LinkVerifier) Step(raw []byte) (string, error) {
 	fields, perr := parseLineFields(raw)
 	if perr != nil {

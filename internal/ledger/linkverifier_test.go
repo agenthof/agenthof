@@ -17,7 +17,7 @@ func TestLinkVerifier_Step(t *testing.T) {
 	l1 := `{"prev":"","seq":1}`
 	l2 := fmt.Sprintf(`{"prev":%q,"seq":2}`, linkHash(l1))
 
-	v := NewLinkVerifier(0)
+	v := NewLinkVerifier()
 	h, err := v.Step([]byte(l1))
 	if err != nil || h != linkHash(l1) || v.Prev() != h || v.Count() != 1 {
 		t.Fatalf("l1: head=%q err=%v prev=%q count=%d", h, err, v.Prev(), v.Count())
@@ -50,12 +50,37 @@ func TestLinkVerifier_Step(t *testing.T) {
 		})
 	}
 
+	// Non-canonical and duplicate keys are rejected, and the sentinel
+	// survives LinkError.Unwrap (loadChain relies on it).
+	for _, bad := range []string{`{"prev":"","seq":1,"Prev":"x"}`, `{"prev":"","prev":"","seq":1}`} {
+		_, err := NewLinkVerifier().Step([]byte(bad))
+		var le *LinkError
+		if !errors.As(err, &le) || le.Kind != LinkParse || !errors.Is(err, errNonCanonicalKey) {
+			t.Fatalf("%s: err = %v, want LinkParse wrapping errNonCanonicalKey", bad, err)
+		}
+	}
+
 	// A non-zero base resumes mid-chain and fixes seq mode.
-	r := NewLinkVerifier(5)
-	if _, err := r.Step([]byte(`{"prev":"","seq":6}`)); err != nil {
+	r, err := NewLinkVerifierFrom(Start{Prev: linkHash("x"), Base: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Step([]byte(fmt.Sprintf(`{"prev":%q,"seq":6}`, linkHash("x")))); err != nil {
 		t.Fatalf("base 5 first line: %v", err)
 	}
-	if _, err := NewLinkVerifier(5).Step([]byte(`{"prev":"","seq":1}`)); err == nil {
-		t.Fatal("base 5 accepted seq 1")
+	if _, err := NewLinkVerifierFrom(Start{Base: 5}); !errors.Is(err, ErrBadStart) {
+		t.Fatalf("mixed Start err = %v, want ErrBadStart", err)
+	}
+}
+
+func TestLinkError_Messages(t *testing.T) {
+	if got := (&LinkError{}).Error(); got == "" {
+		t.Fatal("zero LinkError has empty message")
+	}
+	if got := (&LinkError{Kind: LinkSeqMode}).Error(); got != "chain is not in seq mode" {
+		t.Fatalf("not-in-seq-mode message = %q", got)
+	}
+	if got := (&LinkError{Kind: LinkSeqMode, ChainSeqMode: true, WantSeq: 4}).Error(); got != "seq must be 4" {
+		t.Fatalf("seq-mode message = %q", got)
 	}
 }

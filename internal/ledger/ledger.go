@@ -357,9 +357,10 @@ func (c *Chain) Append(line []byte) error {
 	// so the verifier state is only committed once the write has succeeded.
 	next := c.link
 	if _, err := next.Step(line); err != nil {
-		var le *LinkError
-		if !errors.As(err, &le) {
-			return err
+		// Step only ever returns a *LinkError.
+		le, _ := err.(*LinkError) //nolint:errorlint // Step's concrete error type; never wrapped
+		if le == nil {
+			return fmt.Errorf("ledger: invalid record: %w", err)
 		}
 		// prev is checked first here: a forged/forked probe must never
 		// reach the seq logic, and a call wrong on both counts is
@@ -376,8 +377,12 @@ func (c *Chain) Append(line []byte) error {
 			if !le.ChainSeqMode {
 				return fmt.Errorf("ledger: invalid record: chain is not in seq mode")
 			}
+			return fmt.Errorf("ledger: invalid record: seq must be %d", le.WantSeq)
+		case LinkSeq:
+			return fmt.Errorf("ledger: invalid record: seq must be %d", le.WantSeq)
+		default:
+			return fmt.Errorf("ledger: invalid record: %w", le)
 		}
-		return fmt.Errorf("ledger: invalid record: seq must be %d", le.WantSeq)
 	}
 
 	buf := make([]byte, len(line)+1)
@@ -563,7 +568,10 @@ func loadChain(r io.Reader, s Start) (records []Record, head Head, seqEstablishe
 		return nil, Head{Hash: s.Prev}, s.Base > 0, s.Base > 0, nil
 	}
 
-	v := NewLinkVerifierFrom(s)
+	v, verr := NewLinkVerifierFrom(s)
+	if verr != nil {
+		return nil, Head{}, false, false, verr
+	}
 	var byteOffset int64
 	fail := func(e error) ([]Record, Head, bool, bool, error) {
 		return records, Head{Hash: v.prevHash, Count: v.count}, v.seqEstablished, v.seqMode, e
