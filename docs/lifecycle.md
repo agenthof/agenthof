@@ -112,8 +112,10 @@ differ, and both are about *who* and *where from*:
   `forwarded_for` is unverified by construction.
 
 The decision "are you allowed?" (section 2) is made *before* the server
-answers: a refused run comes back as `403` with the recorded reason, and
-has a ledger like any other. An accepted run comes back `202` with its
+answers: a refused run comes back with the recorded reason and
+has a ledger like any other: `403` for an authorization refusal, `422` when
+the workflow is paused because a step's agent is disabled (see
+[`reference/serve.md`](reference/serve.md)). An accepted run comes back `202` with its
 id; the ledger is the progress view — `GET /v1/runs/{id}` for status,
 `/events` for the chain (with an honest `in_flight` while a record is
 mid-write), `/audit` for the same text `audit` prints. The command line

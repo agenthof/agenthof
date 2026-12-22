@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/agenthof/agenthof/internal/config"
 )
 
@@ -90,9 +92,9 @@ func TestSetEnabledRewritesYAML(t *testing.T) {
 	}
 }
 
-// The kill switch rewrites the agent file through a decode/re-encode, which
-// would silently drop a second YAML document or a null list element. It must
-// refuse such a file (checking the same rule the admission path applies)
+// The kill switch must refuse a file whose node view and decoded value can
+// diverge (a null list element) or that holds a second YAML document the
+// rewrite would drop, checking the same rule the admission path applies,
 // rather than rewrite it into a quietly different configuration.
 func TestSetEnabledRefusesLossyRewrite(t *testing.T) {
 	for name, body := range map[string]string{
@@ -185,10 +187,8 @@ func TestSetEnabledAtomic(t *testing.T) {
 	}
 }
 
-// TestSetEnabledPreservesToolGrantShape pins that the kill switch — which
-// round-trips the agent file through map[string]any, never through AgentDef —
-// leaves both grant forms parsing identically afterwards. This is why
-// ToolGrant needs no MarshalYAML.
+// TestSetEnabledPreservesToolGrantShape pins that the kill switch leaves
+// both grant forms parsing identically afterwards.
 func TestSetEnabledPreservesToolGrantShape(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "agents")
@@ -250,5 +250,161 @@ func TestRegistryWorkflowDisabledAgents(t *testing.T) {
 	}
 	if reg.WorkflowDisabledAgents("nope") != nil {
 		t.Fatal("unknown workflow must be nil")
+	}
+}
+
+func writeAgent(t *testing.T, body string) (root, p string) {
+	t.Helper()
+	root = t.TempDir()
+	dir := filepath.Join(root, "agents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p = filepath.Join(dir, "planner.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root, p
+}
+
+func decodedEnabled(t *testing.T, p string) bool {
+	t.Helper()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var def config.AgentDef
+	if err := yaml.Unmarshal(data, &def); err != nil {
+		t.Fatalf("file does not decode: %v\n%s", err, data)
+	}
+	return def.IsEnabled()
+}
+
+// The kill switch must set only the enabled value: scalars a map round-trip
+// would coerce (1.10, 0644, 0x1F), in fields the schema keeps, and comments
+// must survive.
+func TestSetEnabledPreservesOtherValues(t *testing.T) {
+	body := "# planner agent, edited by hand\n" +
+		"name: planner\n" +
+		"model: 1.10\n" +
+		"instruction: x\n" +
+		"exec:\n" +
+		"  allow:\n" +
+		"    - exe: /bin/tool\n" +
+		"      args_prefix: [0644, 1.10, 0x1F, \"1.10\"]\n" +
+		"nested:\n" +
+		"  # keep me\n" +
+		"  ver: 1.10\n"
+	root, p := writeAgent(t, body)
+	keep := []string{"model: 1.10", "args_prefix: [0644, 1.10, 0x1F, \"1.10\"]", "  ver: 1.10",
+		"# planner agent, edited by hand", "# keep me"}
+	for _, want := range []bool{false, true} {
+		if err := SetEnabled(root, "planner", want); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(p)
+		for _, k := range keep {
+			if !strings.Contains(string(data), k) {
+				t.Fatalf("enabled=%t: %q lost:\n%s", want, k, data)
+			}
+		}
+		if got := decodedEnabled(t, p); got != want {
+			t.Fatalf("enabled = %t, want %t:\n%s", got, want, data)
+		}
+	}
+}
+
+// On a file already in the encoder's layout, a disable then an enable changes
+// nothing but the enabled line.
+func TestSetEnabledOnlyEnabledLineDiffers(t *testing.T) {
+	body := "# c\nname: planner\nenabled: true\nmodel: 1.10\nexec:\n  allow:\n    - exe: /bin/tool\n      args_prefix: [0644]\n"
+	root, p := writeAgent(t, body)
+	if err := SetEnabled(root, "planner", false); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	if want := strings.Replace(body, "enabled: true", "enabled: false", 1); string(data) != want {
+		t.Fatalf("more than the enabled line changed:\n%s", data)
+	}
+	if err := SetEnabled(root, "planner", true); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ = os.ReadFile(p); string(data) != body {
+		t.Fatalf("enable did not restore the original:\n%s", data)
+	}
+}
+
+func TestSetEnabledAbsentKeyAdded(t *testing.T) {
+	body := "name: planner\nmodel: fast\ninstruction: x\n"
+	root, p := writeAgent(t, body)
+	if err := SetEnabled(root, "planner", false); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	if string(data) != body+"enabled: false\n" {
+		t.Fatalf("got:\n%s", data)
+	}
+}
+
+func TestSetEnabledPresentFlipped(t *testing.T) {
+	root, p := writeAgent(t, "name: planner\nenabled: true # on\nmodel: fast\n")
+	for _, want := range []bool{false, true} {
+		if err := SetEnabled(root, "planner", want); err != nil {
+			t.Fatal(err)
+		}
+		if got := decodedEnabled(t, p); got != want {
+			t.Fatalf("enabled = %t, want %t", got, want)
+		}
+	}
+	data, _ := os.ReadFile(p)
+	if !strings.Contains(string(data), "# on") {
+		t.Fatalf("line comment lost:\n%s", data)
+	}
+}
+
+// enabled supplied through a merge: the direct key overrides it and the
+// anchor's target is untouched.
+func TestSetEnabledOverridesMerge(t *testing.T) {
+	body := "base: &base\n  enabled: false\n  model: fast\nname: planner\n<<: *base\ninstruction: x\n"
+	root, p := writeAgent(t, body)
+	if got := decodedEnabled(t, p); got {
+		t.Fatal("fixture: merge should disable")
+	}
+	if err := SetEnabled(root, "planner", true); err != nil {
+		t.Fatal(err)
+	}
+	if !decodedEnabled(t, p) {
+		t.Fatal("direct key did not override the merged enabled")
+	}
+	data, _ := os.ReadFile(p)
+	if !strings.Contains(string(data), "base: &base\n  enabled: false\n") {
+		t.Fatalf("anchor target changed:\n%s", data)
+	}
+}
+
+// enabled aliasing an anchored value elsewhere: the alias node is replaced and
+// the anchor's target (also used by another key) is left alone.
+func TestSetEnabledAliasValue(t *testing.T) {
+	body := "flag: &f false\nname: planner\nenabled: *f\nother: *f\n"
+	root, p := writeAgent(t, body)
+	if err := SetEnabled(root, "planner", true); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	if !decodedEnabled(t, p) || !strings.Contains(string(data), "flag: &f false") || !strings.Contains(string(data), "other: *f") {
+		t.Fatalf("alias edit corrupted other nodes:\n%s", data)
+	}
+}
+
+// Fail closed: an anchored enabled whose aliases would be orphaned is refused
+// before any write, never silently left unflipped or half-written.
+func TestSetEnabledFailClosed(t *testing.T) {
+	body := "name: planner\nenabled: &e true\nother: *e\n"
+	root, p := writeAgent(t, body)
+	if err := SetEnabled(root, "planner", false); err == nil {
+		t.Fatal("want refusal for an anchored enabled value")
+	}
+	if data, _ := os.ReadFile(p); string(data) != body {
+		t.Fatalf("file changed despite refusal:\n%s", data)
 	}
 }

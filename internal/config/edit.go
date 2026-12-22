@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -1256,4 +1258,73 @@ func RevokeSpawn(agent *yaml.Node, role, workflow string) (GrantChange, error) {
 		removeItems(seq, match)
 	}
 	return GrantChange{Agent: change.Agent, Kind: "spawn", SpawnRole: role, SpawnWorkflow: workflow}, nil
+}
+
+// SetAgentEnabled sets the top-level `enabled` key of the agent file at
+// agentPath to the given bool, replacing only that value node (the key is
+// added when absent). Every other value and comment is preserved; the file is
+// re-serialized, so indentation and blank lines may change. An `enabled`
+// supplied through a `<<` merge is overridden by the direct key.
+//
+// It fails closed: before anything is written, the edited document is encoded
+// and decoded, the decoded agent must read the requested state, and the
+// decoded document minus `enabled` must equal the original's minus `enabled`
+// (so nothing but `enabled` changed). Otherwise an error is returned and the
+// file is untouched. An `enabled` value that carries a YAML anchor is refused,
+// since it may be aliased elsewhere and replacing it would orphan the alias.
+func SetAgentEnabled(agentPath string, enabled bool) error {
+	orig, err := os.ReadFile(agentPath)
+	if err != nil {
+		return err
+	}
+	var before map[string]any
+	if err := yaml.Unmarshal(orig, &before); err != nil {
+		return fmt.Errorf("%s: %w", agentPath, err)
+	}
+	delete(before, "enabled")
+	return editYAML(agentPath, false, func(root *yaml.Node) error {
+		val := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(enabled)}
+		found := false
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i].Value != "enabled" || isMergeKey(root.Content[i]) {
+				continue
+			}
+			old := root.Content[i+1]
+			if old.Anchor != "" {
+				return fmt.Errorf("%s: \"enabled\" carries a YAML anchor and may be aliased elsewhere; set enabled directly (not via an anchor) in the source config and re-apply", agentPath)
+			}
+			// Replace the value node (never edit through an alias), keeping
+			// its comments.
+			val.HeadComment, val.LineComment, val.FootComment = old.HeadComment, old.LineComment, old.FootComment
+			root.Content[i+1] = val
+			found = true
+			break
+		}
+		if !found {
+			root.Content = append(root.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "enabled"}, val)
+		}
+		// Verify the exact bytes that will be written decode to the requested
+		// state, so the kill switch can never report success without flipping.
+		out, err := EncodeConfigDoc(&yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}})
+		if err != nil {
+			return fmt.Errorf("%s: %w", agentPath, err)
+		}
+		var def AgentDef
+		if err := yaml.Unmarshal(out, &def); err != nil {
+			return fmt.Errorf("%s: the edited file does not decode: %w", agentPath, err)
+		}
+		if def.IsEnabled() != enabled {
+			return fmt.Errorf("%s: the edit did not take effect (enabled would read %t); set enabled directly in the source config and re-apply", agentPath, def.IsEnabled())
+		}
+		var after map[string]any
+		if err := yaml.Unmarshal(out, &after); err != nil {
+			return fmt.Errorf("%s: the edited file does not decode: %w", agentPath, err)
+		}
+		delete(after, "enabled")
+		if !reflect.DeepEqual(before, after) {
+			return fmt.Errorf("%s: the edit would change more than \"enabled\"; set enabled directly in the source config and re-apply", agentPath)
+		}
+		return nil
+	})
 }
