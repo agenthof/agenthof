@@ -456,6 +456,13 @@ func TestFollow_Cap(t *testing.T) {
 		t.Fatalf("429 must carry Retry-After")
 	}
 
+	// A bad cursor is validated before the cap: 400, not a misleading 429, even
+	// with the pool full.
+	respBad, _ := getFollow(t, ts, "/v1/runs/"+followRun+"/events?follow=1", map[string]string{"Last-Event-ID": "abc"})
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad cursor on a full pool = %d, want 400", respBad.StatusCode)
+	}
+
 	// A normal run still gets its slot: follows are a separate pool.
 	runResp, _ := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
 	if runResp.StatusCode != http.StatusAccepted {
@@ -469,6 +476,71 @@ func TestFollow_Cap(t *testing.T) {
 	waitFor(t, func() bool { return len(ts.srv.followSlots) == 2 })
 	c2()
 	c3()
+}
+
+// TestNegativeFollowBoundsAreRefused: each of the four follow knobs rejects a
+// negative value at New (zero means the default; negative is a configuration
+// error).
+func TestNegativeFollowBoundsAreRefused(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"max_follow_conns": func(c *Config) { c.MaxFollowConns = -1 },
+		"write_timeout":    func(c *Config) { c.FollowWriteTimeout = -time.Second },
+		"heartbeat":        func(c *Config) { c.FollowHeartbeat = -time.Second },
+		"file_wait":        func(c *Config) { c.FollowFileWait = -time.Second },
+	} {
+		cfg := Config{Auth: fakeAuth{}, Host: &fakeHost{}, Config: &fakeConfigHost{}, LogDir: t.TempDir(), MaxConcurrentRuns: 1}
+		mutate(&cfg)
+		if _, err := New(cfg); err == nil {
+			t.Errorf("%s: a negative follow bound must fail New", name)
+		}
+	}
+}
+
+// TestFollow_HeartbeatSurvivesWriteTimeout pins the default field relationship
+// (FollowHeartbeat > FollowWriteTimeout — 20s > 10s by default): a silent but
+// Active hosted run keeps beating across many write-timeout windows, because
+// the write deadline is armed PER FRAME, not once for the stream.
+func TestFollow_HeartbeatSurvivesWriteTimeout(t *testing.T) {
+	ts := followServerCfg(t, 1, func(c *Config) {
+		c.FollowHeartbeat = 300 * time.Millisecond
+		c.FollowWriteTimeout = 40 * time.Millisecond // heartbeat >> write timeout
+	})
+	release := make(chan struct{})
+	ts.host.run = engineRun(t, ts.logDir, gateExec{release: release})
+	_, body := ts.do(t, http.MethodPost, "/v1/runs", goodToken, runReq)
+	acc := decode[apiclient.RunAccepted](t, body)
+	path := filepath.Join(ts.logDir, acc.RunID+".jsonl")
+	waitFor(t, func() bool { b, _ := os.ReadFile(path); return strings.Count(string(b), "\n") >= 2 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ch := followLines(t, ctx, ts, acc.RunID)
+	comments := 0
+	deadline := time.After(3 * time.Second)
+loop:
+	for {
+		select {
+		case line, ok := <-ch:
+			if !ok {
+				break loop
+			}
+			if line == ":" {
+				comments++
+				if comments >= 3 {
+					break loop
+				}
+			}
+		case <-deadline:
+			break loop
+		}
+	}
+	cancel()
+	close(release)
+	ts.waitStatus(t, acc.RunID)
+	// 3 beats at 300ms span ~900ms, well past the 40ms write timeout: a
+	// once-armed (never reset) deadline would have killed the stream after one.
+	if comments < 3 {
+		t.Fatalf("silent hosted run beat %d times across the write timeout, want >= 3", comments)
+	}
 }
 
 // TestFollow_WriteDeadline: a client that never reads, with a multi-MB backfill

@@ -44,6 +44,13 @@ func sseData(raw []byte) string {
 // frame built from a single read of the ledger. A write failure means the
 // client is gone and stops the stream.
 func (s *Server) followEvents(w http.ResponseWriter, r *http.Request, id string) {
+	// A bad cursor is a 400 regardless of load: validate it before the cap, so
+	// a full pool does not turn a malformed request into a misleading 429.
+	from, err := followCursor(r)
+	if err != nil {
+		http.Error(w, "invalid resume cursor", http.StatusBadRequest)
+		return
+	}
 	// A follow is a read: cap it against its OWN pool, never a run slot, so a
 	// flood of readers cannot exhaust fds and starve the governed write path.
 	// Acquire before any header is written, so an over-cap follow is a clean
@@ -57,11 +64,6 @@ func (s *Server) followEvents(w http.ResponseWriter, r *http.Request, id string)
 	}
 	defer func() { <-s.followSlots }()
 
-	from, err := followCursor(r)
-	if err != nil {
-		http.Error(w, "invalid resume cursor", http.StatusBadRequest)
-		return
-	}
 	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
@@ -128,6 +130,13 @@ func (s *Server) followEvents(w http.ResponseWriter, r *http.Request, id string)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	// Arm the deadline before the header flush too: a keep-alive conn whose send
+	// buffer is already full would otherwise block this first flush unbounded
+	// while holding a follow-slot token.
+	if err := rc.SetWriteDeadline(time.Now().Add(s.cfg.FollowWriteTimeout)); err != nil {
+		s.logger.Debug("run follow: set write deadline failed", "run", id, "err", err)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	lastWrite := time.Now()
 	if err := rc.Flush(); err != nil {
@@ -167,6 +176,10 @@ func (s *Server) followEvents(w http.ResponseWriter, r *http.Request, id string)
 
 	// A hosted run drains through its own cancelled terminal (see merged above);
 	// a file-only tail has no run context, so it rides merged to end on shutdown.
+	// If merged is ALREADY cancelled when shutdown catches a file-only follow of
+	// an already-terminal ledger, Follow checks ctx first and returns aborted
+	// with zero records emitted — honest (the client got no stale snapshot), and
+	// closeFollow still writes the whole-ledger verdict from its own read.
 	followCtx := r.Context()
 	if alive == nil {
 		followCtx = merged
