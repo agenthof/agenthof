@@ -119,6 +119,10 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request, _ identity.In
 	if !ok {
 		return
 	}
+	if v := r.URL.Query().Get("follow"); v == "1" || v == "true" {
+		s.followEvents(w, r, id)
+		return
+	}
 	events, head, verr, found, err := readLedger(s.cfg.LogDir, id)
 	if err != nil {
 		s.logger.Error("run ledger read failed", "run", id, "err", err)

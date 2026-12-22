@@ -234,12 +234,47 @@ type Config struct {
 	// MaxConcurrentRuns slot for up to ApprovalTimeout, so this cap bounds
 	// the slots one invoker can park only when it is below MaxConcurrentRuns.
 	MaxPendingPerInvoker int
+	// FollowPoll is how often a followed run-event stream (?follow=1) looks
+	// for new records; zero means DefaultFollowPoll.
+	FollowPoll time.Duration
+	// FollowMaxIdle ends a followed stream of a run this process does not
+	// host once its ledger has not grown for this long; zero means
+	// DefaultFollowMaxIdle. It never applies to a run this process hosts
+	// (a paused ask can sit silent past it). The default is well above
+	// DefaultApprovalTimeout; New does not enforce a relation.
+	FollowMaxIdle time.Duration
+	// MaxFollowConns caps followed streams (?follow=1) in flight; a follow
+	// beyond it answers 429 with Retry-After and no stream. It is a SEPARATE
+	// pool from MaxConcurrentRuns — a follow is a read and must never consume a
+	// run slot, so a flood of readers cannot starve the governed write path.
+	// Zero means DefaultMaxFollowConns.
+	MaxFollowConns int
+	// FollowWriteTimeout bounds one followed-stream frame write: a client that
+	// stalls past it errors the write, which stops the stream and returns the
+	// goroutine rather than wedging it on a dead socket. Zero means
+	// DefaultFollowWriteTimeout.
+	FollowWriteTimeout time.Duration
+	// FollowHeartbeat is how often a followed stream emits an SSE comment while
+	// the run is silent, so a paused ask (silent up to ApprovalTimeout) keeps
+	// the connection and its proxies alive. Zero means DefaultFollowHeartbeat.
+	FollowHeartbeat time.Duration
+	// FollowFileWait bounds how long a followed stream of a run this process
+	// hosts waits for the run's ledger to appear before it is served — the run
+	// is registered in the table before its log is created, so a just-started
+	// run must not 404. Zero means DefaultFollowFileWait.
+	FollowFileWait time.Duration
 }
 
 // Defaults for the pause bounds in Config.
 const (
 	DefaultApprovalTimeout      = 5 * time.Minute
 	DefaultMaxPendingPerInvoker = 4
+	DefaultFollowPoll           = 200 * time.Millisecond
+	DefaultFollowMaxIdle        = 10 * time.Minute
+	DefaultMaxFollowConns       = 128
+	DefaultFollowWriteTimeout   = 10 * time.Second
+	DefaultFollowHeartbeat      = 20 * time.Second
+	DefaultFollowFileWait       = 2 * time.Second
 )
 
 // Server is the API over one log directory and one control ledger.
@@ -251,7 +286,10 @@ type Server struct {
 	cancel context.CancelFunc
 	runs   *runTable
 	slots  chan struct{}
-	mux    *http.ServeMux
+	// followSlots caps followed streams in flight, SEPARATE from slots: a
+	// follow is a read and must never consume a run slot.
+	followSlots chan struct{}
+	mux         *http.ServeMux
 
 	// lifecycle orders reserve() against Shutdown: a run either starts
 	// before the drain (and is cancelled with the rest) or sees it.
@@ -280,6 +318,33 @@ func New(cfg Config) (*Server, error) {
 	if cfg.ApprovalTimeout < 0 || cfg.MaxPendingPerInvoker < 0 {
 		return nil, errors.New("serve: ApprovalTimeout and MaxPendingPerInvoker must not be negative (zero means the default)")
 	}
+	if cfg.FollowPoll < 0 || cfg.FollowMaxIdle < 0 {
+		return nil, errors.New("serve: FollowPoll and FollowMaxIdle must not be negative (zero means the default)")
+	}
+	if cfg.MaxFollowConns < 0 {
+		return nil, errors.New("serve: MaxFollowConns must not be negative (zero means the default)")
+	}
+	if cfg.FollowWriteTimeout < 0 || cfg.FollowHeartbeat < 0 || cfg.FollowFileWait < 0 {
+		return nil, errors.New("serve: FollowWriteTimeout, FollowHeartbeat and FollowFileWait must not be negative (zero means the default)")
+	}
+	if cfg.FollowPoll == 0 {
+		cfg.FollowPoll = DefaultFollowPoll
+	}
+	if cfg.FollowMaxIdle == 0 {
+		cfg.FollowMaxIdle = DefaultFollowMaxIdle
+	}
+	if cfg.MaxFollowConns == 0 {
+		cfg.MaxFollowConns = DefaultMaxFollowConns
+	}
+	if cfg.FollowWriteTimeout == 0 {
+		cfg.FollowWriteTimeout = DefaultFollowWriteTimeout
+	}
+	if cfg.FollowHeartbeat == 0 {
+		cfg.FollowHeartbeat = DefaultFollowHeartbeat
+	}
+	if cfg.FollowFileWait == 0 {
+		cfg.FollowFileWait = DefaultFollowFileWait
+	}
 	if cfg.ApprovalTimeout == 0 {
 		cfg.ApprovalTimeout = DefaultApprovalTimeout
 	}
@@ -289,7 +354,8 @@ func New(cfg Config) (*Server, error) {
 	base, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg: cfg, logger: obs.OrDiscard(cfg.Logger), base: base, cancel: cancel,
-		runs: newRunTable(), slots: make(chan struct{}, cfg.MaxConcurrentRuns), mux: http.NewServeMux(),
+		runs: newRunTable(), slots: make(chan struct{}, cfg.MaxConcurrentRuns),
+		followSlots: make(chan struct{}, cfg.MaxFollowConns), mux: http.NewServeMux(),
 	}
 	s.routes()
 	return s, nil

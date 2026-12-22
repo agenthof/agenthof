@@ -52,8 +52,6 @@ package ledger
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -170,13 +168,9 @@ type Record struct{ Raw []byte }
 
 // Chain is a writable handle on an open ledger file.
 type Chain struct {
-	f              *os.File
-	mode           LockMode
-	base           uint64
-	prevHash       string
-	count          int
-	seqEstablished bool
-	seqMode        bool
+	f    *os.File
+	mode LockMode
+	link LinkVerifier
 }
 
 // lineFields is the minimal shape needed to verify the chain; every
@@ -216,6 +210,14 @@ func parseLineFields(raw []byte) (lineFields, error) {
 // differently to this verifier than to a case-sensitive one: a duplicate key,
 // or a key outside lowercase [a-z0-9_].
 var errNonCanonicalKey = errors.New("ledger: non-canonical or duplicate top-level key")
+
+// IsNonCanonicalKeyError reports whether err is (or wraps, via LinkError) the
+// non-canonical-or-duplicate-key rejection. Such a record is a broken chain at
+// any position — never a torn tail — so a reader that decides torn-vs-broken on
+// the final line (loadChain, and the run-log follower) must keep treating it as
+// broken even when it is last. The sentinel itself stays unexported; this
+// predicate is the only supported way to ask.
+func IsNonCanonicalKeyError(err error) bool { return errors.Is(err, errNonCanonicalKey) }
 
 // canonicalKey reports whether k is non-empty and entirely [a-z0-9_].
 func canonicalKey(k string) bool {
@@ -310,9 +312,8 @@ func OpenFrom(path string, mode LockMode, s Start) (*Chain, error) {
 		return nil, err
 	}
 	return &Chain{
-		f: f, mode: mode, base: s.Base,
-		prevHash: head.Hash, count: head.Count,
-		seqEstablished: seqEstablished, seqMode: seqMode,
+		f: f, mode: mode,
+		link: resumeLink(s.Base, head, seqEstablished, seqMode),
 	}, nil
 }
 
@@ -346,42 +347,50 @@ func Create(path string, mode LockMode) (*Chain, error) {
 }
 
 // Prev returns the current chain head hash ("" for an empty chain).
-func (c *Chain) Prev() string { return c.prevHash }
+func (c *Chain) Prev() string { return c.link.prevHash }
 
 // Count returns the number of records verified/appended so far.
-func (c *Chain) Count() int { return c.count }
+func (c *Chain) Count() int { return c.link.count }
 
 // Base returns the number of records before the chain's Start (0 for a chain
 // from nothing); the next seq-carrying record must be Base+Count+1.
-func (c *Chain) Base() uint64 { return c.base }
+func (c *Chain) Base() uint64 { return c.link.base }
 
 // Append writes line (WITHOUT a trailing newline) to the ledger. It
 // refuses (an anti-fork guard) if line's embedded "prev" does not
 // match the current head, and, once the chain's seq mode is
 // established, enforces contiguous "seq" values or their absence.
 func (c *Chain) Append(line []byte) error {
-	fields, err := parseLineFields(line)
-	if err != nil {
-		return fmt.Errorf("ledger: invalid record: %w", err)
-	}
-	// prev is checked first: a forged/forked probe must never reach the
-	// seq logic, and a call wrong on both counts is reported as a fork.
-	if *fields.Prev != c.prevHash {
-		return fmt.Errorf("ledger: refusing append: line prev %q != chain head %q", *fields.Prev, c.prevHash)
-	}
-	// Decide seq mode into locals — a rejected call must never mutate
-	// chain state, so c.seqEstablished/c.seqMode are only committed
-	// below, alongside prevHash/count, once the write has succeeded.
-	seqEstablished, seqMode := c.seqEstablished, c.seqMode
-	if !seqEstablished {
-		seqMode = fields.Seq != nil
-	}
-	if seqMode {
-		if fields.Seq == nil || *fields.Seq != c.base+uint64(c.count+1) {
-			return fmt.Errorf("ledger: invalid record: seq must be %d", c.base+uint64(c.count+1))
+	// Verify into a copy — a rejected call must never mutate chain state,
+	// so the verifier state is only committed once the write has succeeded.
+	next := c.link
+	if _, err := next.Step(line); err != nil {
+		// Step only ever returns a *LinkError.
+		le, _ := err.(*LinkError) //nolint:errorlint // Step's concrete error type; never wrapped
+		if le == nil {
+			return fmt.Errorf("ledger: invalid record: %w", err)
 		}
-	} else if fields.Seq != nil {
-		return fmt.Errorf("ledger: invalid record: chain is not in seq mode")
+		// prev is checked first here: a forged/forked probe must never
+		// reach the seq logic, and a call wrong on both counts is
+		// reported as a fork.
+		if le.Kind != LinkPrev && le.Kind != LinkParse && le.LinePrev != c.link.prevHash {
+			le = &LinkError{Kind: LinkPrev, LinePrev: le.LinePrev, Head: c.link.prevHash}
+		}
+		switch le.Kind {
+		case LinkParse:
+			return fmt.Errorf("ledger: invalid record: %w", le.Err)
+		case LinkPrev:
+			return fmt.Errorf("ledger: refusing append: line prev %q != chain head %q", le.LinePrev, le.Head)
+		case LinkSeqMode:
+			if !le.ChainSeqMode {
+				return fmt.Errorf("ledger: invalid record: chain is not in seq mode")
+			}
+			return fmt.Errorf("ledger: invalid record: seq must be %d", le.WantSeq)
+		case LinkSeq:
+			return fmt.Errorf("ledger: invalid record: seq must be %d", le.WantSeq)
+		default:
+			return fmt.Errorf("ledger: invalid record: %w", le)
+		}
 	}
 
 	buf := make([]byte, len(line)+1)
@@ -393,11 +402,7 @@ func (c *Chain) Append(line []byte) error {
 	if err := c.f.Sync(); err != nil {
 		return err
 	}
-	sum := sha256.Sum256(line)
-	c.prevHash = hex.EncodeToString(sum[:])
-	c.count++
-	c.seqEstablished = true
-	c.seqMode = seqMode
+	c.link = next
 	return nil
 }
 
@@ -519,9 +524,8 @@ func Resume(f *os.File, mode LockMode, s Start) (*Chain, []Record, error) {
 		return nil, records, err
 	}
 	return &Chain{
-		f: f, mode: mode, base: s.Base,
-		prevHash: head.Hash, count: head.Count,
-		seqEstablished: seqEstablished, seqMode: seqMode,
+		f: f, mode: mode,
+		link: resumeLink(s.Base, head, seqEstablished, seqMode),
 	}, records, nil
 }
 
@@ -572,14 +576,13 @@ func loadChain(r io.Reader, s Start) (records []Record, head Head, seqEstablishe
 		return nil, Head{Hash: s.Prev}, s.Base > 0, s.Base > 0, nil
 	}
 
-	prevHash := s.Prev
-	var count int
+	v, verr := NewLinkVerifierFrom(s)
+	if verr != nil {
+		return nil, Head{}, false, false, verr
+	}
 	var byteOffset int64
 	fail := func(e error) ([]Record, Head, bool, bool, error) {
-		return records, Head{Hash: prevHash, Count: count}, seqEstablished, seqMode, e
-	}
-	if s.Base > 0 {
-		seqEstablished, seqMode = true, true
+		return records, Head{Hash: v.prevHash, Count: v.count}, v.seqEstablished, v.seqMode, e
 	}
 	n := len(lines)
 	for i, ln := range lines {
@@ -589,35 +592,22 @@ func loadChain(r io.Reader, s Start) (records []Record, head Head, seqEstablishe
 		if isFinal && (!ln.terminated || bytes.IndexByte(ln.raw, 0) >= 0) {
 			return fail(&TornError{Offset: byteOffset})
 		}
-		fields, perr := parseLineFields(ln.raw)
-		if perr != nil {
-			// A complete, newline-terminated record with bad keys is not a
-			// truncated write, even as the final line.
-			if errors.Is(perr, errNonCanonicalKey) {
-				return fail(&ChainBrokenError{Line: i + 1})
+		if _, serr := v.Step(ln.raw); serr != nil {
+			var le *LinkError
+			if errors.As(serr, &le) && le.Kind == LinkParse {
+				// A complete, newline-terminated record with bad keys is not a
+				// truncated write, even as the final line.
+				if errors.Is(le.Err, errNonCanonicalKey) {
+					return fail(&ChainBrokenError{Line: i + 1})
+				}
+				if isFinal {
+					return fail(&TornError{Offset: byteOffset})
+				}
 			}
-			if isFinal {
-				return fail(&TornError{Offset: byteOffset})
-			}
 			return fail(&ChainBrokenError{Line: i + 1})
 		}
-		if !seqEstablished {
-			seqMode = fields.Seq != nil
-			seqEstablished = true
-		} else if seqMode != (fields.Seq != nil) {
-			return fail(&ChainBrokenError{Line: i + 1})
-		}
-		if seqMode && *fields.Seq != s.Base+uint64(i+1) {
-			return fail(&ChainBrokenError{Line: i + 1})
-		}
-		if *fields.Prev != prevHash {
-			return fail(&ChainBrokenError{Line: i + 1})
-		}
-		sum := sha256.Sum256(ln.raw)
-		prevHash = hex.EncodeToString(sum[:])
-		count++
 		byteOffset += int64(len(ln.raw)) + 1
 		records = append(records, Record{Raw: ln.raw})
 	}
-	return records, Head{Hash: prevHash, Count: count}, seqEstablished, seqMode, nil
+	return records, Head{Hash: v.prevHash, Count: v.count}, v.seqEstablished, v.seqMode, nil
 }

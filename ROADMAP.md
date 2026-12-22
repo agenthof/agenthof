@@ -299,6 +299,9 @@ The governed core is real and runnable today:
   request came from (`origin`) as provenance beside the verified
   identity. `run`, `audit` and `investigate` take `--server`, so the CLI
   is a client of the same API.
+  A run's ledger can also be followed live over the same API
+  (`GET /v1/runs/{id}/events?follow=1`, Server-Sent Events, resumable), ending
+  with the ledger's own integrity and completeness verdict.
   Configuration changes over the same API: `apply --server` posts the
   configuration with a compare-and-swap on the installed hash, is
   authorized against the installed roles, and is recorded with where it
