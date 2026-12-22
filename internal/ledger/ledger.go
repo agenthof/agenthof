@@ -211,6 +211,14 @@ func parseLineFields(raw []byte) (lineFields, error) {
 // or a key outside lowercase [a-z0-9_].
 var errNonCanonicalKey = errors.New("ledger: non-canonical or duplicate top-level key")
 
+// IsNonCanonicalKeyError reports whether err is (or wraps, via LinkError) the
+// non-canonical-or-duplicate-key rejection. Such a record is a broken chain at
+// any position — never a torn tail — so a reader that decides torn-vs-broken on
+// the final line (loadChain, and the run-log follower) must keep treating it as
+// broken even when it is last. The sentinel itself stays unexported; this
+// predicate is the only supported way to ask.
+func IsNonCanonicalKeyError(err error) bool { return errors.Is(err, errNonCanonicalKey) }
+
 // canonicalKey reports whether k is non-empty and entirely [a-z0-9_].
 func canonicalKey(k string) bool {
 	if k == "" {
