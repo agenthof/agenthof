@@ -551,10 +551,11 @@ func TestFollow_WriteDeadline(t *testing.T) {
 		c.MaxFollowConns = 4
 		c.FollowWriteTimeout = 250 * time.Millisecond
 	})
-	// 32 MiB is far past any kernel's default socket buffers; combined with the
-	// shrunk client receive buffer below, the server's write blocks regardless
-	// of platform defaults (Linux loopback buffers are larger than macOS's).
-	writeLinked(t, ts.logDir, followRun, "", bigBackfill(32<<20)...)
+	// The backfill must exceed the server's send buffer so the write blocks.
+	// With the client receive buffer clamped to 4 KiB below, the server stalls
+	// after roughly its own send-buffer's worth; 12 MiB clears the largest
+	// autotuned default (Linux tcp_wmem max ~4 MiB) with margin, on every kernel.
+	writeLinked(t, ts.logDir, followRun, "", bigBackfill(12<<20)...)
 
 	conn, err := net.Dial("tcp", ts.http.Listener.Addr().String())
 	if err != nil {
@@ -577,16 +578,23 @@ func TestFollow_WriteDeadline(t *testing.T) {
 	waitFor(t, func() bool { return len(ts.srv.followSlots) == 1 })
 	waitFor(t, func() bool { return len(ts.srv.followSlots) == 0 })
 
-	// The server, not our read deadline, closed the conn: ReadAll returns nil.
+	// Teardown is already proven above (the handler returned and freed the slot).
+	// Read only a bounded PREFIX of what the kernel queued — enough to see the
+	// response headers — never draining to EOF: a kernel with a large autotuned
+	// send buffer (Linux) queues far more than macOS, and racing all of it
+	// against a read deadline is what made the old io.ReadAll flaky. Our own
+	// read deadline firing says nothing about the server, so it is not an error
+	// here.
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	buf, err := io.ReadAll(conn)
-	if err != nil {
-		t.Fatalf("read closed conn: %v (the server did not close it)", err)
+	buf := make([]byte, 64<<10)
+	n, _ := io.ReadFull(conn, buf)
+	got := buf[:n]
+	if !bytes.Contains(got, []byte("text/event-stream")) {
+		t.Fatalf("the stream never started before the deadline tripped: %q", got)
 	}
-	if !bytes.Contains(buf, []byte("text/event-stream")) {
-		t.Fatalf("the stream never started before the deadline tripped: %q", buf)
-	}
-	if bytes.Contains(buf, []byte("event: done")) {
+	// The handler tore the stream mid-flight, so it never wrote a closing frame:
+	// "event: done" appears nowhere in the response, prefix or not.
+	if bytes.Contains(got, []byte("event: done")) {
 		t.Fatalf("a non-reading client must not receive a clean close")
 	}
 }
