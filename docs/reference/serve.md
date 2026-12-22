@@ -53,7 +53,7 @@ All bodies are JSON except `/audit`, which is plain text.
 |---|---|
 | `POST /v1/runs` `{"role","workflow","input"}` | Starts a run. Answers `202` `{run_id, status:"running"}` with a `Location` header, or a **recorded refusal**: `403` `{run_id, status:"refused", reason}` when the role, workflow, ownership or groups say no (the same reasons `run` prints), `422` when the workflow is paused because a step's agent is disabled (`reason` names the workflow and the agent; checked only after the caller is authorized, so an unauthorized caller gets the `403` and learns nothing about the workflow's state), when nothing is installed under the control root (`reason: no configuration installed`), the installed configuration does not validate, the installed pointer is not the install the control ledger records last (`configuration not on record`), the ledger is damaged or unreadable (`configuration not verifiable`), or — with a key pinned beside the control ledger — the signature does not verify (`configuration not verified: …`). A refusal is a run: it has an id and a ledger. A body missing a field is `400` and a body over 1 MiB is `413`, neither of them a run. `429` with `Retry-After` when `--max-concurrent-runs` are in flight; `503` with `Retry-After: 1` when another process holds the configuration lock past the timeout (`installed configuration is busy; retry` — no run id, nothing recorded); `503` while shutting down. |
 | `GET /v1/runs/{id}` | `{run_id, status, reason, started, finished, output_sha, output_preview}`. `status` is `running`, `succeeded`, `failed`, `refused`, `cancelled`, or `incomplete` (a ledger with no final event — the process ended before the run did). `reason` is the recorded reason for a refused, failed or cancelled run. Runs this process did not start are read from their ledger on disk. |
-| `GET /v1/runs/{id}/events` | The run's ledger: `{events, head, integrity, broken_line}`. `integrity` is `verified`, `torn`, `broken` (with the 1-based `broken_line`), or `in_flight` — a record caught mid-write on a run that is still running here, which the next read will see whole. The verified prefix is always returned. `completeness` is the run's own completeness verdict — `complete`, `gap` (with `completeness_detail`), `unterminated`, `no-claim`, or `in_flight`: no final event yet because this server is still running the run; absent when integrity failed. `anchor` is the run's own anchor state — one of `not-anchored`, `verified`, `mismatch` or `unverifiable` — read from the `<run-id>.anchor` file beside the ledger, with `anchor_detail` naming the first cause when it is not `verified` or `not-anchored`; absent when integrity failed. It is reached **offline** under the server's own pin, `anchor.pub` beside its control ledger, read on each call: the API takes no key parameter, the log is never asked (a read route makes no outbound call), and with no `anchor.pub` an anchored run reads `unverifiable` — never tampering. The closed enum has no `as served` word: that state needs the log and belongs to `agenthof audit verify <run-id>`. |
+| `GET /v1/runs/{id}/events` | The run's ledger: `{events, head, integrity, broken_line}`. `integrity` is `verified`, `torn`, `broken` (with the 1-based `broken_line`), or `in_flight` — a record caught mid-write on a run that is still running here, which the next read will see whole. The verified prefix is always returned. `completeness` is the run's own completeness verdict — `complete`, `gap` (with `completeness_detail`), `unterminated`, `no-claim`, or `in_flight`: no final event yet because this server is still running the run; absent when integrity failed. `anchor` is the run's own anchor state — one of `not-anchored`, `verified`, `mismatch` or `unverifiable` — read from the `<run-id>.anchor` file beside the ledger, with `anchor_detail` naming the first cause when it is not `verified` or `not-anchored`; absent when integrity failed. It is reached **offline** under the server's own pin, `anchor.pub` beside its control ledger, read on each call: the API takes no key parameter, the log is never asked (a read route makes no outbound call), and with no `anchor.pub` an anchored run reads `unverifiable` — never tampering. The closed enum has no `as served` word: that state needs the log and belongs to `agenthof audit verify <run-id>`. With `?follow=1` the same records stream live as Server-Sent Events instead (resumable with `Last-Event-ID` or `?from`); see the streaming note under the limits below. |
 | `GET /v1/runs/{id}/receipt` | The ask receipt — the grounding-aware receipt the local `ask` prints after an answered run (its enforced-by-construction and agent-asserted blocks), rebuilt from the run's own ledger. The response is JSON `{receipt, text}`: `text` is the server-rendered human form a CLI client prints byte-for-byte, `receipt` the structured form (`receipt/1`) a TUI consumes. Open to any authenticated caller, like `/audit` — it is run evidence (grounding, door counts, verdicts), never the answer body. Distinct from `/audit`, which is where the consent pair rides. Only an ask-orchestrator run has one: a non-ask run id is `400`, an unknown run `404`, a run still in flight renders its outcome (no `409`), and a finished torn or broken ledger is `422`. |
 | `GET /v1/runs/{id}/audit` | Exactly what `agenthof audit <id>` prints, rendered by the server — including the line that names the install that put the run's config in place, which needs the control ledger the server has. The verdict also travels in the `Agenthof-Integrity` header so `audit --server` can exit as the local command does. The completeness verdict travels in the `Agenthof-Completeness` header — the verdict the local command exits on, the worst in the run's delegation tree (`gap`, else `unterminated`, else the run's own; `in_flight` while this server runs it) — so `audit --server` exits `11`/`12` as the local command does; a child's torn or broken ledger makes the `Agenthof-Integrity` header read `torn`/`broken` for the same reason, and a child ledger that cannot be read at all (the `subtree:` line says `integrity error`) reads `broken` in the header — the header's values stay `verified`, `in_flight`, `torn`, `broken`. The anchor state travels in the `Agenthof-Anchor` header — the worst in the run's delegation tree (`mismatch`, else `unverifiable`, else the run's own), the same four-word enum, offline under the server's pin as above — so `audit --server` exits `6`/`7` as the local command does; the text carries the `ledger anchor:` line the local command prints. A server that predates the header sends none, which a client reads as `not-anchored`. The text carries one `subtree:` line per child. |
 | `GET /v1/runs` | `{runs: [{run_id, status}]}` — hosted runs and every run log on disk. |
@@ -248,8 +248,44 @@ mid-step; its ledger then has no final event and reads back as
   running the header says `in_flight` while the text says `UNTERMINATED`,
   for the same reason the integrity header and text can disagree.
 - The table of hosted runs is kept for the life of the process.
-- Streaming (`?follow=1`) is not offered; poll `GET /v1/runs/{id}` or
-  read `/events`.
+- **Live event streaming (`GET /v1/runs/{id}/events?follow=1`).** The same
+  ledger, as a Server-Sent Events stream (`Content-Type: text/event-stream`)
+  instead of one snapshot. It is plain HTTP, so any client that reads a
+  response body line by line can consume it. It is a read of the ledger under
+  the same authentication as the snapshot `/events`, and carries the same
+  records the snapshot returns: no new authority and no new event kind.
+  - Each record is one frame: `id: <n>` (the record's 1-based position in the
+    ledger), `data: <the record as JSON>`, then a blank line. The `data` line
+    is one line: a bare CR or LF inside a record becomes a space, so a
+    frame is not guaranteed byte-identical to the stored line; do not rehash
+    frames client-side.
+  - Resume with the `Last-Event-ID: <n>` header (which SSE clients send
+    on reconnect) or `?from=<n>`: the stream continues strictly after record
+    `n`, with no gap and no duplicate. A cursor that is not a number is `400`.
+  - The stream ends with one closing frame whose `data` is
+    `{reason, head, integrity, completeness, broken_line}`, read from the whole
+    ledger at close. `event: done` means the run reached a terminal record.
+    `event: end` means the stream ended without one (`reason` is
+    `unterminated` or `aborted`: the run left this process still unfinished,
+    the stream sat idle too long on a run this server does not host, or the
+    client or server went away). If the chain fails verification, an
+    `event: integrity` frame (`{"broken_line": n}`) comes first and the
+    closing frame is an `end` with `reason: broken` and `broken_line` set.
+    These verdicts are the ledger's own limited evidence, not proof against
+    tampering. An empty `integrity` means no verdict was reached (the closing
+    read failed), not a clean ledger: treat anything other than `verified` as
+    not known clean.
+  - While a run is quiet (a paused `ask`, for example) the server sends an SSE
+    comment line (`:`) about every 20 seconds, so the connection and any proxy
+    in between stay open.
+  - A follow sent right after `POST /v1/runs` waits up to about 2 seconds for
+    the run's ledger file to appear, rather than answering a spurious `404`.
+  - Answers before the stream starts: `404` for an unknown run; `400` for a
+    bad cursor; `429` with `Retry-After` when the follow-connection cap
+    (128 streams) is full, a pool separate from `--max-concurrent-runs`;
+    `503` with `Retry-After` for a run that exists here but whose ledger is not
+    ready yet, or while the server is shutting down. A client that stops
+    reading is dropped after a 10-second write timeout.
 - A run cancelled in the brief window between steps while its gateway is
   starting is recorded as `failed` (the gateway start failing), not
   `cancelled` — a narrow residual; the common case (cancel during a step)

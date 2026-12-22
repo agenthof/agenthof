@@ -562,7 +562,7 @@ flag and exit-code reference.
 | hash-chained ledger + `audit` / `audit verify`; a finished run's receipt anchored into a transparency log on demand or by a sweep, its proof beside the ledger (`audit anchor --run` / `--pending`) | enforced capabilities beyond the tool allowlist (the proxy allowlists which tools an agent may reach; it does not otherwise constrain what the agent's own code does) |
 | RBAC by group; linear workflow + fail-back | multi-resource / cross-repo scope |
 | cross-run + control incident timeline (`investigate`) + config-join on `audit <run-id>` | DAG workflows |
-| `agenthof serve`: runs over an authenticated API, every call attributed to the token's human; `origin` provenance on the run ledger; `/events`, server-rendered `/audit`, `investigate` over the API; `run`/`audit`/`investigate --server` | config changes over the API; streaming events; a finer read permission; token refresh for long runs; a client-certificate corroborator for `origin` |
+| `agenthof serve`: runs over an authenticated API, every call attributed to the token's human; `origin` provenance on the run ledger; `/events`, server-rendered `/audit`, `investigate` over the API; `run`/`audit`/`investigate --server`; live event streaming (`?follow=1`) | config changes over the API; a finer read permission; token refresh for long runs; a client-certificate corroborator for `origin` |
 | | SIEM / multi-org investigation at scale |
 
 Only shipped behavior is a guarantee.
