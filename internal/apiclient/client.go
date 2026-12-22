@@ -571,7 +571,7 @@ func parseFollow(ctx context.Context, r io.Reader, onEvent func(id uint64, raw [
 	}
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 && (err == nil || !errors.Is(err, io.EOF)) {
+		if err == nil {
 			l := string(bytes.TrimRight(line, "\r\n"))
 			switch {
 			case l == "":
@@ -604,7 +604,7 @@ func parseFollow(ctx context.Context, r io.Reader, onEvent func(id uint64, raw [
 			if ctx.Err() != nil {
 				return FollowClose{}, ctx.Err()
 			}
-			if errors.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return FollowClose{}, ErrStreamClosedWithoutClose
 			}
 			return FollowClose{}, fmt.Errorf("server: %w", err)

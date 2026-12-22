@@ -1,9 +1,11 @@
 package apiclient
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -222,5 +224,70 @@ func TestFollowEvents_CtxCancel(t *testing.T) {
 	_, err := c.FollowEvents(ctx, "r-1", 0, func(uint64, []byte) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFollowEvents_MidStreamDrop(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		br := bufio.NewReader(conn)
+		for {
+			l, err := br.ReadString('\n')
+			if err != nil || l == "\r\n" {
+				break
+			}
+		}
+		frame := "id: 1\ndata: {}\n\n"
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(frame), frame)
+		_ = conn.Close()
+	}()
+	c := New("http://"+ln.Addr().String(), "tok", nil)
+	evs, _, err := collect(t, c, 0)
+	if !errors.Is(err, ErrStreamClosedWithoutClose) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+}
+
+func TestFollowEvents_ParsePins(t *testing.T) {
+	cases := []struct {
+		name, body string
+		wantEvents []string
+		wantErr    string
+	}{
+		{"multi-line data joins with newline", "id: 1\ndata: a\ndata: b\n\nevent: done\ndata: {}\n\n", []string{"a\nb"}, ""},
+		{"comment-only frame ignored", ":\n\nevent: done\ndata: {}\n\n", nil, ""},
+		{"malformed done", "event: done\ndata: not-json\n\n", nil, "malformed closing frame"},
+		{"malformed end", "event: end\ndata: [\n\n", nil, "malformed closing frame"},
+		{"data without id", "data: {}\n\n", nil, "malformed event id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := sseServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprint(w, tc.body) })
+			evs, _, err := collect(t, c, 0)
+			if tc.wantErr == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			var got []string
+			for _, e := range evs {
+				got = append(got, e.raw)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.wantEvents) {
+				t.Fatalf("events = %v, want %v", got, tc.wantEvents)
+			}
+		})
 	}
 }
