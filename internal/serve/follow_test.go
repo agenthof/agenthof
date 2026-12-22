@@ -551,13 +551,22 @@ func TestFollow_WriteDeadline(t *testing.T) {
 		c.MaxFollowConns = 4
 		c.FollowWriteTimeout = 250 * time.Millisecond
 	})
-	writeLinked(t, ts.logDir, followRun, "", bigBackfill(8<<20)...)
+	// 32 MiB is far past any kernel's default socket buffers; combined with the
+	// shrunk client receive buffer below, the server's write blocks regardless
+	// of platform defaults (Linux loopback buffers are larger than macOS's).
+	writeLinked(t, ts.logDir, followRun, "", bigBackfill(32<<20)...)
 
 	conn, err := net.Dial("tcp", ts.http.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
+	// Shrink the client's receive buffer and never read it, so the server's send
+	// buffer fills quickly and the write stalls deterministically — not reliant
+	// on the kernel's default buffer size.
+	if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
 	req := "GET /v1/runs/" + followRun + "/events?follow=1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + goodToken + "\r\n\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {
 		t.Fatal(err)

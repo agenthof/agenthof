@@ -116,6 +116,19 @@ type Head struct {
 // record, so a chain broken after it still closes as "end" with Reason broken
 // (preceded by an "integrity" frame). BrokenLine is set whenever the closing
 // read finds the chain broken.
+//
+// An EMPTY Integrity means NO verdict was reached — the closing whole-ledger
+// read itself failed or the ledger vanished — NOT a clean result. A consumer
+// must treat Integrity != "verified" (empty included) as "not known clean",
+// never read a missing verdict as success.
+//
+// The per-record frames before the close carry each event's bytes on a
+// "data:" line, CR/LF-sanitized for SSE framing (a bare CR or LF in the record
+// becomes a space). So for a record that held a bare CR the delivered bytes are
+// NOT byte-identical to the on-disk ledger line; a consumer must not assume a
+// record frame round-trips to the stored bytes for a client-side hash check.
+// (The engine's own json.Marshal output never contains a bare CR, so this bites
+// only a non-engine writer — but the wire contract must state it.)
 type FollowClose struct {
 	Reason       string `json:"reason"`
 	Head         Head   `json:"head"`
