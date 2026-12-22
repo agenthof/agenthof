@@ -100,6 +100,27 @@ type Head struct {
 	Count int    `json:"count"`
 }
 
+// FollowClose is the data of the closing frame of a followed run-event
+// stream (GET .../events?follow=1, text/event-stream). The stream carries
+// three named SSE events:
+//
+//   - "done": the stream ended normally; data is a FollowClose.
+//   - "end": the stream ended without the run finishing; data is a
+//     FollowClose.
+//   - "integrity": the followed chain failed verification; data is
+//     {"broken_line":N}, the 1-based line of the first bad record.
+//
+// Reason is one of terminal, unterminated, broken or aborted. Head is the
+// last verified head, and Integrity and Completeness are the verdicts at
+// close. BrokenLine is set only when Reason is broken.
+type FollowClose struct {
+	Reason       string `json:"reason"`
+	Head         Head   `json:"head"`
+	Integrity    string `json:"integrity"`
+	Completeness string `json:"completeness"`
+	BrokenLine   int    `json:"broken_line,omitempty"`
+}
+
 // Integrity verdicts for a run ledger as the API reads it. IntegrityInFlight
 // is a torn tail on a run this process is still writing — a record caught
 // mid-write, not damage; it becomes torn or verified once the run ends.

@@ -184,3 +184,22 @@ func TestGrantRequestModeTriState(t *testing.T) {
 		t.Errorf("absent mode was serialised: %s", data)
 	}
 }
+
+func TestFollowCloseRoundTrip(t *testing.T) {
+	in := FollowClose{Reason: "broken", Head: Head{Hash: "abc", Count: 4}, Integrity: "broken", Completeness: "", BrokenLine: 3}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out FollowClose
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out != in {
+		t.Fatalf("round trip = %+v, want %+v", out, in)
+	}
+	b, _ = json.Marshal(FollowClose{Reason: "terminal", Head: Head{Hash: "h", Count: 2}, Integrity: "ok", Completeness: "complete"})
+	if strings.Contains(string(b), "broken_line") {
+		t.Fatalf("broken_line not omitted when 0: %s", b)
+	}
+}

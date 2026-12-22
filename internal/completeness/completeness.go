@@ -35,6 +35,15 @@ type Report struct {
 	DoorCalls int    // Complete: door events accounted across every step
 }
 
+// IsRunTerminal reports whether an event of eventType, sitting in a ledger of
+// recordCount records, is the run's final event: workflow_finished at any
+// position, or run_refused when it is the only record (a refusal is a whole
+// run in one event). It is the positional rule run readers use to decide a
+// run has ended; Check applies the two kinds separately and is unaffected.
+func IsRunTerminal(eventType string, recordCount int) bool {
+	return eventType == "workflow_finished" || (eventType == "run_refused" && recordCount == 1)
+}
+
 func gap(detail string) Report { return Report{Verdict: Gap, Detail: detail} }
 
 // doorTypes are the gateway-recorded events a step's door_calls counts.

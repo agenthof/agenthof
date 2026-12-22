@@ -224,3 +224,22 @@ func TestLine(t *testing.T) {
 		}
 	}
 }
+
+func TestIsRunTerminal(t *testing.T) {
+	cases := []struct {
+		typ   string
+		count int
+		want  bool
+	}{
+		{"workflow_finished", 1, true},
+		{"workflow_finished", 5, true},
+		{"run_refused", 1, true},
+		{"run_refused", 3, false},
+		{"step_started", 1, false},
+	}
+	for _, c := range cases {
+		if got := IsRunTerminal(c.typ, c.count); got != c.want {
+			t.Errorf("IsRunTerminal(%q, %d) = %v, want %v", c.typ, c.count, got, c.want)
+		}
+	}
+}
