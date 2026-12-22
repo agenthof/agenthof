@@ -232,12 +232,23 @@ type Config struct {
 	// MaxConcurrentRuns slot for up to ApprovalTimeout, so this cap bounds
 	// the slots one invoker can park only when it is below MaxConcurrentRuns.
 	MaxPendingPerInvoker int
+	// FollowPoll is how often a followed run-event stream (?follow=1) looks
+	// for new records; zero means DefaultFollowPoll.
+	FollowPoll time.Duration
+	// FollowMaxIdle ends a followed stream of a run this process does not
+	// host once its ledger has not grown for this long; zero means
+	// DefaultFollowMaxIdle. It never applies to a run this process hosts
+	// (a paused ask can sit silent past it). It is kept well above
+	// ApprovalTimeout.
+	FollowMaxIdle time.Duration
 }
 
 // Defaults for the pause bounds in Config.
 const (
 	DefaultApprovalTimeout      = 5 * time.Minute
 	DefaultMaxPendingPerInvoker = 4
+	DefaultFollowPoll           = 200 * time.Millisecond
+	DefaultFollowMaxIdle        = 10 * time.Minute
 )
 
 // Server is the API over one log directory and one control ledger.
@@ -277,6 +288,15 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.ApprovalTimeout < 0 || cfg.MaxPendingPerInvoker < 0 {
 		return nil, errors.New("serve: ApprovalTimeout and MaxPendingPerInvoker must not be negative (zero means the default)")
+	}
+	if cfg.FollowPoll < 0 || cfg.FollowMaxIdle < 0 {
+		return nil, errors.New("serve: FollowPoll and FollowMaxIdle must not be negative (zero means the default)")
+	}
+	if cfg.FollowPoll == 0 {
+		cfg.FollowPoll = DefaultFollowPoll
+	}
+	if cfg.FollowMaxIdle == 0 {
+		cfg.FollowMaxIdle = DefaultFollowMaxIdle
 	}
 	if cfg.ApprovalTimeout == 0 {
 		cfg.ApprovalTimeout = DefaultApprovalTimeout
