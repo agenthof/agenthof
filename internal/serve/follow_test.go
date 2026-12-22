@@ -91,6 +91,15 @@ func TestFollow_StreamsAndCloses(t *testing.T) {
 			t.Fatalf("frame %d: %+v", i, frames[i])
 		}
 	}
+	raw, err := os.ReadFile(filepath.Join(ts.logDir, followRun+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ln := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+		if frames[i].data != ln {
+			t.Fatalf("frame %d data %q != ledger line %q", i, frames[i].data, ln)
+		}
+	}
 	last := frames[4]
 	if last.event != "done" {
 		t.Fatalf("closing %+v", last)
@@ -233,5 +242,108 @@ func TestFollow_UndecodableAgreesWithSnapshot(t *testing.T) {
 func TestSSEDataStripsLineBreaks(t *testing.T) {
 	if got := sseData([]byte("{\"a\":\r1,\n\"b\":2}")); strings.ContainsAny(got, "\r\n") {
 		t.Fatalf("%q", got)
+	}
+}
+
+// TestFollow_PostTerminalCorruption: the follower stops at the first terminal
+// record, but the closing frame carries the whole-file verdict, so it agrees
+// with the snapshot.
+func TestFollow_PostTerminalCorruption(t *testing.T) {
+	ts := followServer(t)
+	writeLinked(t, ts.logDir, followRun, "", simpleRunEvents("succeeded")...)
+	f, err := os.OpenFile(filepath.Join(ts.logDir, followRun+".jsonl"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"type":"step_started","prev":"bogus"}` + "\n" + `{"type":"step_started","prev":"bogus2"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	_, body := ts.do(t, http.MethodGet, "/v1/runs/"+followRun+"/events", goodToken, nil)
+	ev := decode[apiclient.RunEvents](t, body)
+	if ev.Integrity != apiclient.IntegrityBroken || ev.BrokenLine == 0 {
+		t.Fatalf("async %+v", ev)
+	}
+	_, frames := getFollow(t, ts, "/v1/runs/"+followRun+"/events?follow=1", nil)
+	n := len(frames)
+	if n < 2 || frames[n-2].event != "integrity" || frames[n-1].event != "end" {
+		t.Fatalf("frames %+v", frames)
+	}
+	var br struct {
+		BrokenLine int `json:"broken_line"`
+	}
+	if err := json.Unmarshal([]byte(frames[n-2].data), &br); err != nil {
+		t.Fatal(err)
+	}
+	var cl apiclient.FollowClose
+	if err := json.Unmarshal([]byte(frames[n-1].data), &cl); err != nil {
+		t.Fatal(err)
+	}
+	if br.BrokenLine != ev.BrokenLine || cl.Reason != "broken" || cl.BrokenLine != ev.BrokenLine || cl.Integrity != apiclient.IntegrityBroken {
+		t.Fatalf("stream line %d close %+v, async %+v", br.BrokenLine, cl, ev)
+	}
+}
+
+// TestFollow_CRInRecordIsOneFrame: a bare CR is legal JSON whitespace and an
+// SSE line terminator; through the handler it must not split a frame.
+func TestFollow_CRInRecordIsOneFrame(t *testing.T) {
+	ts := followServer(t)
+	path := filepath.Join(ts.logDir, followRun+".jsonl")
+	writeLinked(t, ts.logDir, followRun, "", simpleRunEvents("succeeded")...)
+	b, _ := os.ReadFile(path)
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	// Rewrite line 1 with a CR after the opening brace, then relink the rest
+	// by writing a fresh single-record terminal ledger instead.
+	lines = lines[:1]
+	lines[0] = "{\r" + lines[0][1:]
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.http.URL+"/v1/runs/"+followRun+"/events?follow=1", nil)
+	req.Header.Set("Authorization", "Bearer "+goodToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	// Split the way an SSE client does: CRLF, CR and LF are all terminators.
+	norm := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(body))
+	var dataLines int
+	for _, ln := range strings.Split(norm, "\n") {
+		if strings.HasPrefix(ln, "data: ") && !strings.Contains(ln, `"reason"`) {
+			dataLines++
+			if !strings.HasPrefix(ln, `data: { "time"`) && !strings.HasPrefix(ln, `data: { `) {
+				t.Fatalf("data line %q", ln)
+			}
+		} else if ln != "" && !strings.HasPrefix(ln, "id: ") && !strings.HasPrefix(ln, "event: ") && !strings.HasPrefix(ln, "data: ") {
+			t.Fatalf("stray line %q injected by a split record in %q", ln, norm)
+		}
+	}
+	if dataLines != 1 {
+		t.Fatalf("want exactly one record frame, got %d in %q", dataLines, norm)
+	}
+}
+
+func TestFollow_CursorPrecedenceAndParam(t *testing.T) {
+	ts := followServer(t)
+	writeLinked(t, ts.logDir, followRun, "", simpleRunEvents("succeeded")...)
+	_, frames := getFollow(t, ts, "/v1/runs/"+followRun+"/events?follow=1&from=0", map[string]string{"Last-Event-ID": "3"})
+	if len(frames) != 2 || frames[0].id != "4" {
+		t.Fatalf("Last-Event-ID must win over ?from: %+v", frames)
+	}
+	for _, v := range []string{"0", "false", "no"} {
+		resp, body := ts.do(t, http.MethodGet, "/v1/runs/"+followRun+"/events?follow="+v, goodToken, nil)
+		if resp.Header.Get("Content-Type") == "text/event-stream" || !strings.Contains(string(body), `"events"`) {
+			t.Fatalf("follow=%s must be the async snapshot: %s", v, body)
+		}
+	}
+	for _, v := range []string{"1", "true"} {
+		resp, _ := getFollow(t, ts, "/v1/runs/"+followRun+"/events?follow="+v, nil)
+		if resp.Header.Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("follow=%s did not stream", v)
+		}
 	}
 }

@@ -112,7 +112,10 @@ type Head struct {
 //
 // Reason is one of terminal, unterminated, broken or aborted. Head is the
 // last verified head, and Integrity and Completeness are the verdicts at
-// close. BrokenLine is set only when Reason is broken.
+// close, read from the whole ledger: the follower stops at the first terminal
+// record, so a chain broken after it still closes as "end" with Reason broken
+// (preceded by an "integrity" frame). BrokenLine is set whenever the closing
+// read finds the chain broken.
 type FollowClose struct {
 	Reason       string `json:"reason"`
 	Head         Head   `json:"head"`

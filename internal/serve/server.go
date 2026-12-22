@@ -238,8 +238,8 @@ type Config struct {
 	// FollowMaxIdle ends a followed stream of a run this process does not
 	// host once its ledger has not grown for this long; zero means
 	// DefaultFollowMaxIdle. It never applies to a run this process hosts
-	// (a paused ask can sit silent past it). It is kept well above
-	// ApprovalTimeout.
+	// (a paused ask can sit silent past it). The default is well above
+	// DefaultApprovalTimeout; New does not enforce a relation.
 	FollowMaxIdle time.Duration
 }
 

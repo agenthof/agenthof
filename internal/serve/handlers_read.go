@@ -119,7 +119,7 @@ func (s *Server) getEvents(w http.ResponseWriter, r *http.Request, _ identity.In
 	if !ok {
 		return
 	}
-	if r.URL.Query().Get("follow") != "" {
+	if v := r.URL.Query().Get("follow"); v == "1" || v == "true" {
 		s.followEvents(w, r, id)
 		return
 	}

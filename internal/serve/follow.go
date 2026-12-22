@@ -97,13 +97,24 @@ func (s *Server) followEvents(w http.ResponseWriter, r *http.Request, id string)
 	s.closeFollow(id, end, frame)
 }
 
-// closeFollow writes the closing frame: done for a finished run, end for one
-// that stopped or was abandoned, and for a broken chain an integrity frame
-// naming the bad line first. The verdicts come from one read of the ledger.
+// closeFollow writes the closing frame from one read of the whole ledger, so
+// the verdict agrees with the snapshot even where the follower stopped early
+// (it stops at the first terminal record): a broken chain closes as an
+// integrity frame naming the bad line and then an end frame with reason
+// broken, whatever stopped the follower; otherwise done for a finished run and
+// end for one that stopped or was abandoned.
 func (s *Server) closeFollow(id string, end runstream.End, frame func(string, ...any) error) {
 	events, head, verr, found, err := readLedger(s.cfg.LogDir, id)
 	if err != nil || !found {
-		s.logger.Error("run ledger read failed", "run", id, "err", err)
+		if err != nil {
+			s.logger.Error("run ledger read failed at stream close", "run", id, "err", err)
+		} else {
+			s.logger.Warn("run ledger vanished before stream close", "run", id)
+		}
+		// No verdict can be given; say the stream ended without claiming one.
+		if data, merr := json.Marshal(apiclient.FollowClose{Reason: end.Reason}); merr == nil {
+			_ = frame("event: end\ndata: %s\n\n", data)
+		}
 		return
 	}
 	integrity, line := s.integrityOf(id, verr)
@@ -111,29 +122,30 @@ func (s *Server) closeFollow(id string, end runstream.End, frame func(string, ..
 	if verr == nil {
 		comp = completeness.Check(events)
 	}
-	if end.Reason == runstream.ReasonBroken && end.BrokenLine > 0 {
-		line = end.BrokenLine
+	reason, name := end.Reason, "end"
+	if integrity == apiclient.IntegrityBroken {
+		reason = runstream.ReasonBroken
+		if line == 0 {
+			line = end.BrokenLine
+		}
+	} else {
+		line = 0
+		if reason == runstream.ReasonTerminal {
+			name = "done"
+		}
 	}
-	cl := apiclient.FollowClose{
-		Reason:       end.Reason,
+	data, err := json.Marshal(apiclient.FollowClose{
+		Reason:       reason,
 		Head:         apiclient.Head{Hash: head.Hash, Count: head.Count},
 		Integrity:    integrity,
 		Completeness: s.completenessOf(id, comp),
 		BrokenLine:   line,
-	}
-	if end.Reason != runstream.ReasonBroken {
-		cl.BrokenLine = 0
-	}
-	data, err := json.Marshal(cl)
+	})
 	if err != nil {
 		return
 	}
-	name := "end"
-	if end.Reason == runstream.ReasonTerminal {
-		name = "done"
-	}
-	if end.Reason == runstream.ReasonBroken {
-		if frame("event: integrity\ndata: {\"broken_line\":%d}\n\n", cl.BrokenLine) != nil {
+	if integrity == apiclient.IntegrityBroken {
+		if frame("event: integrity\ndata: {\"broken_line\":%d}\n\n", line) != nil {
 			return
 		}
 	}

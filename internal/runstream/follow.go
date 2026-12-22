@@ -32,7 +32,7 @@ import (
 
 // Event is one emitted run-log record: its 1-based record count (the stable id
 // a client resumes from, == ledger head count) and the record's exact on-disk
-// bytes without the trailing newline. The handler CR/NUL-guards Raw before SSE
+// bytes without the trailing newline. The handler CR/LF-guards Raw before SSE
 // framing; this package does not.
 type Event struct {
 	ID  uint64
