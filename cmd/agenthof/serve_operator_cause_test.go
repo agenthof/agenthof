@@ -18,7 +18,7 @@ import (
 )
 
 // A serve-hosted apply prints to io.Discard, so an I/O fault's full cause
-// must reach the operator's log. The recorded reason is not changed here.
+// must reach the operator's log while the recorded reason is path-free.
 func TestServeApplyIOFaultLogsTheFullCause(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	h, ctl, logs := newConfigHost(t, true)
@@ -97,6 +97,19 @@ func TestServeApplyWireErrorsAreScrubbedAndLogged(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), store) {
 		t.Fatalf("the operator log lost the full error:\n%s", logs.String())
+	}
+	// The recorded reason of the rejection names the staged file relative to
+	// the staging copy, never the copy itself.
+	ev := controlEvents(t, ctl)
+	last := ev[len(ev)-1]
+	if last.Outcome != "rejected" || last.Reason == nil {
+		t.Fatalf("recorded %+v", last)
+	}
+	if strings.Contains(last.Reason.Message, ".staging-") || strings.Contains(last.Reason.Message, store) {
+		t.Fatalf("the recorded reason names the staging copy: %q", last.Reason.Message)
+	}
+	if want := "agents/coder.yaml: open agents/coder.yaml: permission denied"; last.Reason.Message != want {
+		t.Fatalf("recorded reason\n got %q\nwant %q", last.Reason.Message, want)
 	}
 }
 

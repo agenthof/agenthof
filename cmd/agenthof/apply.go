@@ -82,6 +82,10 @@ type applySource interface {
 	// for itself, so a future source cannot silently skip the identity check
 	// by escaping a concrete type assertion.
 	verifyStaged() bool
+	// sourceDir is the host directory the proposal is read from, "" for a
+	// source that has none. Its read errors name it, so the recorded reason
+	// must strip it.
+	sourceDir() string
 }
 
 // dirSource is a configuration directory, read once by StageSnapshot.
@@ -93,6 +97,9 @@ func (d dirSource) Hash() (string, error)              { return hashConfigDir(st
 // verifyStaged is false: a directory is read once by StageSnapshot, whose
 // copy is HashDir-identical to the source by construction.
 func (d dirSource) verifyStaged() bool { return false }
+
+// sourceDir is the --config directory.
+func (d dirSource) sourceDir() string { return string(d) }
 
 // bundleSource is an in-memory proposal whose bytes the client already
 // hashed; applyConfig requires the staged copy to hash exactly as the
@@ -106,6 +113,9 @@ func (b bundleSource) Hash() (string, error)              { return config.HashFi
 // may fold a name or normalize a rune, so the staged copy must hash as the
 // proposal before anything installs.
 func (b bundleSource) verifyStaged() bool { return true }
+
+// sourceDir is "": a bundle has no host directory.
+func (b bundleSource) sourceDir() string { return "" }
 
 // applyPrecondition is the compare-and-swap on the installed pointer. nil
 // means none (the CLI without --if-installed). ExpectNone: proceed only if
@@ -691,10 +701,12 @@ func (a *applyRun) ioError(err error) applyOutcome {
 }
 
 // roots is the host directories this apply works under: the control root, the
-// installed store, and the staging copy once one exists. The printed line keeps
-// the full error; the recorded reason names files relative to these.
+// installed store, the source directory (a relative --config is named as given,
+// which no type-driven strip can rescue) and the staging copy once one exists.
+// The printed line keeps the full error; the recorded reason names files
+// relative to these.
 func (a *applyRun) roots() cmdRoots {
-	return rootsFor(a.req.ControlLog, "", "", "").with(a.res.Staging)
+	return rootsFor(a.req.ControlLog, a.req.Source.sourceDir(), "", "").with(a.res.Staging)
 }
 
 // hashFailure records a hash that could not be computed after
