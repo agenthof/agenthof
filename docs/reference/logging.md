@@ -62,7 +62,8 @@ The operational log is held to the same line as the ledger: no injected
 provider key, no resource credential, no minted upstream token, no per-run
 token, no `Authorization` header value, no artifact body, and no upstream URL
 (a URL can carry a secret in its query string). A transport error is reduced
-to a fixed message plus its class for that reason. This is pinned by a test
+to a fixed message plus its class for that reason (the adapter fault noted
+above is the one exception, and logs only the host network error). This is pinned by a test
 that captures the log at `debug`, in both formats, across the success and
 failure branches of the model, tool, and exec doors, and asserts that no
 secret appears raw, Base64-encoded as a Basic credential, or as a prefix.
