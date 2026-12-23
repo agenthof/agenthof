@@ -230,7 +230,13 @@ func resolveRunConfig(controlLog, verifyKey string, mode verifyMode) (cfg config
 			// it returned — one ledger read.
 			refusal, storeErr = pinnedVerify(controlLog, hash, pub, mode)
 		} else {
-			_, _, refusal = vouchInstalled(controlLog, hash)
+			var records []ledger.Record
+			records, _, refusal = vouchInstalled(controlLog, hash)
+			if refusal == nil && control.InAdoptedLineage(records) {
+				// An adopted configuration is trusted only through the
+				// control plane's signature, so it never runs unpinned.
+				refusal = notVerifiable("adopted configuration and no pinned key; restore " + verifyPubPath(controlLog))
+			}
 		}
 		return cfg, hash, true, nil, refusal, storeErr
 	}()

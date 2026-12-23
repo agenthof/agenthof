@@ -361,11 +361,32 @@ func recordedInstall(controlLog, hash string) (installFacts, *verifyRefusal) {
 	if refusal != nil {
 		return installFacts{}, refusal
 	}
+	if last.Action == "adopted" {
+		return adoptedFacts(records, hash)
+	}
 	logID, err := control.GenesisLogID(records)
 	if err != nil {
 		return installFacts{}, notVerifiable(err.Error())
 	}
 	return installFacts{LogID: logID, Version: last.Seq, At: last.Time.UTC()}, nil
+}
+
+// adoptedFacts is the install's account for a snapshot this root adopted from
+// a control plane: the log_id, version and installed_at that plane signed,
+// read from the adopted record — the local ledger's identity and position say
+// nothing about them. It fails closed: no record, no payload, or a payload
+// that does not validate is not verifiable, naming the remedy.
+func adoptedFacts(records []ledger.Record, hash string) (installFacts, *verifyRefusal) {
+	unusable := notVerifiable("adopted record for " + hash + " carries no usable control-plane facts; run: agenthof config adopt")
+	d, ok := control.LastAdopted(records, hash)
+	if !ok || control.ValidateAdopted(d.Adopted) != nil {
+		return installFacts{}, unusable
+	}
+	t, err := d.Adopted.Time()
+	if err != nil {
+		return installFacts{}, unusable
+	}
+	return installFacts{LogID: d.Adopted.ControlLogID, Version: d.Adopted.Version, At: t}, nil
 }
 
 // judgeFloor applies the staleness floor to a signature that VERIFIED as the
