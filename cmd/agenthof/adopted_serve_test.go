@@ -125,6 +125,9 @@ func TestServeAnswers422WhenAdopted(t *testing.T) {
 	if code != http.StatusUnprocessableEntity || res.Status != apiclient.ApplyRejected || res.ReasonCode != control.CodeConfigAdopted || res.Reason != msgAdoptedLineage {
 		t.Fatalf("apply: %d %+v", code, res)
 	}
+	if res.ConfigHash == "" || res.Head == nil {
+		t.Fatalf("apply refusal must carry config_hash and head: %+v", res)
+	}
 	if evs := controlEvents(t, h.Ctl); len(evs) != n+1 {
 		t.Fatalf("apply refusal recorded %d events", len(evs)-n)
 	} else if e := evs[n]; e.Action != "apply" || e.Outcome != "refused" || e.Reason == nil || e.Reason.Code != control.CodeConfigAdopted {
@@ -155,7 +158,7 @@ func TestServeAnswers422WhenAdopted(t *testing.T) {
 		if code != http.StatusUnprocessableEntity || g.Outcome != apiclient.GrantRefused || g.Reason != control.CodeConfigAdopted {
 			t.Fatalf("%s: %d %+v", phase.name, code, g)
 		}
-		if evs := controlEvents(t, h.Ctl); len(evs) != n+1 || evs[n].Outcome != "refused" {
+		if evs := controlEvents(t, h.Ctl); len(evs) != n+1 || evs[n].Outcome != "refused" || evs[n].Reason == nil || evs[n].Reason.Code != control.CodeConfigAdopted {
 			t.Fatalf("%s: recorded %d events", phase.name, len(evs)-n)
 		}
 	}
@@ -167,6 +170,21 @@ func TestApplyViaServerPrintsTheAdoptedRefusal(t *testing.T) {
 	t.Setenv("AGENTHOF_SERVER", "")
 	h := adoptedRoot(t)
 	hs := adoptedDoor(t, h.Ctl)
+	// The wire answer the client prints from: 422 rejected carrying the code.
+	bundle, err := config.ReadBundle(pullSample(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]string, len(bundle))
+	for rel, data := range bundle {
+		files[rel] = string(data)
+	}
+	raw, _ := json.Marshal(map[string]any{"files": files})
+	wc, _, wb := doAdopted(t, http.MethodPost, hs.URL+"/v1/config/apply", string(raw), map[string]string{"If-Match": h.Hash})
+	var wres apiclient.ApplyResult
+	if err := json.Unmarshal([]byte(wb), &wres); err != nil || wc != http.StatusUnprocessableEntity || wres.Status != apiclient.ApplyRejected || wres.ReasonCode != control.CodeConfigAdopted {
+		t.Fatalf("wire answer %d %q (%v)", wc, wb, err)
+	}
 	var out bytes.Buffer
 	code := cmdApply([]string{"--config", pullSample(t), "--server", hs.URL, "--token", "tok", "--if-installed", h.Hash}, &out)
 	if code != 1 || !strings.Contains(out.String(), "apply: "+msgAdoptedLineage) {

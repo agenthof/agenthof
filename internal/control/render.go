@@ -95,9 +95,6 @@ func label(rec record) string {
 			}
 			return fmt.Sprintf("adopted config %s from control ledger %s version %d", rec.ConfigHash, origin.Clean(rec.Adopted.ControlLogID), rec.Adopted.Version)
 		}
-		if rec.Outcome == "refused" {
-			return "adopt refused"
-		}
 		return "adopt " + rec.Outcome
 	case "seal":
 		// A successful seal is the last record of the segment it closes; the

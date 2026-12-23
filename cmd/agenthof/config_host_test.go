@@ -281,6 +281,7 @@ func TestPullStatusCoversEveryKind(t *testing.T) {
 		pullStoreUnusable: serve.PullStoreUnusable, pullNotBundleable: serve.PullNotBundleable,
 		pullLedgerDamaged: serve.PullLedgerDamaged, pullBusy: serve.PullBusy, pullNotRecorded: serve.PullNotRecorded,
 		pullNotSigned: serve.PullNotSigned,
+		pullAdopted:   serve.PullAdopted,
 	}
 	for k, s := range want {
 		if got := pullStatus(k); got != s {

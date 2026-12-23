@@ -130,7 +130,6 @@ func applyResult(o applyOutcome) apiclient.ApplyResult {
 		// A rejection the client can read: the code names the refusal, since
 		// Errors (what a rejected apply otherwise prints) is empty here.
 		res.Status = apiclient.ApplyRejected
-		res.Reason = msgAdoptedLineage
 		res.ReasonCode = control.CodeConfigAdopted
 	case applyPreconditionFailed:
 		res = apiclient.ApplyResult{Status: apiclient.ApplyPreconditionFailed, CurrentHash: o.CurrentHash}

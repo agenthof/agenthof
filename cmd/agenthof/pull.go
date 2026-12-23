@@ -81,7 +81,8 @@ func pullAllowed(roles []config.RoleDef, inv identity.Invoker) bool {
 // expensive step and the one that can block on a lock — a refused or empty
 // pull never pays it; (6) the ledger must vouch for the hash served: the
 // last installing event names it, or the answer is "not yet on record";
-// (7) when a signing key is configured beside the ledger, installed/<hex>.sig
+// (6b) an adopted lineage is not re-served: the answer is refused as
+// adopted, before any signing state is read; (7) when a signing key is configured beside the ledger, installed/<hex>.sig
 // must exist and verify — under signing.pub, for exactly the served hash,
 // log_id, version and installed_at — or the answer is "not yet signed"; the
 // pull never reads signing.key.

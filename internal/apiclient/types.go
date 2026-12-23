@@ -399,7 +399,7 @@ const (
 	PullBodyNotRecorded   = "installed configuration is not yet on record; retry"
 	PullBodyBusy          = "control ledger busy; retry"
 	PullBodyNotSigned     = "installed configuration is not yet signed; retry"
-	PullBodyAdopted       = "this host runs an adopted configuration; pull it from the control plane"
+	PullBodyAdopted       = "this host runs an adopted configuration and does not serve it"
 )
 
 // GrantRequest is the body of a registry grant/revoke request. The verb
