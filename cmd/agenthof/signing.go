@@ -143,9 +143,9 @@ const msgKeygenPin = "pin this public key at every execution point that verifies
 // the missing public file, derived from the private one. The private key is
 // written first, the public file second; if the second write fails the first
 // is removed, so the host is left with nothing rather than half a pair. It
-// never prints the private key, never touches the ledger, and reads only
-// the installed pointer — to say, when something is installed, that it is
-// not signed yet. Exit 0; 1 on a refusal or a write failure; 2 for usage.
+// never prints the private key and never writes the ledger. It reads the
+// ledger only to refuse in an adopted lineage, and the installed pointer to
+// say, when something is installed, that it is not signed yet. Exit 0; 1 on a refusal or a write failure; 2 for usage.
 func cmdConfigKeygen(args []string, out io.Writer) int {
 	flags := flag.NewFlagSet("config keygen", flag.ContinueOnError)
 	controlLog := flags.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the signing pair is written beside it")
@@ -277,7 +277,8 @@ type signatureInfo struct {
 
 // buildSignature computes — and does not write — the operator's signature
 // over what the control ledger vouches for. The caller holds the
-// installed-configuration writer lock. Order: the key state (off →
+// installed-configuration writer lock. Order: the adopted lineage (judged
+// first, from the ledger alone → errAdoptedLineage); the key state (off →
 // errSigningOff; public file alone → errSigningKeyMissing; private key
 // alone → errSigningPubMissing); the pointer (absent → errNothingInstalled);
 // the ledger, read and verified with exactly the pull's classification (lock

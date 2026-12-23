@@ -35,7 +35,9 @@ import (
 // roles read, byte-verified (fault: recorded error with the hatch; nothing
 // installed: unrecorded); (6) the apply floor (recorded rejected); (7) the
 // vouch itself (busy/damaged unrecorded; already on record → exit 0,
-// unrecorded, idempotent for scripts; not on record → continue); (8) the
+// unrecorded, idempotent for scripts; not on record → continue; in an adopted
+// lineage → a recorded refusal that points to config adopt, judged before
+// "already on record"); (8) the
 // append; (9) sign when a key is configured. Exit 0 vouched or already
 // vouched; 1 every refusal or fault; 2 usage.
 func cmdConfigVouch(args []string, out io.Writer) int {

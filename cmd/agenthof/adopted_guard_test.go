@@ -139,11 +139,6 @@ func TestAdoptedLineageRefusesEveryWriter(t *testing.T) {
 			}
 			return code, out.String()
 		}},
-		{name: "audit restore control", setup: func(t *testing.T, h adoptedHost) {
-			wormPostureFor(t, h.Ctl, sinktest.NewFake(t), "/agenthof", "1d")
-		}, run: func(t *testing.T, h adoptedHost, root string) (int, string) {
-			return restoreControl(t, h.Ctl)
-		}},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
@@ -382,5 +377,68 @@ func TestServeStartupHasNoSignHintWhenAdopted(t *testing.T) {
 	dropSigningPair(t, h.Ctl)
 	if got := signingStartupWarning(h.Ctl); got != "" {
 		t.Fatalf("an adopted host has nothing to sign: %q", got)
+	}
+}
+
+// A first adoption of the very snapshot this host already installed locally,
+// cut off after the .sig and before the record, leaves the plane's signature
+// beside a local record: the pinned run must refuse, local signing must not
+// repair it, and only a re-adopt (after the host's own key is gone) heals it.
+func TestConfigAdoptCrashGapOverALocalInstallStaysClosed(t *testing.T) {
+	cp, root := adoptPlane(t)
+	snapFile := writeSnapshotFile(t, planeSnapshot(t, cp))
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	appliedAt(t, root, ctl)
+	if err := os.WriteFile(verifyPubPath(ctl), mustRead(t, signingPubPath(cp)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTHOF_TEST_CRASH_AT", "adopt_after_sig_before_record")
+	if code, out := adoptCode(t, ctl, snapFile); code != 1 {
+		t.Fatalf("crash: exit %d\n%s", code, out)
+	}
+	t.Setenv("AGENTHOF_TEST_CRASH_AT", "")
+
+	refused := func(stage string) {
+		t.Helper()
+		_, _, _, _, _, unverified := resolveRunConfig(ctl, "", verifyOnly)
+		if unverified == nil || (unverified.Kind != verifyUnsigned && unverified.Kind != verifyUnknownKey) {
+			t.Fatalf("%s: the pinned run must refuse as unsigned or unknown key: %+v", stage, unverified)
+		}
+	}
+	refused("after the crash")
+
+	keygenAt(t, ctl)
+	if code, out := signCode(t, ctl); code != 0 {
+		t.Fatalf("sign: exit %d\n%s", code, out)
+	}
+	refused("after local keygen and sign")
+
+	if code, out := adoptCode(t, ctl, snapFile); code != 1 || !strings.Contains(out, "signing key is configured") {
+		t.Fatalf("adopt with a key configured: exit %d\n%s", code, out)
+	}
+	for _, p := range []string{signingKeyPath(ctl), signingPubPath(ctl)} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, out := adoptCode(t, ctl, snapFile); code != 0 {
+		t.Fatalf("heal: exit %d\n%s", code, out)
+	}
+	if _, reg, _, _, errs, unverified := resolveRunConfig(ctl, "", verifyOnly); reg == nil || len(errs) != 0 || unverified != nil {
+		t.Fatalf("healed host must run: %v %v", errs, unverified)
+	}
+}
+
+// Restoring the control ledger from its protected copy writes no snapshot and
+// no signature, so an adopted lineage does not stand in its way: a ledger
+// that is truncated at its tail still reads as a valid chain, and this is the
+// command that repairs it.
+func TestAuditRestoreControlIsNotRefusedInAnAdoptedLineage(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	t.Setenv("AGENTHOF_SERVER", "")
+	h := adoptedRoot(t)
+	wormPostureFor(t, h.Ctl, sinktest.NewFake(t), "/agenthof", "1d")
+	if _, out := restoreControl(t, h.Ctl); strings.Contains(out, msgAdoptedLineage) {
+		t.Fatalf("restore must not be refused as an adopted lineage:\n%s", out)
 	}
 }

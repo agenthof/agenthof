@@ -641,6 +641,11 @@ func TestConfigAdoptTransitions(t *testing.T) {
 		evs := controlEvents(t, ctl)
 		if last := evs[len(evs)-1]; last.Action != "adopted" || last.Outcome != "refused" || last.Reason.Code != control.CodeSignatureFailure {
 			t.Fatalf("record: %+v", last)
+		} else if strings.Contains(last.Reason.Message, filepath.Dir(ctl)) || strings.Contains(last.Reason.Message, "verify.floor") ||
+			strings.Contains(last.Reason.Message, string(filepath.Separator)) ||
+			!strings.Contains(last.Reason.Message, "this host last verified ledger "+floorLogIDOf(t, ctl)) ||
+			!strings.Contains(last.Reason.Message, "snapshot is of control ledger "+controlLogID(t, cp)) {
+			t.Fatalf("the recorded reason must name both ledgers and no host path: %q", last.Reason.Message)
 		}
 		if err := os.Remove(verifyFloorPath(ctl)); err != nil {
 			t.Fatal(err)
@@ -719,14 +724,42 @@ func TestConfigAdoptHealsEachCrashGap(t *testing.T) {
 			t.Fatalf("the record and .sig are whole, so the host runs: %v %v", errs, unverified)
 		}
 		code, out := adoptCode(t, ctl, snapFile)
-		if code != 0 || !strings.Contains(out, "already adopted") || floorBytes(t, ctl) != "" {
-			t.Fatalf("re-run: exit %d floor %q\n%s", code, floorBytes(t, ctl), out)
-		}
-		if _, _, _, _, _, unverified := resolveRunConfig(ctl, "", verifyAndAdvance); unverified != nil {
-			t.Fatalf("%+v", unverified)
+		if code != 0 || !strings.Contains(out, "already adopted") {
+			t.Fatalf("re-run: exit %d\n%s", code, out)
 		}
 		if got, want := floorBytes(t, ctl), controlLogID(t, cp)+" "+strconv.Itoa(snap.Version)+"\n"; got != want {
 			t.Fatalf("floor %q, want %q", got, want)
 		}
 	})
+}
+
+// An unreadable floor is a store fault: printed whole for the operator,
+// recorded as an io fault that carries no host path.
+func TestConfigAdoptUnreadableFloorRecordsNoPath(t *testing.T) {
+	cp, _ := adoptPlane(t)
+	ctl, snapFile := adoptFrom(t, cp)
+	if err := os.WriteFile(verifyFloorPath(ctl), []byte("not a floor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := adoptCode(t, ctl, snapFile)
+	if code != 1 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	evs := controlEvents(t, ctl)
+	last := evs[len(evs)-1]
+	if last.Action != "adopted" || last.Outcome != "error" || last.Reason == nil || last.Reason.Code != control.CodeIOError {
+		t.Fatalf("record: %+v", last)
+	}
+	if strings.Contains(last.Reason.Message, filepath.Dir(ctl)) || strings.Contains(last.Reason.Message, "verify.floor") {
+		t.Fatalf("the recorded reason carries a host path: %q", last.Reason.Message)
+	}
+}
+
+func floorLogIDOf(t *testing.T, ctl string) string {
+	t.Helper()
+	id, _, present, err := readVerifyFloor(ctl)
+	if err != nil || !present {
+		t.Fatalf("floor: %v present=%v", err, present)
+	}
+	return id
 }

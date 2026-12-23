@@ -472,9 +472,10 @@ func grantApplyResult(o applyOutcome, change *apiclient.GrantChange) apiclient.G
 	case applyBusy:
 		return apiclient.GrantResult{Outcome: apiclient.GrantBusy}
 	case applyRefused, applyAdopted:
-		// The roles moved between the door's read and apply's own check; apply
-		// recorded it. Never a companion-validation refusal: the door
-		// validated the companion before calling.
+		// applyRefused: the roles moved between the door's read and apply's own
+		// check. applyAdopted: the host is in an adopted lineage and apply
+		// refused. Either way apply recorded it. Never a companion-validation
+		// refusal: the door validated the companion before calling.
 		res := apiclient.GrantResult{Outcome: apiclient.GrantRefused, Head: head()}
 		if o.Reason != nil {
 			res.Reason, res.Message = o.Reason.Code, origin.Clean(o.Reason.Message)

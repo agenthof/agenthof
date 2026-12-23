@@ -233,7 +233,7 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 
 	// 4. The floor accepts the plane's position; nothing is written yet.
 	if r := judgeFloor(ctl, facts.ControlLogID, facts.Version, verifyOnly); r != nil {
-		return refuse(control.CodeSignatureFailure, r.Error(), hash)
+		return refuseFloor(ctl, facts, r, hash, out, rec)
 	}
 
 	// 4b. Already adopted: keyed on the record, the pointer and the .sig
@@ -253,6 +253,12 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 			readErr == nil && bytes.Equal(onDisk, sigBytes) &&
 			ptrErr == nil && hadPointer && ptr == hash && config.VerifyInstalled(store, hash) == nil {
 			_, _ = fmt.Fprintf(out, "already adopted: %s  version: %d\n", hash, facts.Version)
+			// A record that outran a crashed floor write is healed here:
+			// advancing is idempotent and never lowers the floor.
+			if r := judgeFloor(ctl, facts.ControlLogID, facts.Version, verifyAndAdvance); r != nil {
+				_, _ = fmt.Fprintf(out, "config adopt: floor NOT advanced: %s\n", r.Error())
+				return 1
+			}
 			return 0
 		}
 	case vref.Transient():
@@ -313,6 +319,23 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// refuseFloor prints a floor refusal whole (the foreign-ledger line names the
+// verify.floor path so the operator can act on it) and records a path-free
+// reason: a foreign ledger by its two ids only, an unreadable or unwritable
+// floor as an io fault with fixed text.
+func refuseFloor(ctl string, facts control.Adopted, r *verifyRefusal, hash string, out io.Writer, rec adoptRecorder) int {
+	_, _ = fmt.Fprintf(out, "config adopt: %s\n", r.Error())
+	switch r.Kind {
+	case verifyForeignLedger:
+		floorID, _, _, _ := readVerifyFloor(ctl)
+		msg := fmt.Sprintf("snapshot is of control ledger %s; this host last verified ledger %s", facts.ControlLogID, floorID)
+		return rec.record("refused", &control.Reason{Code: control.CodeSignatureFailure, Message: truncateErr(errors.New(msg))}, hash, nil, false, 1)
+	case verifyNotVerifiable:
+		return rec.record("error", &control.Reason{Code: control.CodeIOError, Message: "verified floor could not be read"}, hash, nil, false, 1)
+	}
+	return rec.record("refused", &control.Reason{Code: control.CodeSignatureFailure, Message: truncateErr(r)}, hash, nil, false, 1)
 }
 
 // adoptRequest is what adoptSnapshot needs: no flag, no environment.
