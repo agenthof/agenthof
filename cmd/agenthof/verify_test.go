@@ -1284,7 +1284,7 @@ func TestPinnedVerifyAdvancesTheFloorEvenWhenBuildFails(t *testing.T) {
 
 // TestRunRefusesAnUnsignedInstallWhenPinned wires cmdRun: the detail line,
 // the result line with the headline, the run ledger's run_refused.reason as
-// the full reason, exit 1, no control event.
+// the reason without host paths, exit 1, no control event.
 func TestRunRefusesAnUnsignedInstallWhenPinned(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	ctl, root, _ := pinnedRoot(t)
@@ -1516,7 +1516,7 @@ func TestRunRefusalMatrixWhenPinned(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("foreign ledger", "configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+strings.Repeat("f", 32)+" (version 1); remove "+verifyFloorPath(ctl)+" to accept the new ledger", "configuration not verified: foreign ledger",
-		"configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+strings.Repeat("f", 32)+" (version 1)")
+		"configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+strings.Repeat("f", 32)+" (version 1); remove verify.floor to accept the new ledger")
 
 	if err := os.WriteFile(verifyFloorPath(ctl), []byte("garbage\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1608,7 +1608,8 @@ func TestRunVerifyKeyFlag(t *testing.T) {
 // TestRunRefusesAnInstallTheLedgerDoesNotVouchFor wires cmdRun, unpinned:
 // a hand-aimed pointer, a dropped-in snapshot, the pre-R1.4 flip root and a
 // damaged ledger each exit 1 with "run: <reason>" then "run r-… refused:
-// <headline>", the run ledger's run_refused.reason the full reason, and no
+// <headline>", the run ledger's run_refused.reason the same reason without
+// host paths (the printed line keeps them), and no
 // control event; Prepare maps the same states to *serve.ConfigNotVerifiedError
 // with the headline; config vouch heals both.
 func TestRunRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) {
@@ -1619,11 +1620,11 @@ func TestRunRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) {
 	h := &runHost{controlLog: ctl, logDir: t.TempDir(), artifactDir: t.TempDir(), logger: obs.New(io.Discard, slog.LevelDebug, obs.FormatText), broker: newBroker(subjectTokenTypeFromEnv(os.Getenv))}
 
 	run := func(name, wantReason, wantHeadline string, wantRecorded ...string) {
+		t.Helper()
 		recorded := wantReason
 		if len(wantRecorded) > 0 {
 			recorded = wantRecorded[0]
 		}
-		t.Helper()
 		events := ledgerBytes(t, ctl)
 		logs := t.TempDir()
 		var out bytes.Buffer

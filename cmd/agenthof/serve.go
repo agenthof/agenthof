@@ -249,6 +249,9 @@ func (h *runHost) Prepare(_ identity.Invoker, subjectToken string) (serve.Prepar
 	if len(errs) > 0 {
 		// Before the installed flag, as in cmdRun: a damaged install is
 		// "configuration invalid", never "nothing installed".
+		// The operator's log keeps the full cause; the recorded reason names
+		// files relative to the roots only.
+		h.logger.Warn("installed configuration invalid", "err", errs[0])
 		return nil, fmt.Errorf("%w: %s", serve.ErrConfigInvalid, roots.recordedReason(errs[0]))
 	}
 	if unverified != nil {
@@ -257,7 +260,8 @@ func (h *runHost) Prepare(_ identity.Invoker, subjectToken string) (serve.Prepar
 		if unverified.Transient() {
 			return nil, serve.ErrConfigBusy
 		}
-		return nil, &serve.ConfigNotVerifiedError{Headline: unverified.Headline(), Reason: roots.scrub(unverified.Recorded())}
+		h.logger.Warn("installed configuration not verified", "err", unverified.Error())
+		return nil, &serve.ConfigNotVerifiedError{Headline: unverified.Headline(), Reason: roots.scrub(unverified)}
 	}
 	if !installed {
 		return nil, serve.ErrNoConfigInstalled

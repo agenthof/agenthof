@@ -1062,7 +1062,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 		// in the ledger without host paths — whole, not capped: Detail is
 		// bounded (see verifyRefusal) — the headline on the result line.
 		_, _ = fmt.Fprintf(out, "run: %s\n", unverified.Error())
-		runID, refErr := engine.Refuse(*logDir, role, workflow, inv, roots.scrub(unverified.Recorded()), nil)
+		runID, refErr := engine.Refuse(*logDir, role, workflow, inv, roots.scrub(unverified), nil)
 		if refErr != nil {
 			_, _ = fmt.Fprintln(out, refErr)
 			return 1

@@ -280,7 +280,7 @@ func TestAdoptedLineageRunsOnlyPinned(t *testing.T) {
 		t.Fatalf("result line:\n%s", out.String())
 	}
 	ev, _, err := engine.ReadLog(logs, m[1])
-	if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || !strings.HasPrefix(ev[0].Reason, "configuration not verifiable") {
+	if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Reason != "configuration not verifiable: adopted configuration and no pinned key; restore verify.pub" {
 		t.Fatalf("run ledger: %+v %v", ev, err)
 	}
 }

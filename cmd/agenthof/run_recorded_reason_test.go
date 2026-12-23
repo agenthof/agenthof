@@ -79,7 +79,7 @@ func TestRunRecordsVerifyRefusalsWithoutHostPaths(t *testing.T) {
 	printed, recorded := runRefused(t, ctl, root)
 	assertRecorded(t, printed, recorded,
 		"configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+other+" (version 1); remove "+floor+" to accept the new ledger",
-		"configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+other+" (version 1)",
+		"configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+other+" (version 1); remove verify.floor to accept the new ledger",
 		dir)
 
 	// A corrupt floor and an unreadable one stay distinct.
@@ -172,22 +172,31 @@ func TestRunRecordsAVerifyKeyOutsideTheControlRootWithoutItsDirectory(t *testing
 	}
 }
 
-func TestRunRecordsConfigInvalidWithoutHostPathsAndTheTamperWhole(t *testing.T) {
+func TestRunRecordsAMissingSnapshotWithoutHostPaths(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	root := writeSample(t)
 	ctl := applied(t, root)
 	hash := readPointer(t, ctl)
 	dir := filepath.Dir(ctl)
-
-	// A snapshot file that is gone: the read fault names a path; the record does not.
-	snap := config.SnapshotDir(installedStore(ctl), hash)
-	if err := os.RemoveAll(snap); err != nil {
+	if err := os.RemoveAll(config.SnapshotDir(installedStore(ctl), hash)); err != nil {
 		t.Fatal(err)
 	}
 	printed, recorded := runRefused(t, ctl, root)
-	if !strings.Contains(printed, dir) || strings.Contains(recorded, dir) || !strings.HasPrefix(recorded, "configuration invalid: installed config "+hash+":") {
-		t.Fatalf("missing snapshot: printed %q recorded %q", printed, recorded)
+	if !strings.Contains(printed, dir) {
+		t.Fatalf("printed lost the path:\n%s", printed)
 	}
+	if want := missingSnapshotReason(hash); recorded != want {
+		t.Fatalf("recorded\n got %q\nwant %q", recorded, want)
+	}
+}
+
+// missingSnapshotReason is the recorded reason for a pointer whose snapshot
+// directory is gone: the store-relative form of the stat fault, its cause cut
+// at the recording cap, the fixed prefix on top.
+func missingSnapshotReason(hash string) string {
+	h := strings.TrimPrefix(hash, "sha256:")
+	cause := "installed config " + hash + ": config root " + h + ": stat " + h + ": no such file or directory"
+	return "configuration invalid: " + cause[:maxRecordedErrLen]
 }
 
 func TestRunRecordsTheTamperVerdictWhole(t *testing.T) {
@@ -221,17 +230,98 @@ func TestConfigInvalidReasonKeepsEvidenceAndScrubsHostPaths(t *testing.T) {
 }
 
 func TestRunRootsAddTheVerifyKeyDirectoryOnlyWhenGiven(t *testing.T) {
-	r := notVerifiable("restore /srv/ctl/verify.pub")
 	withKey := runRoots("/srv/ctl/control.jsonl", "", "", "", "/etc/keys/operator.pub")
 	if got := withKey.recordedReason(notVerifiable("pinned key /etc/keys/operator.pub: no PEM block")); got != "configuration not verifiable: pinned key operator.pub: no PEM block" {
 		t.Fatalf("got %q", got)
 	}
 	noKey := runRoots("/srv/ctl/control.jsonl", "", "", "", "")
-	if got := noKey.recordedReason(r); got != "configuration not verifiable: restore verify.pub" {
-		t.Fatalf("got %q", got)
-	}
+	// Accepted residual: a verify refusal gets the root strip only, so a key
+	// directory no root covers is recorded as it is.
 	if got := noKey.recordedReason(notVerifiable("pinned key /etc/keys/operator.pub: no PEM block")); !strings.Contains(got, "/etc/keys/") {
 		t.Fatalf("an unrelated root must not be stripped: %q", got)
+	}
+	// Likewise a key directly under "/": its directory is too short to be a root.
+	rootKey := runRoots("/srv/ctl/control.jsonl", "", "", "", "/k.pub")
+	if got := rootKey.recordedReason(notVerifiable("pinned key /k.pub: no PEM block")); got != "configuration not verifiable: pinned key /k.pub: no PEM block" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// ask records the same path-free reasons as run and prints the full error.
+func TestAskRecordsRefusalsWithoutHostPaths(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	ctl, root, _ := pinnedRoot(t)
+	dir := filepath.Dir(ctl)
+	logID := controlLogID(t, ctl)
+	ask := func() (string, string) {
+		t.Helper()
+		logs := t.TempDir()
+		var stderr bytes.Buffer
+		code := cmdAsk([]string{"--as", "dana@example.com", "--groups", "eng", "--config", root, "--control-log", ctl, "--log-dir", logs, "--artifact-dir", t.TempDir(), "hello"}, io.Discard, &stderr)
+		m := regexp.MustCompile(`ask (r-[0-9a-f]{16}) refused: `).FindStringSubmatch(stderr.String())
+		if code != 1 || m == nil {
+			t.Fatalf("ask: code %d\n%s", code, stderr.String())
+		}
+		ev, _, err := engine.ReadLog(logs, m[1])
+		if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" {
+			t.Fatalf("ledger %+v %v", ev, err)
+		}
+		return stderr.String(), ev[0].Reason
+	}
+
+	other := strings.Repeat("f", 32)
+	if err := os.WriteFile(verifyFloorPath(ctl), []byte(other+" 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr, recorded := ask()
+	if !strings.Contains(stderr, "remove "+verifyFloorPath(ctl)+" to accept") {
+		t.Fatalf("stderr lost the full path:\n%s", stderr)
+	}
+	if want := foreignLedgerReason(logID, other); recorded != want {
+		t.Fatalf("verify\n got %q\nwant %q", recorded, want)
+	}
+	if err := os.Remove(verifyFloorPath(ctl)); err != nil {
+		t.Fatal(err)
+	}
+
+	hash := readPointer(t, ctl)
+	if err := os.RemoveAll(config.SnapshotDir(installedStore(ctl), hash)); err != nil {
+		t.Fatal(err)
+	}
+	stderr, recorded = ask()
+	if !strings.Contains(stderr, dir) {
+		t.Fatalf("stderr lost the full path:\n%s", stderr)
+	}
+	if want := missingSnapshotReason(hash); recorded != want {
+		t.Fatalf("config invalid\n got %q\nwant %q", recorded, want)
+	}
+}
+
+func foreignLedgerReason(logID, floorLogID string) string {
+	return "configuration not verified: foreign ledger: install is of ledger " + logID + "; this root last verified ledger " + floorLogID + " (version 1); remove verify.floor to accept the new ledger"
+}
+
+// Prepare's configuration-invalid error carries the path-free reason, and the
+// operator's log keeps the full cause.
+func TestRunHostPrepareConfigInvalidIsPathFreeAndLogsTheCause(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	root := writeSample(t)
+	ctl := applied(t, root)
+	hash := readPointer(t, ctl)
+	if err := os.RemoveAll(config.SnapshotDir(installedStore(ctl), hash)); err != nil {
+		t.Fatal(err)
+	}
+	var logbuf bytes.Buffer
+	h := &runHost{controlLog: ctl, logDir: t.TempDir(), artifactDir: t.TempDir(), logger: obs.New(&logbuf, slog.LevelDebug, obs.FormatText), broker: newBroker(subjectTokenTypeFromEnv(os.Getenv))}
+	_, err := h.Prepare(identity.Invoker{}, "")
+	if !errors.Is(err, serve.ErrConfigInvalid) {
+		t.Fatalf("got %v", err)
+	}
+	if want := missingSnapshotReason(hash); err.Error() != want {
+		t.Fatalf("err %q", err.Error())
+	}
+	if !strings.Contains(logbuf.String(), filepath.Dir(ctl)) {
+		t.Fatalf("the operator log lost the full cause:\n%s", logbuf.String())
 	}
 }
 
@@ -274,7 +364,7 @@ func TestServeRecordsVerifyRefusalWithoutHostPaths(t *testing.T) {
 	if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" {
 		t.Fatalf("ledger %+v %v", ev, err)
 	}
-	want := "configuration not verified: foreign ledger: install is of ledger " + logID + "; this root last verified ledger " + other + " (version 1)"
+	want := "configuration not verified: foreign ledger: install is of ledger " + logID + "; this root last verified ledger " + other + " (version 1); remove verify.floor to accept the new ledger"
 	if ev[0].Reason != want {
 		t.Fatalf("recorded\n got %q\nwant %q", ev[0].Reason, want)
 	}

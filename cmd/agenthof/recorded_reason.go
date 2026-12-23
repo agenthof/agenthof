@@ -11,10 +11,10 @@ import (
 // control directory (as given and symlink-resolved), the installed store,
 // and whichever of the config, log and artifact directories it was given.
 // A command binds it once and renders every error it RECORDS through
-// recordedReason, so a ledger reason names files relative to those roots
-// rather than the host layout. The command's own operator output is its
-// business: it prints the full error, or uses scrub where a line must not
-// name a staging path. The set is extendable with with, for a root only a
+// recordedReason (scrubbed, then capped) or scrub (scrubbed only, for a
+// reason already bounded), so a ledger reason names files relative to those
+// roots rather than the host layout. The command's own operator output is its
+// business: it prints the full error. The set is extendable with with, for a root only a
 // later step learns (a key file's directory, a staging directory).
 type cmdRoots struct {
 	roots []string
@@ -69,8 +69,11 @@ func (c cmdRoots) with(extra ...string) cmdRoots {
 	return n
 }
 
-// scrub renders err with host-layout paths removed and no length bound; it
-// is for an operator-facing line that must not name a staging path.
+// scrub renders err with host-layout paths removed and no length bound. It
+// is for a reason that is bounded at its source (a verify refusal) and a line
+// that must not name a staging path. Only the known roots are stripped for an
+// error without an Unwrap, so a directory no root covers (a --verify-key
+// directly under "/", or a directory name under three bytes) is kept as is.
 func (c cmdRoots) scrub(err error) string {
 	return origin.ScrubError(err, c.roots...)
 }

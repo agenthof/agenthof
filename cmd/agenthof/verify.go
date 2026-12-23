@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/agenthof/agenthof/internal/config"
@@ -253,28 +252,14 @@ func (r *verifyRefusal) Headline() string {
 	return "configuration not verifiable"
 }
 
-// Error is the recorded reason: Headline + ": " + Detail (Detail is empty
-// for bad signature, whose cause is the headline, and for busy).
+// Error is the full reason, as printed: Headline + ": " + Detail (Detail is
+// empty for bad signature, whose cause is the headline, and for busy). The run
+// ledger records it with host paths stripped (cmdRoots.scrub).
 func (r *verifyRefusal) Error() string {
 	if r.Detail == "" {
 		return r.Headline()
 	}
 	return r.Headline() + ": " + r.Detail
-}
-
-// remedyClause starts the foreign-ledger remedy inside Detail.
-const remedyClause = "; remove "
-
-// Recorded is r as the run ledger records it. A foreign-ledger verdict keeps
-// the two ledger ids and the version and leaves the remedy to the printed
-// line: the remedy names a file on the operator's host, and the verdict
-// without it fits the recording cap whole.
-func (r *verifyRefusal) Recorded() *verifyRefusal {
-	if r.Kind != verifyForeignLedger {
-		return r
-	}
-	detail, _, _ := strings.Cut(r.Detail, remedyClause)
-	return &verifyRefusal{Kind: r.Kind, Detail: detail}
 }
 
 // verifyMode says whether a pass advances the floor.
@@ -439,7 +424,7 @@ func judgeFloor(controlLog, logID string, version int, mode verifyMode) *verifyR
 	}
 	if present {
 		if floorLogID != logID {
-			return &verifyRefusal{Kind: verifyForeignLedger, Detail: fmt.Sprintf("install is of ledger %s; this root last verified ledger %s (version %d)"+remedyClause+"%s to accept the new ledger", logID, floorLogID, floorVersion, verifyFloorPath(controlLog))}
+			return &verifyRefusal{Kind: verifyForeignLedger, Detail: fmt.Sprintf("install is of ledger %s; this root last verified ledger %s (version %d); remove %s to accept the new ledger", logID, floorLogID, floorVersion, verifyFloorPath(controlLog))}
 		}
 		if version < floorVersion {
 			return &verifyRefusal{Kind: verifyStale, Detail: fmt.Sprintf("version %d is below this root's verified floor %d (ledger %s)", version, floorVersion, logID)}

@@ -272,7 +272,7 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 			return 1
 		}
 		_, _ = fmt.Fprintf(stderr, "ask: %s\n", unverified.Error())
-		return refuse(roots.scrub(unverified.Recorded()))
+		return refuse(roots.scrub(unverified))
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(stderr, "ask: %s under %s; run: agenthof apply --config %s --control-log %s\n",
