@@ -7,6 +7,10 @@
 package origin
 
 import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -67,4 +71,188 @@ func Clean(s string) string {
 		n++
 	}
 	return b.String()
+}
+
+// minRootLen is the shortest root ScrubRoots will act on. A shorter one
+// ("a", "..") would match too much ordinary text to be a safe strip.
+const minRootLen = 3
+
+// ScrubError renders err with host-layout paths removed, in two passes.
+//
+// Pass 1 is type-driven and exact: every *fs.PathError and *os.LinkError in
+// err's chain (Unwrap and Unwrap() []error both followed) has its absolute
+// path replaced by its root-relative form (when it lies under one of roots)
+// or by its base name. Exact strings carry no spelling or boundary risk and
+// catch a path wrapped by any caller, ancestors of every root included.
+//
+// Pass 2 is ScrubRoots over the result, for roots formatted into the text
+// by something other than a path error. A nil err renders as "".
+func ScrubError(err error, roots ...string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var paths []string
+	collectPaths(err, &paths)
+	// Longest first, so a path that is a prefix of another cannot cut it.
+	sort.SliceStable(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
+	for _, p := range paths {
+		if p == "" || !filepath.IsAbs(p) {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, p, relativeTo(p, roots))
+	}
+	return ScrubRoots(msg, roots...)
+}
+
+// collectPaths gathers the Path of every *fs.PathError and the Old/New of
+// every *os.LinkError reachable from err.
+func collectPaths(err error, out *[]string) {
+	if err == nil {
+		return
+	}
+	switch e := err.(type) {
+	case *fs.PathError:
+		*out = append(*out, e.Path)
+	case *os.LinkError:
+		*out = append(*out, e.Old, e.New)
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		collectPaths(u.Unwrap(), out)
+	case interface{ Unwrap() []error }:
+		for _, c := range u.Unwrap() {
+			collectPaths(c, out)
+		}
+	}
+}
+
+// relativeTo is p relative to the longest of roots containing it, else p's
+// base name. A path equal to a root is that root's base name.
+func relativeTo(p string, roots []string) string {
+	p = filepath.Clean(p)
+	best := ""
+	for _, r := range roots {
+		r = usableRoot(r)
+		if r == "" {
+			continue
+		}
+		if strings.HasPrefix(p, r+string(filepath.Separator)) && len(r) > len(best) {
+			best = r
+		}
+	}
+	if best != "" {
+		return p[len(best)+1:]
+	}
+	return filepath.Base(p)
+}
+
+// usableRoot is root cleaned of trailing separators, or "" when it must not
+// be acted on: empty, ".", "/", or shorter than minRootLen.
+func usableRoot(root string) string {
+	if root == "" {
+		return ""
+	}
+	c := filepath.Clean(root)
+	if c == "." || c == string(filepath.Separator) || len(c) < minRootLen {
+		return ""
+	}
+	return c
+}
+
+// ScrubRoots strips known roots that are formatted into msg. For each root
+// (longest first) both its as-given and its filepath.Clean spelling are
+// removed, so a trailing-slash root matches; a caller binds a symlinked
+// root's resolved spelling as a further root. A match counts only at a
+// path-token boundary — the start of msg, or right after a space, '"', '=',
+// '(' or ':' — so a short root such as "logs" never matches inside
+// "catalogs/" or a URL. "root/rest" becomes "rest"; the bare root becomes
+// its base name. Roots that are "", ".", "/" or shorter than minRootLen are
+// no-ops. Use ScrubError when an error value is available: it also catches
+// paths a message names that no root covers.
+func ScrubRoots(msg string, roots ...string) string {
+	seen := map[string]bool{}
+	var spellings []string
+	for _, r := range roots {
+		c := usableRoot(r)
+		if c == "" {
+			continue
+		}
+		for _, s := range []string{c, strings.TrimRight(r, string(filepath.Separator))} {
+			if len(s) >= minRootLen && !seen[s] {
+				seen[s] = true
+				spellings = append(spellings, s)
+			}
+		}
+	}
+	sort.SliceStable(spellings, func(i, j int) bool { return len(spellings[i]) > len(spellings[j]) })
+	for _, s := range spellings {
+		msg = stripRoot(msg, s)
+	}
+	return msg
+}
+
+// stripRoot removes one root spelling from msg at token boundaries.
+func stripRoot(msg, root string) string {
+	sep := string(filepath.Separator)
+	var b strings.Builder
+	i := 0
+	for i < len(msg) {
+		j := strings.Index(msg[i:], root)
+		if j < 0 {
+			break
+		}
+		at := i + j
+		end := at + len(root)
+		if !boundaryBefore(msg, at) {
+			b.WriteString(msg[i : at+1])
+			i = at + 1
+			continue
+		}
+		switch {
+		case strings.HasPrefix(msg[end:], sep):
+			b.WriteString(msg[i:at])
+			i = end + 1
+		case bareRootEnd(msg, end):
+			b.WriteString(msg[i:at])
+			b.WriteString(filepath.Base(root))
+			i = end
+		default:
+			b.WriteString(msg[i:end])
+			i = end
+		}
+	}
+	b.WriteString(msg[i:])
+	return b.String()
+}
+
+func boundaryBefore(msg string, at int) bool {
+	if at == 0 {
+		return true
+	}
+	switch msg[at-1] {
+	case ' ', '"', '=', '(', ':':
+		return true
+	}
+	return false
+}
+
+// bareRootEnd reports whether the root ending at msg[end] stands alone as a
+// token: the text ends, or the next rune is not part of a path element.
+func bareRootEnd(msg string, end int) bool {
+	if end >= len(msg) {
+		return true
+	}
+	c := msg[end]
+	if isPathChar(c) {
+		return false
+	}
+	if c == '.' && end+1 < len(msg) && isPathChar(msg[end+1]) {
+		return false
+	}
+	return true
+}
+
+func isPathChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
 }

@@ -848,9 +848,9 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		// relative so neither the operator nor the recorded reason leaks the
 		// host path or the random staging name (and so truncateErr's cap is
 		// spent on the cause, not the path).
-		msg := strings.ReplaceAll(setErr.Error(), temp+string(os.PathSeparator), "")
-		_, _ = fmt.Fprintln(out, msg)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(errors.New(msg))})
+		roots := cmdRoots{}.with(temp, store)
+		_, _ = fmt.Fprintln(out, roots.scrub(setErr))
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(setErr)})
 	}
 	// Through the hashConfigDir seam, so a hash failure is exercisable by a
 	// test; it precedes the commit, so it leaves the pointer untouched.

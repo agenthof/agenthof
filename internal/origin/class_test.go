@@ -1,4 +1,4 @@
-package rungateway
+package origin
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestErrClass(t *testing.T) {
+func TestClass(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
@@ -29,9 +29,9 @@ func TestErrClass(t *testing.T) {
 		{"plain", errors.New("boom"), "other"},
 	}
 	for _, c := range cases {
-		got := errClass(c.err)
+		got := Class(c.err)
 		if got != c.want {
-			t.Errorf("%s: errClass = %q, want %q", c.name, got, c.want)
+			t.Errorf("%s: Class = %q, want %q", c.name, got, c.want)
 		}
 		if strings.Contains(got, "SECRET") || strings.Contains(got, "127.0.0.1") {
 			t.Errorf("%s: class %q must never carry error text", c.name, got)
@@ -46,7 +46,7 @@ func (timeoutErr) Error() string   { return "i/o timeout" }
 func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return false }
 
-func TestErrClassLiveConnectionRefused(t *testing.T) {
+func TestClassLiveConnectionRefused(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func TestErrClassLiveConnectionRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("dial to a closed port must fail")
 	}
-	if got := errClass(err); got != "connection_refused" {
-		t.Fatalf("errClass(%v) = %q, want connection_refused", err, got)
+	if got := Class(err); got != "connection_refused" {
+		t.Fatalf("Class(%v) = %q, want connection_refused", err, got)
 	}
 }

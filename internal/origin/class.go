@@ -1,4 +1,4 @@
-package rungateway
+package origin
 
 import (
 	"context"
@@ -7,14 +7,14 @@ import (
 	"syscall"
 )
 
-// errClass reduces a transport-leg error to a stable class for a log line.
+// Class reduces a transport-leg error to a stable class for a log line.
 // The error's text is never logged: a wrapped *url.Error carries the full
 // upstream URL (query string included) and a broker error can carry
 // whatever the token endpoint answered, so only this class and a fixed
 // message reach the operational log. Order matters: the context sentinels
 // and ECONNREFUSED are checked by identity first, then DNS, then any
 // net.Error reporting a timeout.
-func errClass(err error) string {
+func Class(err error) string {
 	switch {
 	case err == nil:
 		return "none"

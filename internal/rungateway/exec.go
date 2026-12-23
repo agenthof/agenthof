@@ -19,6 +19,7 @@ import (
 
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/origin"
 )
 
 // The exec door's ledger reasons are fixed strings, so no path can put a
@@ -156,7 +157,7 @@ func (p *Gateway) execRunHandler(bind engine.Binding, agent config.AgentDef, app
 		}
 		sockPath := strings.TrimPrefix(p.execURLFor(agent), config.UnixScheme)
 		if err := CheckPrivateDir(filepath.Dir(sockPath)); err != nil {
-			logger.Error("exec runtime socket dir rejected", "class", errClass(err))
+			logger.Error("exec runtime socket dir rejected", "class", origin.Class(err))
 			fail(reasonExecSocketDir)
 			return
 		}
@@ -184,7 +185,7 @@ func (p *Gateway) execRunHandler(bind engine.Binding, agent config.AgentDef, app
 		resp, err := client.Do(outReq)
 		if err != nil {
 			fail(ctxReason(ctx, reasonExecUnreachable))
-			logger.Error("exec runtime call failed", "class", errClass(err))
+			logger.Error("exec runtime call failed", "class", origin.Class(err))
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()

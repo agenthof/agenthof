@@ -9,6 +9,7 @@ import (
 
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/origin"
 )
 
 // The spawn door's ledger reasons are fixed strings, so no path can put the
@@ -165,7 +166,7 @@ func (p *Gateway) authorizeAndSpawn(ctx context.Context, bind engine.Binding, ag
 	if err != nil {
 		// The error can carry a path or whatever an adapter said; the
 		// ledger gets a fixed reason and the log an error class.
-		logger.Error("spawn did not complete", "child_run", res.ChildRunID, "class", errClass(err))
+		logger.Error("spawn did not complete", "child_run", res.ChildRunID, "class", origin.Class(err))
 		appendEvent(engine.Event{Type: "spawn", Agent: agent.Name, Status: "failed", Reason: reasonSpawnIncomplete,
 			ChildRunID: res.ChildRunID, ChildRole: childRole, ChildWorkflow: childWorkflow, Depth: depth, Binding: bind,
 			ChildConfiner: res.ChildConfiner, ChildConfinerOpts: res.ChildConfinerOpts, ChildArtifact: res.ChildArtifact})
