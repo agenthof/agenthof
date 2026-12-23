@@ -159,10 +159,57 @@ func TestScrubRootsAfterNonSpaceSeparators(t *testing.T) {
 	}
 }
 
-func TestScrubRootsRelativeRootLeavesQuotedEvidence(t *testing.T) {
+func TestScrubRootsShortSingleElementRelativeRootLeavesQuotedEvidence(t *testing.T) {
 	for _, in := range []string{`agent "config/reader" failed`, "role=config/x"} {
 		if got := ScrubRoots(in, "config"); got != in {
 			t.Fatalf("over-scrubbed %q -> %q", in, got)
+		}
+	}
+	// Even the narrow rule treats line breaks and tabs as boundaries.
+	for _, in := range []string{"a.yaml: bad\ncfg/agents/b.yaml", "x\tcfg/agents/b.yaml"} {
+		if got := ScrubRoots(in, "cfg"); strings.Contains(got, "cfg/") {
+			t.Fatalf("leaked %q -> %q", in, got)
+		}
+	}
+}
+
+func TestScrubRootsMultiElementRelativeRootUsesInvertedBoundary(t *testing.T) {
+	root := "../../home/u/cfg"
+	for _, in := range []string{`read "` + root + `/agents/a.yaml"`, "path=" + root + "/agents/a.yaml", "load (" + root + "/agents/a.yaml)", "a\n" + root + "/agents/a.yaml"} {
+		if got := ScrubRoots(in, root); strings.Contains(got, "home/u") {
+			t.Fatalf("leaked %q -> %q", in, got)
+		}
+	}
+}
+
+func TestScrubErrorRelativeRootJoinedErrors(t *testing.T) {
+	got := ScrubError(errors.Join(errors.New("a.yaml: bad"), errors.New("cfg/agents/b.yaml: bad")), "cfg")
+	if want := "a.yaml: bad\nagents/b.yaml: bad"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestScrubRootsStagingNameRemoved(t *testing.T) {
+	root := ".agenthof/installed/.stage-123"
+	got := ScrubRoots("open "+root+"/agents/a.yaml: denied", root)
+	if want := "open agents/a.yaml: denied"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := ScrubRoots(`bad "`+root+`/agents/a.yaml"`, root); got != `bad "agents/a.yaml"` {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestScrubRootsDoesNotFuseBaseNameOntoRemainder(t *testing.T) {
+	for in, want := range map[string]string{
+		"/r/cfg/é.yaml":      "é.yaml",
+		"/r/cfg/@scope/pkg":  "@scope/pkg",
+		"/r/cfg/*.yaml":      "*.yaml",
+		"open /r/cfg/: x":    "open cfg: x",
+		"open \"/r/cfg/\" x": "open \"cfg\" x",
+	} {
+		if got := ScrubRoots(in, "/r/cfg"); got != want {
+			t.Fatalf("%q -> %q, want %q", in, got, want)
 		}
 	}
 }

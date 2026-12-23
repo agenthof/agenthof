@@ -69,13 +69,25 @@ func TestRootsForBindsTheDirOfASymlinkedControlLogFile(t *testing.T) {
 
 func TestRootsForDanglingControlLogLink(t *testing.T) {
 	base := t.TempDir()
+	missing := filepath.Join(base, "gone")
 	link := filepath.Join(base, "control.jsonl")
-	if err := os.Symlink(filepath.Join(base, "gone", "control.jsonl"), link); err != nil {
+	if err := os.Symlink(filepath.Join(missing, "control.jsonl"), link); err != nil {
 		t.Skip(err)
 	}
 	c := rootsFor(link, "", "", "")
-	if len(c.roots) == 0 {
-		t.Fatal("no roots")
+	// The dangling target's directory is where the ledger will live, so it
+	// must be bound: a message naming it is scrubbed.
+	if !containsString(c.roots, missing) {
+		t.Fatalf("dangling target dir %q not bound: %v", missing, c.roots)
+	}
+	got := c.recordedReason(errors.New("segments: " + missing + "/nested/control.jsonl.seg-000001 missing"))
+	if got != "segments: nested/control.jsonl.seg-000001 missing" {
+		t.Fatalf("got %q", got)
+	}
+	for _, r := range c.roots {
+		if r == "" || r == "." {
+			t.Fatalf("bogus root %q in %v", r, c.roots)
+		}
 	}
 }
 

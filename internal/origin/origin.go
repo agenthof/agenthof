@@ -82,20 +82,21 @@ const minRootLen = 3
 
 // ScrubError renders err with host-layout paths removed, in two passes.
 //
-// Pass 1 is type-driven and exact: every *fs.PathError and *os.LinkError in
-// err's chain (Unwrap and Unwrap() []error both followed) has its absolute
-// path replaced by its root-relative form (when it lies under one of roots)
-// or by its base name. Exact strings carry no spelling or boundary risk and
-// catch a path wrapped by any caller, ancestors of every root included.
+// Pass 1 is ScrubRoots over err's message: every bound root formatted into
+// the text is removed, together with its spellings and at token boundaries
+// only.
 //
-// Pass 2 is ScrubRoots over the result, for roots formatted into the text
-// by something other than a path error. A nil err renders as "".
+// Pass 2 is type-driven: every *fs.PathError and *os.LinkError in err's
+// chain (Unwrap and Unwrap() []error both followed) whose ABSOLUTE path no
+// root covered has that path replaced, as a whole token, by its base name.
+// This catches a path wrapped by any caller, ancestors of every root
+// included. A nil err renders as "".
 func ScrubError(err error, roots ...string) string {
 	if err == nil {
 		return ""
 	}
-	// Pass 2 first: it removes every bound root together with the text
-	// around it, so pass 1 only has to name what no root covered.
+	// Roots first: they remove every bound root together with the text
+	// around it, so the path pass only has to name what no root covered.
 	msg := ScrubRoots(err.Error(), roots...)
 	var paths []string
 	collectPaths(err, &paths)
@@ -199,9 +200,10 @@ func usableRoot(root string) string {
 // not a path-element byte (alphanumeric, '_', '-', '.', '/') — so a short
 // root such as "logs" never matches inside "catalogs/" or a URL, while a
 // root after a newline, quote, bracket, comma and the like is still caught.
-// A RELATIVE root names no host layout, so it is matched only at the start
-// or after a space or ':' and never eats quoted evidence such as
-// `agent "config/reader"`. "root/rest" becomes "rest"; the bare root (or a
+// A short single-element RELATIVE root ("config") is also an ordinary word,
+// so it alone is matched only at the start or after a space, ':', line break
+// or tab, never eating quoted evidence such as `agent "config/reader"`;
+// every other root, relative or not, uses the full rule. "root/rest" becomes "rest"; the bare root (or a
 // root with nothing after its separator) becomes its base name. Roots that
 // are "", ".", "/" or shorter than minRootLen are no-ops. Use ScrubError when an error value is available: it also catches
 // paths a message names that no root covers.
@@ -229,8 +231,13 @@ func ScrubRoots(msg string, roots ...string) string {
 
 // stripRoot removes one root spelling from msg at token boundaries.
 func stripRoot(msg, root string) string {
-	relative := !filepath.IsAbs(root)
+	// A short single-element relative root ("config", "logs") is also an
+	// ordinary word in agent and role references; for it alone the boundary
+	// is narrowed to start, space, ':' and line breaks/tabs, so quoted
+	// evidence such as `agent "config/reader"` survives. Every other root,
+	// relative or not, uses the inverted boundary.
 	sep := string(filepath.Separator)
+	narrow := !filepath.IsAbs(root) && !strings.Contains(root, sep) && len(root) <= narrowRootMax
 	var b strings.Builder
 	i := 0
 	for i < len(msg) {
@@ -240,7 +247,7 @@ func stripRoot(msg, root string) string {
 		}
 		at := i + j
 		end := at + len(root)
-		if !boundaryBefore(msg, at) || (relative && !relativeBoundary(msg, at)) {
+		if !boundaryBefore(msg, at) || (narrow && !narrowBoundary(msg, at)) {
 			b.WriteString(msg[i : at+1])
 			i = at + 1
 			continue
@@ -248,12 +255,12 @@ func stripRoot(msg, root string) string {
 		switch {
 		case strings.HasPrefix(msg[end:], sep):
 			b.WriteString(msg[i:at])
-			if rest := end + 1; rest < len(msg) && (isPathChar(msg[rest]) || msg[rest] == '.') {
-				i = rest
-			} else {
+			rest := end + 1
+			if rest >= len(msg) || isDelimiter(msg[rest]) {
+				// Nothing follows the separator: the root stands alone.
 				b.WriteString(filepath.Base(root))
-				i = rest
 			}
+			i = rest
 		case bareRootEnd(msg, end):
 			b.WriteString(msg[i:at])
 			b.WriteString(filepath.Base(root))
@@ -280,9 +287,29 @@ func boundaryBefore(msg string, at int) bool {
 	return !isPathChar(c) && c != '.' && c != '/'
 }
 
-// relativeBoundary is the narrower boundary for relative roots.
-func relativeBoundary(msg string, at int) bool {
-	return at == 0 || msg[at-1] == ' ' || msg[at-1] == ':'
+// narrowRootMax is the longest single-element relative root that gets the
+// narrow boundary.
+const narrowRootMax = 8
+
+// narrowBoundary is the boundary for a short single-element relative root.
+func narrowBoundary(msg string, at int) bool {
+	if at == 0 {
+		return true
+	}
+	switch msg[at-1] {
+	case ' ', ':', '\n', '\t':
+		return true
+	}
+	return false
+}
+
+// isDelimiter reports whether c ends a path token (it cannot begin a name).
+func isDelimiter(c byte) bool {
+	switch c {
+	case ' ', '\n', '\t', '\r', '"', '\'', ')', ',', ';', ':', ']', '>', '`':
+		return true
+	}
+	return false
 }
 
 // bareRootEnd reports whether the root ending at msg[end] stands alone as a
