@@ -54,6 +54,25 @@ func TestControlCommandsRecordALockFaultWithoutHostPaths(t *testing.T) {
 		{"audit seal", func(ctl string, out *bytes.Buffer) int {
 			return cmdAudit(append([]string{"seal", "--control-log", ctl}, asDana...), out)
 		}},
+		{"registry grant", func(ctl string, out *bytes.Buffer) int {
+			return cmdRegistryGrant("grant", append([]string{"coder", "--tool", "wiki", "--config", writeSample(t), "--control-log", ctl}, asDana...), out)
+		}},
+		{"enroll", func(ctl string, out *bytes.Buffer) int {
+			var e bytes.Buffer
+			code := cmdEnroll(append([]string{filepath.Join(t.TempDir(), "card.json"), "--name", "triage", "--role", "software-engineer", "--config", writeSample(t), "--control-log", ctl}, asDana...), out, &e)
+			out.Write(e.Bytes())
+			return code
+		}},
+		{"enroll mcp", func(ctl string, out *bytes.Buffer) int {
+			var e bytes.Buffer
+			code := cmdEnrollMCP(append([]string{"drive", "--config", writeSample(t), "--control-log", ctl, "--socket", "/run/agenthof/m.sock", "--token-env", "MCP_TOKEN", "--command", "/opt/x", "--tools", "a"}, asDana...), out, &e)
+			out.Write(e.Bytes())
+			return code
+		}},
+		{"audit anchor", func(ctl string, out *bytes.Buffer) int {
+			tlogPostureFor(t, ctl, "http://127.0.0.1:9")
+			return cmdAudit(append([]string{"anchor", "--control-log", ctl}, asDana...), out)
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,6 +116,61 @@ func TestRegistryFlipRecordsAnInstalledReadFaultWithoutHostPaths(t *testing.T) {
 	}
 	if got, want := lastRecordedIOError(t, ctl), "installed config: current: malformed pointer (want sha256:<hex>)"; got != want {
 		t.Fatalf("recorded reason\n got %q\nwant %q", got, want)
+	}
+}
+
+// A damaged installed pointer met by the enroll, enroll mcp and registry grant
+// commands is recorded naming the pointer relative to the store, as the flip
+// does; the printed output keeps the full path.
+func TestControlCommandsRecordAnInstalledReadFaultWithoutHostPaths(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	asDana := []string{"--as", "dana@example.com", "--groups", "platform-eng"}
+	const want = "installed config: current: malformed pointer (want sha256:<hex>)"
+	cases := []struct {
+		name string
+		run  func(ctl string, out *bytes.Buffer) int
+	}{
+		{"registry grant", func(ctl string, out *bytes.Buffer) int {
+			return cmdRegistryGrant("grant", append([]string{"coder", "--tool", "wiki", "--config", writeSample(t), "--control-log", ctl}, asDana...), out)
+		}},
+		{"enroll", func(ctl string, out *bytes.Buffer) int {
+			var e bytes.Buffer
+			code := cmdEnroll(append([]string{filepath.Join(t.TempDir(), "card.json"), "--name", "triage", "--role", "software-engineer", "--config", writeSample(t), "--control-log", ctl}, asDana...), out, &e)
+			out.Write(e.Bytes())
+			return code
+		}},
+		{"enroll mcp", func(ctl string, out *bytes.Buffer) int {
+			var e bytes.Buffer
+			code := cmdEnrollMCP(append([]string{"drive", "--config", writeSample(t), "--control-log", ctl, "--socket", "/run/agenthof/m.sock", "--token-env", "MCP_TOKEN", "--command", "/opt/x", "--tools", "a"}, asDana...), out, &e)
+			out.Write(e.Bytes())
+			return code
+		}},
+		{"audit anchor", func(ctl string, out *bytes.Buffer) int {
+			tlogPostureFor(t, ctl, "http://127.0.0.1:9")
+			return cmdAudit(append([]string{"anchor", "--control-log", ctl}, asDana...), out)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := filepath.Join(t.TempDir(), "control.jsonl")
+			store := installedStore(ctl)
+			if err := os.MkdirAll(store, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(store, config.InstalledPointer), []byte("garbage\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if code := tc.run(ctl, &out); code != 1 {
+				t.Fatalf("exit %d\n%s", code, out.String())
+			}
+			if !strings.Contains(out.String(), store) {
+				t.Fatalf("the printed output lost the full path:\n%s", out.String())
+			}
+			if got := lastRecordedIOError(t, ctl); got != want {
+				t.Fatalf("recorded reason\n got %q\nwant %q", got, want)
+			}
+		})
 	}
 }
 
@@ -175,12 +249,9 @@ func TestRegistryFlipRecordsACommitFaultWithoutTheSnapshotDir(t *testing.T) {
 	if !strings.Contains(out.String(), "remove "+snap+" and re-apply") {
 		t.Fatalf("the printed line lost the full path:\n%s", out.String())
 	}
-	got := lastRecordedIOError(t, ctl)
-	if strings.Contains(got, store) || strings.Contains(got, filepath.Dir(ctl)) {
-		t.Fatalf("the recorded reason names the host layout: %q", got)
-	}
-	if !strings.Contains(got, "is corrupt") {
-		t.Fatalf("the recorded reason lost its cause: %q", got)
+	const wantReason = "installed config: existing snapshot sha256:abababababababababababababababababababababababababababababababab is corrupt (its bytes hash as sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991"
+	if got := lastRecordedIOError(t, ctl); got != wantReason {
+		t.Fatalf("recorded reason\n got %q\nwant %q", got, wantReason)
 	}
 }
 

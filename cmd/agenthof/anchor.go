@@ -509,7 +509,7 @@ func (s *anchorSession) anchorControlHead() int {
 	tried := &control.Anchor{Seq: covered.Seq, Hash: covered.Hash, Kind: "tlog", BackendKind: in.AnchorBackend.Kind, Backend: strings.TrimSuffix(in.AnchorBackend.URL, "/")}
 	failed := func(err error) int {
 		_, _ = fmt.Fprintf(out, "audit anchor: %v\n", err)
-		h, appendErr := s.record("error", &control.Reason{Code: control.CodeAnchorFailed, Message: truncateErr(err)}, tried)
+		h, appendErr := s.record("error", &control.Reason{Code: control.CodeAnchorFailed, Message: rootsFor(s.controlLog, "", "", "").recordedReason(err)}, tried)
 		if appendErr != nil {
 			_, _ = fmt.Fprintln(out, appendErr)
 			return 1

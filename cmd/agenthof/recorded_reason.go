@@ -16,7 +16,7 @@ import (
 // roots rather than the host layout. A command's own operator output keeps the
 // full error, except where it would name a staging copy (the registry flip and
 // the grant edit door), which strip it on purpose. The set is extendable with
-// with, for a root only a later step learns (a key file's directory, a staging
+// `with`, for a root only a later step learns (a key file's directory, a staging
 // directory).
 type cmdRoots struct {
 	roots []string

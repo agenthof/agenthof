@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -90,10 +91,8 @@ func TestServeApplyWireErrorsAreScrubbedAndLogged(t *testing.T) {
 		t.Fatalf("want rejected with errors: %+v", res)
 	}
 	store := installedStore(ctl)
-	for _, e := range res.Errors {
-		if strings.Contains(e, store) || strings.Contains(e, ".staging") || strings.Contains(e, filepath.Dir(ctl)) {
-			t.Fatalf("the wire error names the host layout: %q", e)
-		}
+	if want := []string{"agents/coder.yaml: open agents/coder.yaml: permission denied"}; !slices.Equal(res.Errors, want) {
+		t.Fatalf("wire errors\n got %q\nwant %q", res.Errors, want)
 	}
 	if !strings.Contains(logs.String(), store) {
 		t.Fatalf("the operator log lost the full error:\n%s", logs.String())
@@ -129,8 +128,15 @@ func TestRunHostPrepareVerifyRefusalLogsTheFullCause(t *testing.T) {
 	if !errors.As(err, &nv) {
 		t.Fatalf("got %v", err)
 	}
-	if strings.Contains(nv.Reason, filepath.Dir(ctl)) {
-		t.Fatalf("the recorded reason names the host layout: %q", nv.Reason)
+	// The installed ledger's id is random per run: pin the fixed prefix and
+	// suffix, which together leave no room for a path.
+	const prefix = "configuration not verified: foreign ledger: install is of ledger "
+	suffix := "; this root last verified ledger " + other + " (version 1); remove verify.floor to accept the new ledger"
+	if !strings.HasPrefix(nv.Reason, prefix) || !strings.HasSuffix(nv.Reason, suffix) {
+		t.Fatalf("recorded reason %q", nv.Reason)
+	}
+	if id := strings.TrimSuffix(strings.TrimPrefix(nv.Reason, prefix), suffix); len(id) != 32 || strings.ContainsAny(id, "/ ") {
+		t.Fatalf("the ledger id %q is not a bare 32-hex id", id)
 	}
 	if !strings.Contains(logbuf.String(), verifyFloorPath(ctl)) {
 		t.Fatalf("the operator log lost the full path:\n%s", logbuf.String())

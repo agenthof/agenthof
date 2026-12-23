@@ -267,6 +267,9 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 			doorCalls = gw.Stop()
 		}
 		if execErr != nil {
+			// Contract: a StepExecutor's error text is recorded raw, so an
+			// executor must return path-free text (the in-tree AdapterExecutor
+			// and childExecutor do; one that names host paths would leak them).
 			if errors.Is(execErr, ErrStepConfig) {
 				// Configuration errors can't be fixed by retrying: fail the
 				// workflow outright instead of bouncing back to a prior step.

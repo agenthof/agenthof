@@ -828,11 +828,14 @@ ledger as action `adopted`: a success, or a refusal or error with its reason
 so on), under the invoker the host resolved (`--as`, or a verified `--token`).
 The reasons the engine composes for these refusals, and for a store or I/O
 fault (a failed write, an unreadable file), are recorded without the host's
-directory layout: a path under the control root is recorded relative to it, and
-any other path as its base name. This covers only what the engine itself
-composes: text an agent supplies, and paths an operator writes into
-configuration, are recorded as given and are not scrubbed. The operator sees the full path on the
-command's own output (stderr) or, under `serve`, in the server's log.
+directory layout: paths under the directories the command works in are
+recorded relative to them, and a path the engine can identify elsewhere (an
+operating-system error naming a file) is reduced to its base name. A path
+formatted into other text outside those directories is recorded as given.
+This covers only what the engine itself composes: text an agent supplies, and
+paths an operator writes into configuration, are recorded as given and are not
+scrubbed. The operator sees the full path on the command's own output, or,
+under `serve`, in the server's log.
 Several outcomes are not recorded — the server could not be reached or refused,
 the snapshot file could not be read, the installed-configuration lock is held
 (`retry`), a snapshot already adopted (`already adopted`, which only re-advances

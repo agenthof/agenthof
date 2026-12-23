@@ -180,8 +180,9 @@ holding personal data. It is your own ledger, and its evidence is limited and
 tamper-evident, not tamper-proof.
 
 **3. Upstream error text is recorded, so a server's errors may carry your arguments.** With
-a server you do not control, up to 200 runes of a failed call's error text are
-recorded verbatim, and such servers echo ids, queries and Google error bodies into
+a server you do not control, up to 200 runes of the error text of a failed
+result (a tool that returns an error) are recorded verbatim (a transport or
+broker failure records only its class), and such servers echo ids, queries and Google error bodies into
 it. The property to verify against a real backend is that no Google **token**
 appears there. Unlike a server that returns fixed error strings (such as the
 `memory-store` reference), a third-party MCP gives no guarantee that argument
