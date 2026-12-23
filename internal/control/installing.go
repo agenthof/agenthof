@@ -19,7 +19,7 @@ import "github.com/agenthof/agenthof/internal/ledger"
 // consuming edge that adopts a signed snapshot would be one more clause here.
 func Installing(e DecodedEvent) bool {
 	return e.Outcome == "success" && e.ConfigHash != "" &&
-		(e.Action == "apply" || e.Action == "vouch" || ((e.Action == "enable" || e.Action == "disable") && !e.Bootstrap))
+		(e.Action == "apply" || e.Action == "vouch" || e.Action == "adopted" || ((e.Action == "enable" || e.Action == "disable") && !e.Bootstrap))
 }
 
 // LastInstalling returns the last record in records that Installing
