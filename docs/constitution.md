@@ -153,7 +153,21 @@ against the configuration is a recorded run refusal. The point's record of the
 installs it has accepted is its own state — a derivation of verifications it
 performed — not a control-plane action: it mints no policy, binds to no role,
 and is neither authorized against a role nor recorded in the
-control ledger.
+control ledger. Adopting a configuration — installing at a host, without
+altering or re-signing it, a configuration that was pulled from a control
+plane and whose signature verifies under the key that host pins — is a
+host-local act permitted without a role grant, for any identity the host
+resolves. It is a stated exception to the default-deny control gate, and what
+bounds it is the pinned key, not the identity: the signature establishes that
+the holder of that key installed and signed exactly this configuration, this
+host validates nothing beyond that, and the identity at the host chooses only
+when a configuration so signed is installed, never what it says. It is
+recorded as its own event under the invoker in that host's own control ledger,
+naming the control plane's ledger, the version and the install time the
+signature binds, and that record is the install the host's ledger vouches by.
+Adopting validates nothing beyond the signature and authors nothing: the
+adopted configuration is executed only as the pinned-key rule already allows,
+and never one below the version the host last accepted.
 
 ## Article VII — Scope discipline
 
