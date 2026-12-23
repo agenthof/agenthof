@@ -170,6 +170,7 @@ const (
 	PullBusy             = "busy"
 	PullNotRecorded      = "not_recorded"
 	PullNotSigned        = "not_signed"
+	PullAdopted          = "adopted"
 )
 
 // ErrConfigInvalid marks a Prepare failure that is the configuration's:

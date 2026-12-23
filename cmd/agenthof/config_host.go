@@ -124,8 +124,14 @@ func applyResult(o applyOutcome) apiclient.ApplyResult {
 	case applyRotationIncomplete:
 		res.Status = apiclient.ApplyRotationIncomplete
 		res.Reason = apiclient.ReasonRotationIncomplete
-	case applyRefused, applyAdopted:
+	case applyRefused:
 		res.Status = apiclient.ApplyRefused
+	case applyAdopted:
+		// A rejection the client can read: the code names the refusal, since
+		// Errors (what a rejected apply otherwise prints) is empty here.
+		res.Status = apiclient.ApplyRejected
+		res.Reason = msgAdoptedLineage
+		res.ReasonCode = control.CodeConfigAdopted
 	case applyPreconditionFailed:
 		res = apiclient.ApplyResult{Status: apiclient.ApplyPreconditionFailed, CurrentHash: o.CurrentHash}
 	case applyRejected:
@@ -175,6 +181,8 @@ func (h *configHost) Pull(inv identity.Invoker) serve.PullResult {
 	case pullLedgerDamaged:
 		h.logger.Error("config pull failed", "status", status, "err", out.Err)
 		h.logger.Error("control ledger damaged; run: agenthof audit repair control --control-log " + h.controlLog)
+	case pullAdopted:
+		h.logger.Info("config pull refused: the installed configuration is adopted", "status", status)
 	case pullNotSigned:
 		if errors.Is(out.Err, errSignatureNewer) {
 			// This read raced an install; a retry gets 200. No remedy — a
@@ -207,6 +215,8 @@ func pullStatus(k pullKind) string {
 		return serve.PullNotRecorded
 	case pullNotSigned:
 		return serve.PullNotSigned
+	case pullAdopted:
+		return serve.PullAdopted
 	}
 	return serve.PullStoreUnusable
 }

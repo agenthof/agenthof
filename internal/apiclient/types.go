@@ -284,6 +284,7 @@ type ApplyResult struct {
 	Bootstrap   bool     `json:"bootstrap,omitempty"`    // installed: nothing was installed before
 	Reason      string   `json:"reason,omitempty"`       // refused / rejected / error: the recorded reason message
 	Errors      []string `json:"errors,omitempty"`       // rejected: every load and validation error, as apply prints them
+	ReasonCode  string   `json:"reason_code,omitempty"`  // rejected: the recorded reason's code, when the rejection names one (config_adopted)
 	Head        *Head    `json:"head,omitempty"`         // the control head after the recorded event
 	Agents      int      `json:"agents,omitempty"`
 	Workflows   int      `json:"workflows,omitempty"`
@@ -398,6 +399,7 @@ const (
 	PullBodyNotRecorded   = "installed configuration is not yet on record; retry"
 	PullBodyBusy          = "control ledger busy; retry"
 	PullBodyNotSigned     = "installed configuration is not yet signed; retry"
+	PullBodyAdopted       = "this host runs an adopted configuration; pull it from the control plane"
 )
 
 // GrantRequest is the body of a registry grant/revoke request. The verb

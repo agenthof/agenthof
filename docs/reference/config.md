@@ -2094,7 +2094,7 @@ that put that exact config on record, drawn from `--control-log` (default
   `config sha256:<hash> — vouched for by <identity> (<method>) at <RFC3339 time>`
 - The hash matches only a later install — the install→record gap put on
   record later, or clock skew — none at or before the run's start:
-  `config sha256:<hash> — no install on record at the run's start (matches a later apply, kill-switch flip or vouch)`
+  `config sha256:<hash> — no install on record at the run's start (matches a later apply, kill-switch flip, vouch or adoption)`
 - No install on record matches the hash at all:
   `config sha256:<hash> — no install on record`
 - The control log is missing, torn, broken, or otherwise unreadable:

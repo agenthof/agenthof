@@ -433,7 +433,7 @@ func (c *Client) Investigate(ctx context.Context, q InvestigateQuery) ([]byte, e
 
 // PullConfig fetches the installed configuration: 200 decodes into a
 // ConfigSnapshot with Files; 401 is ErrUnauthorized; every other answer —
-// 403, 404, the 500s, the retry 503s — is a StatusError carrying the fixed
+// 403, 404, 422 (an adopted configuration is not re-served), the 500s, the retry 503s — is a StatusError carrying the fixed
 // body (the GetRun rule: one JSON shape, on 200 only). The body is read
 // under readBody's 8 MiB cap: a snapshot larger than that is refused as a
 // malformed answer, never handed over truncated.

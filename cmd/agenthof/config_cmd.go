@@ -100,6 +100,9 @@ func cmdConfigPull(args []string, out io.Writer) int {
 		case pullNotRecorded:
 			_, _ = fmt.Fprintf(out, "config pull: %s\n", apiclient.PullBodyNotRecorded)
 			return 1
+		case pullAdopted:
+			_, _ = fmt.Fprintf(out, "config pull: %s\n", apiclient.PullBodyAdopted)
+			return 1
 		case pullNotSigned:
 			// One fixed line and the remedy, like not-on-record. The cause
 			// (which file, which field) is the host's log line on the API
