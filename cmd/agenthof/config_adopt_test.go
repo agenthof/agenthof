@@ -317,6 +317,7 @@ func TestConfigAdoptRefusals(t *testing.T) {
 		print   string
 		code    string
 		hashSet bool
+		noPath  bool
 	}{
 		{name: "no pinned key", setup: func(t *testing.T, e env) {
 			if err := os.Remove(verifyPubPath(e.ctl)); err != nil {
@@ -327,7 +328,7 @@ func TestConfigAdoptRefusals(t *testing.T) {
 			if err := os.WriteFile(verifyPubPath(e.ctl), []byte("not a key"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-		}, print: "pinned key", code: control.CodeSignatureFailure},
+		}, print: "pinned key", code: control.CodeSignatureFailure, noPath: true},
 		{name: "signing pair configured", setup: func(t *testing.T, e env) { keygenAt(t, e.ctl) },
 			print: "does not sign", code: control.CodeValidationFailed},
 		{name: "signing.pub only", setup: func(t *testing.T, e env) {
@@ -359,6 +360,15 @@ func TestConfigAdoptRefusals(t *testing.T) {
 				s.Signature.KeyID, s.Signature.Sig = kid, config.Sign(otherPriv, p)
 			})
 		}, print: "pinned key is", code: control.CodeSignatureFailure, hashSet: true},
+		{name: "unsupported format", setup: func(t *testing.T, e env) {
+			mutateSnapshotFile(t, e.snapFile, func(s *apiclient.ConfigSnapshot) { s.Signature.Format = "agenthof-config-signature/v9" })
+		}, print: "unsupported signature format", code: control.CodeSignatureFailure, hashSet: true},
+		{name: "malformed log_id", setup: func(t *testing.T, e env) {
+			mutateSnapshotFile(t, e.snapFile, func(s *apiclient.ConfigSnapshot) { s.Signature.LogID = "nope" })
+		}, print: "malformed", code: control.CodeSignatureFailure, hashSet: true},
+		{name: "version below 1", setup: func(t *testing.T, e env) {
+			mutateSnapshotFile(t, e.snapFile, func(s *apiclient.ConfigSnapshot) { s.Version = 0 })
+		}, print: "malformed", code: control.CodeSignatureFailure, hashSet: true},
 		{name: "signature byte changed", setup: func(t *testing.T, e env) {
 			mutateSnapshotFile(t, e.snapFile, func(s *apiclient.ConfigSnapshot) {
 				raw, err := base64.StdEncoding.DecodeString(s.Signature.Sig)
@@ -396,6 +406,9 @@ func TestConfigAdoptRefusals(t *testing.T) {
 			if ev.Action != "adopted" || ev.Outcome != "refused" || ev.Reason == nil || ev.Reason.Code != r.code || ev.Adopted != nil || ev.Bootstrap {
 				t.Fatalf("record: %+v reason=%+v", ev, ev.Reason)
 			}
+			if r.noPath && strings.Contains(ev.Reason.Message, filepath.Dir(ctl)) {
+				t.Fatalf("the recorded reason must not carry a host path: %q", ev.Reason.Message)
+			}
 			if r.hashSet != (ev.ConfigHash == hash) || (!r.hashSet && ev.ConfigHash != "") {
 				t.Fatalf("config_hash %q (hash recorded only after the bytes verified: %v)", ev.ConfigHash, r.hashSet)
 			}
@@ -425,11 +438,12 @@ func TestConfigAdoptUnrecordedFailures(t *testing.T) {
 		env  map[string]string
 		args []string
 		code int
+		want string
 	}{
 		{name: "both sources", args: []string{"--snapshot", snapFile, "--server", "http://127.0.0.1:1", "--server-token", "x"}, code: 2},
 		{name: "neither source", args: nil, code: 2},
 		{name: "server without a bearer", args: []string{"--server", "http://127.0.0.1:1"}, code: 2},
-		{name: "invoker token is never the bearer", env: map[string]string{"AGENTHOF_TOKEN": "invoker-token"}, args: []string{"--server", "http://127.0.0.1:1"}, code: 2},
+		{name: "invoker token is never the bearer", env: map[string]string{"AGENTHOF_TOKEN": "invoker-token"}, args: []string{"--server", "http://127.0.0.1:1"}, code: 2, want: "--server needs --server-token"},
 		{name: "missing snapshot file", args: []string{"--snapshot", missing}, code: 1},
 		{name: "malformed snapshot file", args: []string{"--snapshot", malformed}, code: 1},
 	}
@@ -443,6 +457,9 @@ func TestConfigAdoptUnrecordedFailures(t *testing.T) {
 			code := cmdConfigAdopt(append([]string{"--control-log", ctl, "--as", "dana@example.com"}, r.args...), &out)
 			if code != r.code {
 				t.Fatalf("exit %d, want %d\n%s", code, r.code, out.String())
+			}
+			if !strings.Contains(out.String(), r.want) {
+				t.Fatalf("output %q lacks %q", out.String(), r.want)
 			}
 			if !bytes.Equal(before, ledgerBytes(t, ctl)) {
 				t.Fatal("an unrecorded failure must leave the ledger byte-identical")
@@ -661,8 +678,8 @@ func TestConfigAdoptHealsEachCrashGap(t *testing.T) {
 				t.Fatalf("heal: exit %d\n%s", code, out)
 			}
 			evs := controlEvents(t, ctl)
-			if len(evs) != 1 || evs[0].Action != "adopted" || evs[0].Outcome != "success" {
-				t.Fatalf("a record must be appended: %+v", evs)
+			if len(evs) != 1 || evs[0].Action != "adopted" || evs[0].Outcome != "success" || !evs[0].Bootstrap {
+				t.Fatalf("a bootstrap record must be appended: %+v", evs)
 			}
 			if _, reg, _, _, errs, unverified := resolveRunConfig(ctl, "", verifyOnly); reg == nil || len(errs) != 0 || unverified != nil {
 				t.Fatalf("healed host must run: %v %v", errs, unverified)

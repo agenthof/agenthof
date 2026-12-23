@@ -123,6 +123,8 @@ func (r adoptRecorder) record(outcome string, reason *control.Reason, hash strin
 	return code
 }
 
+// keyIDText mirrors config.keyIDRE (a key id is 64 lowercase hex); the
+// coupling is intentional, config exports no validator.
 var keyIDText = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // printableKeyID is a key id fit to print and record: the snapshot is
@@ -153,7 +155,7 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 	rec := adoptRecorder{controlLog: ctl, inv: req.Invoker, assertedAs: req.AssertedAs, out: out}
 	refuse := func(code, msg, hash string) int {
 		_, _ = fmt.Fprintf(out, "config adopt: %s\n", msg)
-		return rec.record("refused", &control.Reason{Code: code, Message: truncateText(msg)}, hash, nil, false, 1)
+		return rec.record("refused", &control.Reason{Code: code, Message: truncateErr(errors.New(msg))}, hash, nil, false, 1)
 	}
 	fault := func(err error, hash string) int {
 		_, _ = fmt.Fprintf(out, "config adopt: %v\n", err)
@@ -171,13 +173,22 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 	defer unlock()
 
 	// 1. The pin, and an adopting host does not sign.
-	pub, err := loadVerifyPub(verifyPubPath(ctl))
+	pinPath := verifyPubPath(ctl)
+	pinBytes, err := os.ReadFile(pinPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			_, _ = fmt.Fprintf(out, "config adopt: no pinned key at %s; pin the control plane's public key there first\n", verifyPubPath(ctl))
+			_, _ = fmt.Fprintf(out, "config adopt: no pinned key at %s; pin the control plane's public key there first\n", pinPath)
 			return rec.record("refused", &control.Reason{Code: control.CodeSignatureFailure, Message: "no pinned key"}, "", nil, false, 1)
 		}
-		return refuse(control.CodeSignatureFailure, err.Error(), "")
+		// A read fault is not a verdict on the key. Printed whole; recorded
+		// without the host path.
+		_, _ = fmt.Fprintf(out, "config adopt: pinned key %s: %v\n", pinPath, err)
+		return rec.record("error", &control.Reason{Code: control.CodeIOError, Message: "pinned key could not be read"}, "", nil, false, 1)
+	}
+	pub, err := config.ParseSigningPub(pinBytes)
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "config adopt: pinned key %s: %v\n", pinPath, err)
+		return rec.record("refused", &control.Reason{Code: control.CodeSignatureFailure, Message: "pinned key is not a usable public key"}, "", nil, false, 1)
 	}
 	state, err := signingStateOf(ctl)
 	if err != nil {
@@ -230,14 +241,17 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 	// its record is healed by re-adopting rather than read as done.
 	store := installedStore(ctl)
 	sigBytes := config.SignatureFileBytes(payload, snap.Signature.Sig)
+	ptr, hadPointer, ptrErr := config.InstalledHash(store)
+	if ptrErr != nil {
+		return fault(ptrErr, hash)
+	}
 	records, last, vref := vouchInstalled(ctl, hash)
 	switch {
 	case vref == nil:
 		onDisk, readErr := os.ReadFile(config.SignaturePath(store, hash))
-		ptr, installed, ptrErr := config.InstalledHash(store)
 		if last.Action == "adopted" && last.Adopted != nil && *last.Adopted == facts &&
 			readErr == nil && bytes.Equal(onDisk, sigBytes) &&
-			ptrErr == nil && installed && ptr == hash && config.VerifyInstalled(store, hash) == nil {
+			ptrErr == nil && hadPointer && ptr == hash && config.VerifyInstalled(store, hash) == nil {
 			_, _ = fmt.Fprintf(out, "already adopted: %s  version: %d\n", hash, facts.Version)
 			return 0
 		}
@@ -248,12 +262,14 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 		_, _ = fmt.Fprintf(out, "config adopt: %s\n", vref.Error())
 		return 1
 	}
-	// Bootstrap: nothing was installed before this adoption. A pointer that
+	// Bootstrap: nothing was installed before this adoption. Unlike apply
+	// (which keys on pointer absence alone), adopt also requires that the
+	// ledger holds no installing record, so a first adoption over an
+	// unrecorded local pointer is not called a bootstrap. A pointer that
 	// already names this very snapshot with no install on record is this
 	// adoption's own interrupted attempt.
 	_, installedOnRecord := control.LastInstalling(records)
-	ptr, hadPointer, ptrErr := config.InstalledHash(store)
-	bootstrap := !installedOnRecord && ptrErr == nil && (!hadPointer || ptr == hash)
+	bootstrap := !installedOnRecord && (!hadPointer || ptr == hash)
 
 	// 5. Install.
 	temp, err := config.StageFiles(store, files)
@@ -297,14 +313,6 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 		return 1
 	}
 	return 0
-}
-
-// truncateText caps a recorded message at maxRecordedErrLen bytes.
-func truncateText(s string) string {
-	if len(s) > maxRecordedErrLen {
-		return s[:maxRecordedErrLen]
-	}
-	return s
 }
 
 // adoptRequest is what adoptSnapshot needs: no flag, no environment.
