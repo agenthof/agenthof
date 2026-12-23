@@ -1,6 +1,7 @@
 package control_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -52,6 +53,10 @@ func TestAppendAdoptedShape(t *testing.T) {
 		{"short log id", func(e *control.Event) { e.Adopted.ControlLogID = adoptedLogID[:31] }, false},
 		{"version zero", func(e *control.Event) { e.Adopted.Version = 0 }, false},
 	}
+	errSubs := map[string]string{
+		"refused with payload":   "carries no payload",
+		"apply carrying payload": `adopted payload on a "apply" record`,
+	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "control.jsonl")
@@ -63,6 +68,9 @@ func TestAppendAdoptedShape(t *testing.T) {
 			if !r.ok {
 				if err == nil {
 					t.Fatal("Append accepted a malformed adopted record")
+				}
+				if errSubs[r.name] != "" && !strings.Contains(err.Error(), errSubs[r.name]) {
+					t.Fatalf("rejected by the wrong permit: %v, want substring %q", err, errSubs[r.name])
 				}
 				if _, serr := os.Stat(p); serr == nil {
 					t.Fatal("a refused append created the ledger file")
@@ -142,6 +150,13 @@ func TestAdoptedGenesisKeepsTheLocalLogID(t *testing.T) {
 	id, err := control.GenesisLogID(recs)
 	if err != nil {
 		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	var genesis struct {
+		LogID string `json:"log_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(string(raw), "\n", 2)[0]), &genesis); err != nil || genesis.LogID != id {
+		t.Fatalf("local id %q must be the genesis line's log_id %q (%v)", id, genesis.LogID, err)
 	}
 	if !control.IsLogID(id) || id == e.Adopted.ControlLogID {
 		t.Fatalf("local log id %q must be 32 hex and differ from the adopted %q", id, e.Adopted.ControlLogID)
@@ -283,5 +298,33 @@ func TestLastAdoptedIsByHash(t *testing.T) {
 		if ok != c.ok || (ok && d.Adopted.Version != c.version) {
 			t.Fatalf("LastAdopted(%s) = %+v, %v; want version %d ok %v", c.hash, d.Adopted, ok, c.version, c.ok)
 		}
+	}
+}
+
+func adoptedWire(seq int, withPayload bool) ledger.Record {
+	payload := ""
+	if withPayload {
+		payload = fmt.Sprintf(`"adopted":{"control_log_id":%q,"version":%d,"installed_at":"2026-12-23T10:00:00Z"},`, adoptedLogID, seq)
+	}
+	return ledger.Record{Raw: []byte(fmt.Sprintf(
+		`{"v":"control/1","seq":%d,"time":"2026-12-23T10:00:00Z","action":"adopted","outcome":"success",`+
+			`"invoker":{"subject":"dana@example.com","issuer":"local","method":"asserted"},`+
+			`"witness":{"os_user":"dana","hostname":"host"},"config_hash":%q,%s"prev":""}`, seq, adoptedHash, payload))}
+}
+
+// A newer record with no payload is found, not skipped for an older valid one,
+// so the caller refuses it.
+func TestLastAdoptedFindsANilPayloadRecord(t *testing.T) {
+	recs := []ledger.Record{adoptedWire(1, true), adoptedWire(2, false)}
+	d, ok := control.LastAdopted(recs, adoptedHash)
+	if !ok || d.Seq != 2 || d.Adopted != nil {
+		t.Fatalf("LastAdopted = seq %d adopted %+v ok %v; want the newer record with a nil payload", d.Seq, d.Adopted, ok)
+	}
+}
+
+func TestInAdoptedLineageSkipsUndecodableRecords(t *testing.T) {
+	recs := []ledger.Record{adoptedWire(1, true), {Raw: []byte("not json")}}
+	if !control.InAdoptedLineage(recs) {
+		t.Fatal("an undecodable record must be skipped, leaving the lineage as it was")
 	}
 }

@@ -8,8 +8,9 @@ import (
 	"github.com/agenthof/agenthof/internal/ledger"
 )
 
-// CodeConfigAdopted is the reason an adopted record carries when the adoption
-// was refused because the configuration is adopted from a control plane.
+// CodeConfigAdopted is the reason a refused writer's record (a refused apply,
+// grant, and the like) carries when the installed configuration is adopted
+// from a control plane, so it is not authored locally.
 const CodeConfigAdopted = "config_adopted"
 
 // Adopted is the payload of a successful action "adopted" record: the facts
