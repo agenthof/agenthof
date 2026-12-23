@@ -335,11 +335,22 @@ func vouchInstalled(controlLog, hash string) (records []ledger.Record, last cont
 	last, found := control.LastInstalling(records)
 	switch {
 	case !found:
-		return records, control.DecodedEvent{}, &verifyRefusal{Kind: verifyNotOnRecord, Detail: "no install on record; " + remedyNotOnRecord}
+		return records, control.DecodedEvent{}, &verifyRefusal{Kind: verifyNotOnRecord, Detail: "no install on record; " + notOnRecordRemedy(controlLog, hash, records)}
 	case last.ConfigHash != hash:
-		return records, last, &verifyRefusal{Kind: verifyNotOnRecord, Detail: fmt.Sprintf("last recorded install is %s (%s); %s", last.ConfigHash, installLabel(last), remedyNotOnRecord)}
+		return records, last, &verifyRefusal{Kind: verifyNotOnRecord, Detail: fmt.Sprintf("last recorded install is %s (%s); %s", last.ConfigHash, installLabel(last), notOnRecordRemedy(controlLog, hash, records))}
 	}
 	return records, last, nil
+}
+
+// notOnRecordRemedy is the remedy a not-on-record verdict names: config adopt
+// for an install that came from a control plane (the ledger is in an adopted
+// lineage, or the pointer's signature is one the pinned key made under another
+// ledger), config vouch for every other install.
+func notOnRecordRemedy(controlLog, hash string, records []ledger.Record) string {
+	if control.InAdoptedLineage(records) || foreignSigUnderPin(controlLog, hash, records) {
+		return remedyAdopt
+	}
+	return remedyNotOnRecord
 }
 
 // vouchRefused is the recorded reason for a control action refused because

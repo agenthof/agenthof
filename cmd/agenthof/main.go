@@ -607,7 +607,14 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 	// writable check; not on record is a recorded refusal, before
 	// authorization — no vouched roles exist until the vouch passes.
 	if installed {
-		if _, _, refusal := vouchInstalled(controlLog, installedHash); refusal != nil {
+		records, _, refusal := vouchInstalled(controlLog, installedHash)
+		if refusal == nil {
+			if reason := refuseIfAdoptedLineage(records, installed); reason != nil {
+				_, _ = fmt.Fprintf(out, "registry %s: %s\n", action, reason.Message)
+				return recordExit("refused", reason)
+			}
+		}
+		if refusal != nil {
 			switch {
 			case refusal.Transient():
 				_, _ = fmt.Fprintf(out, "registry %s: %s\n", action, msgLockBusy)

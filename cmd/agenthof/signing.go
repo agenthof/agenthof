@@ -153,6 +153,15 @@ func cmdConfigKeygen(args []string, out io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	// An adopted host signs nothing. The read is unlocked, and may be: this is
+	// hygiene (the signing backstop refuses every sign whatever keys exist,
+	// and config adopt refuses while a key is present).
+	if _, installed, _ := config.InstalledHash(installedStore(*controlLog)); installed {
+		if v, _ := control.Read(*controlLog, ledger.Locked); control.InAdoptedLineage(v.Records) {
+			_, _ = fmt.Fprintf(out, "config keygen: %s\n", msgAdoptedLineage)
+			return 1
+		}
+	}
 	keyPath, pubPath := signingKeyPath(*controlLog), signingPubPath(*controlLog)
 	if err := os.MkdirAll(filepath.Dir(*controlLog), 0o700); err != nil {
 		_, _ = fmt.Fprintf(out, "config keygen: %v\n", err)
@@ -284,6 +293,14 @@ type signatureInfo struct {
 // it before serving — and the signature. It never invents a version or a
 // time: what is signed is what the ledger vouches for, by construction.
 func buildSignature(controlLog string) (signatureInfo, error) {
+	// The adopted-lineage backstop: this host never authors a signature over
+	// a control plane's install, whatever keys are here. Judged first, from
+	// the ledger alone, so that no key state — absent included — changes the
+	// answer. An unreadable ledger is not a verdict here: the ordered checks
+	// below refuse it, and none of them writes.
+	if early, _ := control.Read(controlLog, ledger.Locked); control.InAdoptedLineage(early.Records) {
+		return signatureInfo{}, errAdoptedLineage
+	}
 	state, err := signingStateOf(controlLog)
 	if err != nil {
 		return signatureInfo{}, err
@@ -313,6 +330,9 @@ func buildSignature(controlLog string) (signatureInfo, error) {
 		records = nil
 	case verr != nil:
 		return signatureInfo{}, fmt.Errorf("%w: %w", errLedgerDamaged, verr)
+	}
+	if control.InAdoptedLineage(records) {
+		return signatureInfo{}, errAdoptedLineage
 	}
 	last, found := control.LastInstalling(records)
 	if !found || last.ConfigHash != hash {
@@ -376,6 +396,9 @@ func signIfConfigured(controlLog string) (info signatureInfo, signed bool, err e
 // keygen when the public file is missing (it re-derives it), config sign
 // otherwise.
 func signRemedy(controlLog string, cause error) string {
+	if errors.Is(cause, errAdoptedLineage) {
+		return remedyAdopt
+	}
 	if errors.Is(cause, errSigningPubMissing) {
 		return "run: agenthof config keygen --control-log " + controlLog
 	}
@@ -414,6 +437,9 @@ func cmdConfigSign(args []string, out io.Writer) int {
 	info, err := buildSignature(*controlLog)
 	switch {
 	case err == nil:
+	case errors.Is(err, errAdoptedLineage):
+		_, _ = fmt.Fprintf(out, "config sign: %s\n", msgAdoptedLineage)
+		return 1
 	case errors.Is(err, errSigningOff):
 		_, _ = fmt.Fprintf(out, "config sign: no signing key; run: agenthof config keygen --control-log %s\n", *controlLog)
 		return 1
@@ -465,6 +491,10 @@ func cmdConfigSign(args []string, out io.Writer) int {
 func signingStartupWarning(controlLog string) string {
 	state, err := signingStateOf(controlLog)
 	if err != nil || !state.configured() {
+		return ""
+	}
+	// An adopted host signs nothing, so no sign or keygen hint applies.
+	if early, _ := control.Read(controlLog, ledger.Locked); control.InAdoptedLineage(early.Records) {
 		return ""
 	}
 	if state == signingKeyOnly {

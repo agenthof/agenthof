@@ -173,6 +173,16 @@ func cmdAuditRestoreControl(args []string, out io.Writer) int {
 		_, _ = fmt.Fprintln(out, lockErr)
 		return 1
 	}
+	// An adopted host's ledger is not rewritten from here either. A ledger that
+	// cannot be read is what restore exists to fix, so only a readable one
+	// is judged.
+	if _, installed, _ := config.InstalledHash(store); installed {
+		if v, rerr := control.Read(*controlLog, ledger.Locked); rerr == nil && control.InAdoptedLineage(v.Records) {
+			unlock()
+			_, _ = fmt.Fprintf(out, "audit restore control: %s\n", msgAdoptedLineage)
+			return 1
+		}
+	}
 	event := control.Event{Action: "restore", Outcome: "success", Invoker: inv, AssertedAs: assertedAs, Witness: control.CaptureWitness()}
 	if *rebuild {
 		res, err := control.Rebuild(*controlLog, *logID, be, event)

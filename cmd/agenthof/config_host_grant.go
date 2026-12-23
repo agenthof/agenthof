@@ -242,7 +242,13 @@ func (c *grantCall) readSnapshot(ifMatch string) (grantSnapshot, *apiclient.Gran
 	if !installed {
 		return fail(c.govRefuse(control.CodeNotAuthorized, msgNothingInstalled, nil, nil))
 	}
-	if _, _, rf := vouchInstalled(h.controlLog, hs); rf != nil {
+	records, _, rf := vouchInstalled(h.controlLog, hs)
+	if rf == nil {
+		if reason := refuseIfAdoptedLineage(records, installed); reason != nil {
+			return fail(c.govRefuse(reason.Code, reason.Message, nil, nil))
+		}
+	}
+	if rf != nil {
 		switch {
 		case rf.Transient():
 			return fail(apiclient.GrantResult{Outcome: apiclient.GrantBusy})
@@ -465,7 +471,7 @@ func grantApplyResult(o applyOutcome, change *apiclient.GrantChange) apiclient.G
 		return apiclient.GrantResult{Outcome: apiclient.GrantPreconditionFailed, CurrentHash: o.CurrentHash}
 	case applyBusy:
 		return apiclient.GrantResult{Outcome: apiclient.GrantBusy}
-	case applyRefused:
+	case applyRefused, applyAdopted:
 		// The roles moved between the door's read and apply's own check; apply
 		// recorded it. Never a companion-validation refusal: the door
 		// validated the companion before calling.

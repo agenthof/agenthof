@@ -311,14 +311,17 @@ func cmdEnrollMCP(argv []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, lockErr)
 		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, nil, 1)
 	}
-	instCfg, hash, installed, instErrs, refusal := func() (config.Config, string, bool, []error, *verifyRefusal) {
+	instCfg, hash, installed, instErrs, refusal, adopted := func() (config.Config, string, bool, []error, *verifyRefusal, *control.Reason) {
 		defer unlock()
 		cfg, h, ok, errs := config.LoadInstalled(store)
 		if len(errs) > 0 || !ok {
-			return cfg, h, ok, errs, nil
+			return cfg, h, ok, errs, nil, nil
 		}
-		_, _, rf := vouchInstalled(*controlLog, h)
-		return cfg, h, ok, nil, rf
+		records, _, rf := vouchInstalled(*controlLog, h)
+		if rf != nil {
+			return cfg, h, ok, nil, rf, nil
+		}
+		return cfg, h, ok, nil, nil, refuseIfAdoptedLineage(records, ok)
 	}()
 	if len(instErrs) > 0 {
 		for _, e := range instErrs {
@@ -341,6 +344,10 @@ func cmdEnrollMCP(argv []string, stdout, stderr io.Writer) int {
 		}
 		_, _ = fmt.Fprintf(stderr, "enroll mcp: %s\n", refusal.Error())
 		return record("refused", vouchRefused(refusal), nil, 1)
+	}
+	if adopted != nil {
+		_, _ = fmt.Fprintf(stderr, "enroll mcp: %s\n", adopted.Message)
+		return record("refused", adopted, nil, 1)
 	}
 	if !authz.ControlAllows(instCfg.Roles, inv, "enroll") {
 		reason := control.NotAuthorized("enroll")

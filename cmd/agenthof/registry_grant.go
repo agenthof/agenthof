@@ -475,14 +475,17 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		_, _ = fmt.Fprintln(out, lockErr)
 		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, nil, 1)
 	}
-	instCfg, hash, installed, instErrs, refusal := func() (config.Config, string, bool, []error, *verifyRefusal) {
+	instCfg, hash, installed, instErrs, refusal, adopted := func() (config.Config, string, bool, []error, *verifyRefusal, *control.Reason) {
 		defer unlock()
 		cfg, h, ok, errs := config.LoadInstalled(store)
 		if len(errs) > 0 || !ok {
-			return cfg, h, ok, errs, nil
+			return cfg, h, ok, errs, nil, nil
 		}
-		_, _, rf := vouchInstalled(*controlLog, h)
-		return cfg, h, ok, nil, rf
+		records, _, rf := vouchInstalled(*controlLog, h)
+		if rf != nil {
+			return cfg, h, ok, nil, rf, nil
+		}
+		return cfg, h, ok, nil, nil, refuseIfAdoptedLineage(records, ok)
 	}()
 	if len(instErrs) > 0 {
 		for _, e := range instErrs {
@@ -505,6 +508,10 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 		}
 		_, _ = fmt.Fprintf(out, "registry %s: %s\n", verb, refusal.Error())
 		return record("refused", vouchRefused(refusal), nil, 1)
+	}
+	if adopted != nil {
+		_, _ = fmt.Fprintf(out, "registry %s: %s\n", verb, adopted.Message)
+		return record("refused", adopted, nil, 1)
 	}
 	// The verb is the op: grant needs the grant op, revoke the revoke op, so a
 	// role may be allowed to narrow without being allowed to widen.

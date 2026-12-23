@@ -137,7 +137,20 @@ func cmdConfigVouch(args []string, out io.Writer) int {
 	}
 
 	// 7. Does the ledger vouch already? The same definition every reader uses.
-	_, last, refusal := vouchInstalled(*controlLog, hash)
+	records, last, refusal := vouchInstalled(*controlLog, hash)
+	// 7a. An adopted install is never vouched for here, vouched already or
+	// not: only config adopt, which verifies the control plane's signature
+	// again, records one. So is the gap of a first adoption cut off after its
+	// signature (no record yet, a signature under the pin by a key that is not
+	// this host's): vouching it would claim, under this ledger, an install
+	// another ledger signed.
+	if refusal == nil || refusal.Kind == verifyNotOnRecord {
+		if control.InAdoptedLineage(records) || (refusal != nil && foreignSigUnderPin(*controlLog, hash, records)) {
+			reason := &control.Reason{Code: control.CodeConfigAdopted, Message: msgAdoptedLineage}
+			_, _ = fmt.Fprintf(out, "config vouch: %s; %s\n", reason.Message, remedyAdopt)
+			return record("refused", reason, hash, "", 1)
+		}
+	}
 	switch {
 	case refusal == nil:
 		_, _ = fmt.Fprintf(out, "config vouch: %s is already on record (%s, version %d); nothing to do\n", hash, installLabel(last), last.Seq)

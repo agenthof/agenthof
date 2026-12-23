@@ -124,7 +124,7 @@ func applyResult(o applyOutcome) apiclient.ApplyResult {
 	case applyRotationIncomplete:
 		res.Status = apiclient.ApplyRotationIncomplete
 		res.Reason = apiclient.ReasonRotationIncomplete
-	case applyRefused:
+	case applyRefused, applyAdopted:
 		res.Status = apiclient.ApplyRefused
 	case applyPreconditionFailed:
 		res = apiclient.ApplyResult{Status: apiclient.ApplyPreconditionFailed, CurrentHash: o.CurrentHash}

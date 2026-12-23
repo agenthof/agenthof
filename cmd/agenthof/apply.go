@@ -149,6 +149,7 @@ const (
 	applyBusy                                      // the writer lock (or the ledger flock) is held elsewhere; nothing recorded
 	applyRotationIncomplete                        // the active segment is sealed and not yet rotated; nothing recorded; the caller prints the completion hint
 	applyRefused                                   // recorded refused/not_authorized
+	applyAdopted                                   // recorded refused/config_adopted: the installed configuration is adopted, so it is not authored here
 	applyPreconditionFailed                        // CAS mismatch; nothing recorded
 	applyRejected                                  // recorded rejected/validation_failed
 	applyError                                     // recorded error/io_error
@@ -288,9 +289,16 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 	// step 1 (a damaged ledger here is a race past step 1); not on record is
 	// a recorded refusal with the proposal's hash, as every refusal is.
 	if installed {
-		_, _, refusal := vouchInstalled(req.ControlLog, currentHash)
+		records, _, refusal := vouchInstalled(req.ControlLog, currentHash)
 		switch {
 		case refusal == nil:
+			// 3b'. The vouched install descends from an adoption: nothing here
+			// authors it, whoever asks. Same disclosure class as the vouch
+			// verdict, and no role can make it succeed, so it too precedes
+			// authorization.
+			if reason := refuseIfAdoptedLineage(records, installed); reason != nil {
+				return a.refusedAs(applyAdopted, reason)
+			}
 		case refusal.Transient():
 			_, _ = fmt.Fprintf(out, "apply: %s\n", msgLockBusy)
 			return a.done(applyBusy)
@@ -652,12 +660,17 @@ func (a *applyRun) record(kind applyKind, outcome string, reason *control.Reason
 // forensic value of recording it. The same rule as success/rejected
 // applies: no hash, no refused record (a hash failure is an io_error).
 func (a *applyRun) refused(reason *control.Reason) applyOutcome {
+	return a.refusedAs(applyRefused, reason)
+}
+
+// refusedAs is refused with the outcome kind the caller reads.
+func (a *applyRun) refusedAs(kind applyKind, reason *control.Reason) applyOutcome {
 	_, _ = fmt.Fprintf(a.out, "apply: %s\n", reason.Message)
 	h, hashErr := a.req.Source.Hash()
 	if hashErr != nil {
 		return a.hashFailure(hashErr)
 	}
-	return a.record(applyRefused, "refused", reason, h)
+	return a.record(kind, "refused", reason, h)
 }
 
 // ioError records an already-printed I/O failure as error/io_error with no
