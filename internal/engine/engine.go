@@ -18,6 +18,13 @@ type StepResult struct {
 	Artifact string
 	Success  bool
 	Reason   string
+	// Class and Cause are operator-only detail behind a failed step: they go
+	// to the log and NEVER to the ledger, which carries only Reason. Class
+	// is a stable error class; Cause, when set, must be a host-side error
+	// (a *net.OpError naming the host's own socket), never text a peer
+	// supplied and never a URL.
+	Class string
+	Cause error
 }
 
 type StepExecutor interface {
@@ -260,6 +267,9 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 			doorCalls = gw.Stop()
 		}
 		if execErr != nil {
+			// Contract: a StepExecutor's error text is recorded raw, so an
+			// executor must return path-free text (the in-tree AdapterExecutor
+			// and childExecutor do; one that names host paths would leak them).
 			if errors.Is(execErr, ErrStepConfig) {
 				// Configuration errors can't be fixed by retrying: fail the
 				// workflow outright instead of bouncing back to a prior step.
@@ -283,7 +293,7 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 					storeErr := fmt.Errorf("artifact store: %w", perr)
 					logger.Error("artifact store write failed", "step", step.Name, "err", perr)
 					finishStep(false, Event{Step: step.Name, Agent: agent.Name, Reason: reasonArtifactStoreWriteFailed, Execution: execTier}, doorCalls)
-					emit(Event{Type: "workflow_finished", Status: "failed", Reason: "artifact store: " + perr.Error()})
+					emit(Event{Type: "workflow_finished", Status: "failed", Reason: reasonArtifactStoreWriteFailed})
 					if logErr != nil {
 						logger.Error("ledger write failed", "err", logErr)
 						return failed(errors.Join(storeErr, fmt.Errorf("%w: %w", ErrLedgerWrite, logErr)))
@@ -300,9 +310,17 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 			i++
 			continue
 		}
-		// failure: resolve the fail-back target. The executor's reason text
-		// goes to the ledger only — it may quote an adapter response.
-		logger.Warn("step failed", "step", step.Name, "agent", agent.Name)
+		// failure: resolve the fail-back target. The executor's reason goes
+		// to the ledger (it may quote an adapter response); the log gets only
+		// the class and, when the executor supplies one, a host-side cause.
+		stepLog := []any{"step", step.Name, "agent", agent.Name}
+		if res.Class != "" {
+			stepLog = append(stepLog, "class", res.Class)
+		}
+		if res.Cause != nil {
+			stepLog = append(stepLog, "cause", res.Cause)
+		}
+		logger.Warn("step failed", stepLog...)
 		finishStep(false, Event{Step: step.Name, Agent: agent.Name, Reason: res.Reason, Execution: execTier}, doorCalls)
 		// A step that failed because the RUN was cancelled is not a step to
 		// bounce from: the run is over, and its honest outcome is cancelled,

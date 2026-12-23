@@ -157,9 +157,13 @@ func adoptSnapshot(req adoptRequest, out io.Writer) int {
 		_, _ = fmt.Fprintf(out, "config adopt: %s\n", msg)
 		return rec.record("refused", &control.Reason{Code: code, Message: truncateErr(errors.New(msg))}, hash, nil, false, 1)
 	}
+	// A fault's recorded reason names files relative to the control root and
+	// store (the staging copy lives under it); the printed line keeps the full
+	// error.
+	roots := rootsFor(ctl, "", "", "")
 	fault := func(err error, hash string) int {
 		_, _ = fmt.Fprintf(out, "config adopt: %v\n", err)
-		return rec.record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(err)}, hash, nil, false, 1)
+		return rec.record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(err)}, hash, nil, false, 1)
 	}
 
 	unlock, lockErr := ledger.LockFile(installedLock(ctl))

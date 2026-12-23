@@ -287,8 +287,8 @@ echo "$AUDIT" | grep -q "step call (agent obo-rejects) failed — tool proxy sta
 grep -q 'msg="upstream connect failed".*resource=obo-idp-rejects class=other' "$WORK/agenthof.err" || fail "the operational log does not name obo-idp-rejects as the resource that could not be reached"
 # The ledger reason is fixed, and so is the log's class: the broker's error
 # is fixed text with no wrapped cause (the cause carries the token
-# endpoint's URL), so errClass never sees a transport error and BOTH this
-# case and an unreachable issuer are class=other. What actually tells them
+# endpoint's URL), so origin.Class never sees a transport error
+# and BOTH this case and an unreachable issuer are class=other. What actually tells them
 # apart is asked here directly — this authorization server is up, it answers
 # 4xx for an audience it does not issue for, and its error_description
 # really does carry the sentinel, so section 8's absence check cannot pass

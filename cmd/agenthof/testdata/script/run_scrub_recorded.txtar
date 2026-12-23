@@ -1,0 +1,29 @@
+# A refusal the engine words itself is recorded without the host's directory
+# layout, while the operator's own output still names the path to act on. The
+# flags are ABSOLUTE: a relative root is already path-free, so nothing would be
+# stripped. The scenario is a re-created control root (a foreign ledger) under
+# a pinned key; the fix the message names is a path on this host.
+
+exec agenthof apply --config examples/config --control-log $WORK/control.jsonl --as dana@example.com --groups platform-eng
+stdout 'registry ok: 5 agents, 2 workflows, 3 roles'
+exec agenthof config keygen --control-log $WORK/control.jsonl
+exec agenthof config sign --control-log $WORK/control.jsonl
+stdout 'signed: sha256:'
+cp signing.pub verify.pub
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log $WORK/control.jsonl --log-dir $WORK/logs --artifact-dir $WORK/artifacts
+stdout 'finished: succeeded'
+exists verify.floor
+
+# re-create the control root: a new ledger genesis under the same key
+rm control.jsonl installed/current
+exec agenthof apply --config examples/config --control-log $WORK/control.jsonl --as dana@example.com --groups platform-eng
+! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log $WORK/control.jsonl --log-dir $WORK/logs --artifact-dir $WORK/artifacts
+
+# operator output: the full path to remove appears on stdout
+stdout 'configuration not verified: foreign ledger: .*remove '$WORK'/verify.floor to accept the new ledger'
+
+# recorded ledger: the refusal and its class are kept, the host path is not
+lastrun logs
+grep '"reason":"configuration not verified: foreign ledger: ' logs/$RUNID.jsonl
+grep 'remove verify.floor to accept the new ledger' logs/$RUNID.jsonl
+! grep $WORK logs/$RUNID.jsonl

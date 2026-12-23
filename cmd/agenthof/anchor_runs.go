@@ -57,9 +57,12 @@ func classifySubmitFault(err error) runAnchorOutcome {
 
 // recordFault appends one anchor error record naming what was tried and
 // returns the head it produced; an append failure is printed and yields the
-// zero head (no record landed, so no head line may claim one).
-func (s *anchorSession) recordFault(code string, err error, tried *control.Anchor) ledger.Head {
-	head, appendErr := s.record("error", &control.Reason{Code: code, Message: truncateErr(err)}, tried)
+// zero head (no record landed, so no head line may claim one). The recorded
+// reason names files relative to the control root and logDir (the proof
+// sidecar write's path), never the host layout.
+func (s *anchorSession) recordFault(code string, err error, tried *control.Anchor, logDir string) ledger.Head {
+	roots := rootsFor(s.controlLog, "", logDir, "")
+	head, appendErr := s.record("error", &control.Reason{Code: code, Message: roots.recordedReason(err)}, tried)
 	if appendErr != nil {
 		_, _ = fmt.Fprintln(s.out, appendErr)
 		return ledger.Head{}
@@ -101,7 +104,7 @@ func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, 
 	be, err := newAnchorBackend(backendSpec{Kind: in.AnchorBackend.Kind, URL: in.AnchorBackend.URL, Key: s.pub, Credential: in.AnchorBackend.Credential})
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "audit anchor: run %s: %v\n", id, err)
-		return runBackendFailed, nil, s.recordFault(control.CodeAnchorFailed, err, tried), ""
+		return runBackendFailed, nil, s.recordFault(control.CodeAnchorFailed, err, tried, logDir), ""
 	}
 	tried.BackendKind = be.Kind()
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
@@ -114,7 +117,7 @@ func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, 
 		if outcome == runSubmitFailed {
 			fault = err.Error() // the sweep compares this only for runSubmitFailed
 		}
-		return outcome, nil, s.recordFault(control.CodeAnchorFailed, err, tried), fault
+		return outcome, nil, s.recordFault(control.CodeAnchorFailed, err, tried, logDir), fault
 	}
 
 	// 9. The proof beside the run, written atomically.
@@ -126,7 +129,7 @@ func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, 
 	if err := sidecar.Append(sidecar.Path(logDir, id), id, rec); err != nil {
 		_, _ = fmt.Fprintf(out, "audit anchor: run %s: anchored at %s but the run's proof could NOT be written beside it: %v\n", id, rcpt.Ref, err)
 		tried.Ref = rcpt.Ref // the log's entry exists whatever became of the local copy
-		return runProofNotWritten, nil, s.recordFault(control.CodeIOError, err, tried), ""
+		return runProofNotWritten, nil, s.recordFault(control.CodeIOError, err, tried, logDir), ""
 	}
 
 	// 10. The governance record: run-scoped, and without the proof — that

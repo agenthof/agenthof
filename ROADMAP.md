@@ -92,7 +92,7 @@ The governed core is real and runnable today:
   it, confine its egress; the door bounds it but does not vet it), a credential file
   needs the confiner's `deny_read` on the macOS Seatbelt tier (the MCP's environment is
   not exposed to the agent), the ledger keeps a bounded
-  result preview and up to 200 runes of upstream error text, and capability is the
+  result preview and up to 200 runes of an upstream tool's error-result text, and capability is the
   MCP's, so a dedicated Google account is the way to narrow it. The official
   Google-hosted Drive MCP is a later production target (see Next).
 - **Retention** — `runs prune` ships in the core, not behind a paywall; it is authorized against the installed roles' `prune`

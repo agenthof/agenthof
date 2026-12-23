@@ -9,7 +9,7 @@ import (
 func packageSource(t *testing.T) string {
 	t.Helper()
 	var sb strings.Builder
-	for _, f := range []string{"proxy.go", "exec.go", "spawn.go", "attestation.go", "errclass.go", "listen.go"} {
+	for _, f := range []string{"proxy.go", "exec.go", "spawn.go", "attestation.go", "listen.go"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

@@ -141,6 +141,9 @@ func cmdAuditSeal(args []string, out io.Writer) int {
 	// The authorization read under installed.lock EXCLUSIVE, held to the end:
 	// no pointer writer is ever caught between its state change and its
 	// success append by this seal. Lock order store → ledger.
+	// Recorded errors name files relative to the control root and store; the
+	// printed line keeps the full error.
+	roots := rootsFor(*controlLog, "", "", "")
 	store := installedStore(*controlLog)
 	unlock, lockErr := ledger.LockFile(installedLock(*controlLog))
 	if lockErr != nil {
@@ -149,14 +152,14 @@ func cmdAuditSeal(args []string, out io.Writer) int {
 			return 1
 		}
 		_, _ = fmt.Fprintln(out, lockErr)
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, 1)
 	}
 	defer unlock()
 	installedRoles, hash, installed, instErr := config.InstalledRoles(store)
 	if instErr != nil {
 		_, _ = fmt.Fprintln(out, instErr)
 		_, _ = fmt.Fprint(out, installedHatch("audit seal", "seal", store))
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErr)}, 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErr)}, 1)
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(out, "audit seal: %s\n", msgNothingInstalled)

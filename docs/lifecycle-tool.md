@@ -204,13 +204,13 @@ What can go wrong, and where it shows:
   failed`, exactly as any other upstream-connect failure. The endpoint's
   own words never enter the ledger.
 - The exchange fails mid-step (the cached token needed refreshing and the
-  inbound token had expired): the call is recorded `failed`, and the reason
-  is the tool call's own error. Its broker part is fixed text naming the
-  resource and the outcome — `rejected by the authorization server`,
-  `failed at the authorization server`, `returned an unusable response`, or
-  a bare `failed` when the request could not be made at all — and it may be
-  prefixed by the upstream request the failed exchange interrupted. Never
-  the authorization server's own text.
+  inbound token had expired): the call is recorded `failed`, with reason
+  `tool call failed: <class>`; a broker rejection records as `other`. The
+  broker's detail reaches only the agent, as fixed text naming the resource
+  and the outcome — `rejected by the authorization server`, `failed at the
+  authorization server`, `returned an unusable response`, or a bare `failed`
+  when the request could not be made at all. Never the authorization
+  server's own text, and none of it enters the ledger.
 - The upstream rejects the exchanged token: that is the upstream's answer
   and is recorded as the call's failure, like any other error result.
   Agenthof does not inspect the exchanged token's audience; the upstream is
@@ -228,7 +228,7 @@ below.
 | `args_sha` | the SHA-256 of the raw arguments. The arguments themselves are never recorded |
 | `auth_mode` | how the resource's credential was obtained: `static_env`, `client_credentials`, or `token_exchange` |
 | `resources_touched` | the id of the resource the call went to |
-| `artifact_sha` | the SHA-256 of the result — or, when the call itself failed, of the error text |
+| `artifact_sha` | the SHA-256 of the result — or, when the call itself failed, of that fixed failure message |
 | `artifact` | a single-line preview of that same body, capped at 200 characters |
 | `runtime_attestation` | only when the resource declares `runtime: refbridge`: the bridge's first-hand account of the call — `runtime`, `session`, `command` (the spawned argv), `pid`, `spawn` (the child's generation within the session), `credential_env` (a variable name), `env_names` (the child's whole environment, names only), `materialization` |
 | `status` | `succeeded`, `failed`, or `refused` |
@@ -242,7 +242,7 @@ neither `artifact_sha` nor `artifact`.
 | --- | --- |
 | the resource returned a result | `succeeded` |
 | the resource flagged its result an error | `failed`, reason taken from that result's own text, capped at 200 characters |
-| the call did not complete (transport error, timeout) | `failed`, reason from the error, and the agent sees the same failure. The hash and preview are of that error text |
+| the call did not complete (transport error, timeout, an upstream JSON-RPC error, a failed token exchange) | `failed`, reason `tool call failed: <class>` (the error's class, such as `timeout` or `connection_refused`, never its text), and the agent still sees the full failure. The hash and preview are of that fixed message, not of the error text |
 | the name was never mirrored | `refused`, reason `tool is not available to this run`. Nothing is forwarded |
 | the call arrives while the step is being torn down | the agent gets an error result, `tool proxy is shutting down`, and no event is written |
 

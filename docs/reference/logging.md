@@ -51,7 +51,10 @@ Engine lines carry `run` (the run id), `role`, and `workflow`. The gateway
 scopes its lines with `run` and `agent`; tool lines add `resource` and `tool`;
 model lines add `model` (the logical name, never the provider's). A transport
 failure carries a `class` (`timeout`, `connection_refused`, `dns`, `canceled`,
-`other`) rather than the error's text.
+`other`) rather than the error's text. A step-executor (adapter) transport
+fault is the one exception: it logs the host network error (a `*net.OpError`, a
+dial or read on the agent's socket) with the class, and never the agent's bytes
+or the endpoint URL.
 
 ## What is never logged
 
@@ -59,7 +62,8 @@ The operational log is held to the same line as the ledger: no injected
 provider key, no resource credential, no minted upstream token, no per-run
 token, no `Authorization` header value, no artifact body, and no upstream URL
 (a URL can carry a secret in its query string). A transport error is reduced
-to a fixed message plus its class for that reason. This is pinned by a test
+to a fixed message plus its class for that reason (the adapter fault noted
+above is the one exception, and logs only the host network error). This is pinned by a test
 that captures the log at `debug`, in both formats, across the success and
 failure branches of the model, tool, and exec doors, and asserts that no
 secret appears raw, Base64-encoded as a Basic credential, or as a prefix.

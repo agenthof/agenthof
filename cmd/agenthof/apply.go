@@ -82,6 +82,10 @@ type applySource interface {
 	// for itself, so a future source cannot silently skip the identity check
 	// by escaping a concrete type assertion.
 	verifyStaged() bool
+	// sourceDir is the host directory the proposal is read from, "" for a
+	// source that has none. Its read errors name it, so the recorded reason
+	// must strip it.
+	sourceDir() string
 }
 
 // dirSource is a configuration directory, read once by StageSnapshot.
@@ -93,6 +97,9 @@ func (d dirSource) Hash() (string, error)              { return hashConfigDir(st
 // verifyStaged is false: a directory is read once by StageSnapshot, whose
 // copy is HashDir-identical to the source by construction.
 func (d dirSource) verifyStaged() bool { return false }
+
+// sourceDir is the --config directory.
+func (d dirSource) sourceDir() string { return string(d) }
 
 // bundleSource is an in-memory proposal whose bytes the client already
 // hashed; applyConfig requires the staged copy to hash exactly as the
@@ -106,6 +113,9 @@ func (b bundleSource) Hash() (string, error)              { return config.HashFi
 // may fold a name or normalize a rune, so the staged copy must hash as the
 // proposal before anything installs.
 func (b bundleSource) verifyStaged() bool { return true }
+
+// sourceDir is "": a bundle has no host directory.
+func (b bundleSource) sourceDir() string { return "" }
 
 // applyPrecondition is the compare-and-swap on the installed pointer. nil
 // means none (the CLI without --if-installed). ExpectNone: proceed only if
@@ -174,6 +184,15 @@ type applyOutcome struct {
 	Roles       int
 	KeyID       string // installed: the signing key's id, when a signature was written
 	SignCause   error  // the sign step's failure, set whenever it failed (also under installed_companion_failed); printed by the CLI, logged by the host, never served
+	// Cause is the full, path-bearing error behind an applyError outcome. The
+	// CLI has already printed it; the serve host logs it, because over the API
+	// the apply prints to io.Discard and the recorded reason is the only other
+	// place the failure is named. Never served.
+	Cause error
+	// Staging is the staging copy's directory when one was made: the root a
+	// load error's path is relative to, so the host can strip it from a served
+	// error. Never served.
+	Staging string
 	// CompanionHead is the control head after the Companion event, set only
 	// when it was appended; CompanionCause is why it was not (kind
 	// applyInstalledCompanionFailed).
@@ -360,6 +379,7 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 		_, _ = fmt.Fprintln(out, stageErr)
 		return a.ioError(stageErr)
 	}
+	a.res.Staging = temp
 	committed := false
 	defer func() {
 		// A copy that was never installed is removed; after CommitSnapshot
@@ -676,7 +696,17 @@ func (a *applyRun) refusedAs(kind applyKind, reason *control.Reason) applyOutcom
 // ioError records an already-printed I/O failure as error/io_error with no
 // config_hash.
 func (a *applyRun) ioError(err error) applyOutcome {
-	return a.record(applyError, "error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(err)}, "")
+	a.res.Cause = err
+	return a.record(applyError, "error", &control.Reason{Code: control.CodeIOError, Message: a.roots().recordedReason(err)}, "")
+}
+
+// roots is the host directories this apply works under: the control root, the
+// installed store, the source directory (a relative --config is named as given,
+// which no type-driven strip can rescue) and the staging copy once one exists.
+// The printed line keeps the full error; the recorded reason names files
+// relative to these.
+func (a *applyRun) roots() cmdRoots {
+	return rootsFor(a.req.ControlLog, a.req.Source.sourceDir(), "", "").with(a.res.Staging)
 }
 
 // hashFailure records a hash that could not be computed after
@@ -694,8 +724,7 @@ func (a *applyRun) hashFailure(hashErr error) applyOutcome {
 // proposer is any authorized token-holder and the message carries names
 // from the proposed YAML, so over the API (Origin present) it is cleaned
 // (printable, 200 runes) before the byte cap; a CLI apply (no Origin) records
-// it raw via truncateErr, byte-identical to what the local command recorded
-// before the API path existed.
+// it scrubbed of host paths and byte-capped, as the local command does.
 func (a *applyRun) rejected(temp string, cause error) applyOutcome {
 	h, hashErr := hashConfigDir(temp)
 	if hashErr != nil {
@@ -708,18 +737,17 @@ func (a *applyRun) rejected(temp string, cause error) applyOutcome {
 // the proposer is any authorized token-holder) it sanitizes through
 // origin.Clean first, so attacker-shaped names from the proposed YAML cannot
 // put control runes or an over-long line into the ledger. On the CLI path
-// (no Origin) it is exactly truncateErr, byte-identical to what the local
-// command recorded before the API path existed — so no existing control record
-// changes (a multi-line yaml TypeError keeps its original form on the CLI; a
-// blanket Clean would have collapsed it to one line).
+// (no Origin) it is the scrubbed, byte-capped reason (a multi-line yaml
+// TypeError keeps its original form on the CLI; a blanket Clean would have
+// collapsed it to one line). Both paths strip host paths first.
 func (a *applyRun) cleanReason(err error) string {
 	if a.req.Origin == nil {
-		return truncateErr(err)
+		return a.roots().recordedReason(err)
 	}
 	// origin.Clean already bounds the result (printable runes, length-capped);
 	// do NOT then truncateErr it — a byte cap over a rune cap would split a
 	// multibyte rune into U+FFFD, defeating the sanitizer it just applied.
-	return origin.Clean(err.Error())
+	return origin.Clean(a.roots().scrub(err))
 }
 
 func orNothing(hash string) string {

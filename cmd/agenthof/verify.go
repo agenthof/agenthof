@@ -211,8 +211,9 @@ const (
 // from installLabel (a kill-switch flip's target — a name the run ledger
 // already carries in a paused-workflow refusal, "… depends on agent …"), or a
 // parser's fixed vocabulary (ParseSignatureFile, ParseSigningPub incl.
-// x509's and a %T, ParseVerifyFloor, an OS error); never a key, never file
-// contents.
+// x509's and a %T, ParseVerifyFloor), or an OS error. The operator's output
+// prints it whole, host path included; the caller scrubs host paths from the
+// recorded reason. Never a key, never file contents.
 type verifyRefusal struct {
 	Kind   verifyKind
 	Detail string
@@ -252,8 +253,9 @@ func (r *verifyRefusal) Headline() string {
 	return "configuration not verifiable"
 }
 
-// Error is the recorded reason: Headline + ": " + Detail (Detail is empty
-// for bad signature, whose cause is the headline, and for busy).
+// Error is the full reason, as printed: Headline + ": " + Detail (Detail is
+// empty for bad signature, whose cause is the headline, and for busy). The run
+// ledger records it with host paths stripped (cmdRoots.scrub).
 func (r *verifyRefusal) Error() string {
 	if r.Detail == "" {
 		return r.Headline()

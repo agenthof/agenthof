@@ -318,6 +318,9 @@ func openAnchorSession(mode anchorMode, controlLog, as, groups, token string, ti
 	// The one read of the installed configuration — pointer, roles and the
 	// ledger's vouch — under installed.lock SHARED, released before anything
 	// is recorded or sent. Lock order store → ledger, as every reader.
+	// Recorded errors name files relative to the control root and store; the
+	// printed line keeps the full error.
+	roots := rootsFor(controlLog, "", "", "")
 	store := installedStore(controlLog)
 	unlock, lockErr := ledger.LockFileShared(installedLock(controlLog))
 	if lockErr != nil {
@@ -326,7 +329,7 @@ func openAnchorSession(mode anchorMode, controlLog, as, groups, token string, ti
 			return nil, 1
 		}
 		_, _ = fmt.Fprintln(out, lockErr)
-		return nil, s.recordFinish("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, 1)
+		return nil, s.recordFinish("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, 1)
 	}
 	installedRoles, _, installed, refusal, instErr := func() (roles []config.RoleDef, hash string, installed bool, refusal *verifyRefusal, err error) {
 		defer unlock()
@@ -340,7 +343,7 @@ func openAnchorSession(mode anchorMode, controlLog, as, groups, token string, ti
 	if instErr != nil {
 		_, _ = fmt.Fprintln(out, instErr)
 		_, _ = fmt.Fprint(out, installedHatch("audit anchor", "anchor", store))
-		return nil, s.recordFinish("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErr)}, 1)
+		return nil, s.recordFinish("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErr)}, 1)
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(out, "audit anchor: %s\n", msgNothingInstalled)
@@ -506,7 +509,7 @@ func (s *anchorSession) anchorControlHead() int {
 	tried := &control.Anchor{Seq: covered.Seq, Hash: covered.Hash, Kind: "tlog", BackendKind: in.AnchorBackend.Kind, Backend: strings.TrimSuffix(in.AnchorBackend.URL, "/")}
 	failed := func(err error) int {
 		_, _ = fmt.Fprintf(out, "audit anchor: %v\n", err)
-		h, appendErr := s.record("error", &control.Reason{Code: control.CodeAnchorFailed, Message: truncateErr(err)}, tried)
+		h, appendErr := s.record("error", &control.Reason{Code: control.CodeAnchorFailed, Message: rootsFor(s.controlLog, "", "", "").recordedReason(err)}, tried)
 		if appendErr != nil {
 			_, _ = fmt.Fprintln(out, appendErr)
 			return 1

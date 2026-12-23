@@ -166,8 +166,9 @@ func (s *Server) answerApply(w http.ResponseWriter, inv identity.Invoker, res ap
 		answerBusy(w)
 		return
 	case apiclient.ApplyError:
-		// The recorded reason can name store paths; the operator who has
-		// the host reads it in the ledger and the log, never a client.
+		// The reason is a fixed word on the wire; the recorded reason omits
+		// host paths and the server's log carries the full cause, so a client
+		// never sees either.
 		if res.Head == nil {
 			res.Reason = apiclient.ReasonNotRecorded
 		} else {

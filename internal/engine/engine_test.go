@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -449,8 +451,9 @@ func TestArtifactStoreWriteFailureEmitsStepFailed(t *testing.T) {
 	dir := t.TempDir()
 	arts := filepath.Join(dir, "arts")
 	t.Cleanup(func() { _ = os.Chmod(arts, 0o700) })
+	var logBuf bytes.Buffer
 	res, err := Run(context.Background(), engCfg(), "se", "fix-bug", "x",
-		identity.Static("dev@x"), readOnlyStoreExec{dir: arts}, Options{LogDir: dir, ArtifactDir: arts})
+		identity.Static("dev@x"), readOnlyStoreExec{dir: arts}, Options{LogDir: dir, ArtifactDir: arts, Logger: slog.New(slog.NewTextHandler(&logBuf, nil))})
 	if res.Status != "failed" || err == nil || !strings.Contains(err.Error(), "artifact store") {
 		t.Fatalf("status=%q err=%v", res.Status, err)
 	}
@@ -470,8 +473,11 @@ func TestArtifactStoreWriteFailureEmitsStepFailed(t *testing.T) {
 	if sf.Step != "plan" || sf.Reason != reasonArtifactStoreWriteFailed || sf.DoorCalls == nil || *sf.DoorCalls != 0 {
 		t.Fatalf("step_failed must name the step, carry the fixed reason and door_calls: %+v", sf)
 	}
-	if events[3].Status != "failed" || !strings.HasPrefix(events[3].Reason, "artifact store: ") {
-		t.Fatalf("workflow_finished unchanged: %+v", events[3])
+	if events[3].Status != "failed" || events[3].Reason != reasonArtifactStoreWriteFailed {
+		t.Fatalf("workflow_finished must carry the same fixed reason, not the path-bearing error: %+v", events[3])
+	}
+	if !strings.Contains(logBuf.String(), "artifact store write failed") || !strings.Contains(logBuf.String(), arts) {
+		t.Fatalf("the full store error must reach the operator log, got %q", logBuf.String())
 	}
 }
 

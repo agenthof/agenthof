@@ -145,6 +145,8 @@ func (b blockingSource) Hash() (string, error) { return b.inner.Hash() }
 
 func (b blockingSource) verifyStaged() bool { return b.inner.verifyStaged() }
 
+func (b blockingSource) sourceDir() string { return b.inner.sourceDir() }
+
 // bootstrapped installs root under a fresh control root through applyConfig
 // and returns the control log and the installed hash.
 func bootstrapped(t *testing.T, root string) (string, string) {

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/authz"
@@ -297,7 +296,7 @@ func (c *grantCall) readSnapshot(ifMatch string) (grantSnapshot, *apiclient.Gran
 	if len(loadErrs) > 0 {
 		errs := make([]string, 0, len(loadErrs))
 		for _, e := range loadErrs {
-			errs = append(errs, origin.Clean(strings.ReplaceAll(e.Error(), temp, "")))
+			errs = append(errs, origin.Clean(cmdRoots{}.with(temp, store).scrub(e)))
 		}
 		return fail(editRefuse(reasonInstalledInvalid, msgInstalledInvalid, errs))
 	}

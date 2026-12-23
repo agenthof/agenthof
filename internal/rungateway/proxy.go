@@ -39,6 +39,7 @@ import (
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/gateway"
 	"github.com/agenthof/agenthof/internal/obs"
+	"github.com/agenthof/agenthof/internal/origin"
 )
 
 // connectTimeout bounds an upstream connect/list-tools call at Start time so a
@@ -298,7 +299,7 @@ func (p *Gateway) Start(ctx context.Context, bind engine.Binding, agent config.A
 
 		up, err := p.connectUpstream(id, res)
 		if err != nil {
-			logger.Error("upstream connect failed", "resource", id, "class", errClass(err))
+			logger.Error("upstream connect failed", "resource", id, "class", origin.Class(err))
 			closeSessions()
 			return "", "", fmt.Errorf("connect upstream %q: %w", id, err)
 		}
@@ -309,7 +310,7 @@ func (p *Gateway) Start(ctx context.Context, bind engine.Binding, agent config.A
 		list, err := sess.ListTools(listCtx, nil)
 		cancel()
 		if err != nil {
-			logger.Error("upstream list tools failed", "resource", id, "class", errClass(err))
+			logger.Error("upstream list tools failed", "resource", id, "class", origin.Class(err))
 			closeSessions()
 			return "", "", fmt.Errorf("list tools for %q: %w", id, err)
 		}
@@ -408,7 +409,7 @@ func (p *Gateway) Start(ctx context.Context, bind engine.Binding, agent config.A
 		}
 	}
 	if err != nil {
-		logger.Error("gateway listen failed", "class", errClass(err))
+		logger.Error("gateway listen failed", "class", origin.Class(err))
 		closeSessions()
 		return "", "", fmt.Errorf("listen: %w", err)
 	}
@@ -575,9 +576,9 @@ func (p *Gateway) forward(stepCtx context.Context, bind engine.Binding, agent co
 		var reason string
 		if callErr != nil {
 			status = "failed"
-			reason = capRunes(callErr.Error(), 200)
+			reason = toolCallIncompleteReason(callErr)
 			// Class only: callErr can wrap a *url.Error carrying the upstream URL.
-			logger.Warn("tool call failed", "resource", resourceID, "tool", req.Params.Name, "class", errClass(callErr))
+			logger.Warn("tool call failed", "resource", resourceID, "tool", req.Params.Name, "class", origin.Class(callErr))
 		} else if result != nil && result.IsError {
 			status = "failed"
 			reason = resultErrorText(result)
@@ -809,13 +810,23 @@ func isJSONObject(b []byte) bool {
 
 // capRunes truncates s to at most n runes. It is the one place the ledger
 // caps agent- or upstream-controlled text before it enters an event, so
-// hashResult's preview, resultErrorText's failure text, a tool call's error
-// text, and the model door's echoed model name all share the same bound.
+// hashResult's preview, resultErrorText's failure text, and the model door's
+// echoed model name all share the same bound.
 func capRunes(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n])
 	}
 	return s
+}
+
+// toolCallIncompleteReason is the fixed ledger text for a tool call that did
+// not complete (a transport fault or an upstream JSON-RPC error): the error's
+// own text can carry the upstream URL, a unix-socket path, an exec path or
+// upstream-controlled content, so only its class is recorded. The
+// reason, the preview and the preview's hash all use this one string; the
+// agent still receives the full error.
+func toolCallIncompleteReason(callErr error) string {
+	return "tool call failed: " + origin.Class(callErr)
 }
 
 // hashResult computes the tool_call event's result hash + preview, mirroring
@@ -826,7 +837,7 @@ func hashResult(result *mcp.CallToolResult, callErr error) (sha, preview string)
 	var body []byte
 	switch {
 	case callErr != nil:
-		body = []byte(callErr.Error())
+		body = []byte(toolCallIncompleteReason(callErr))
 	case result != nil:
 		body, _ = json.Marshal(result)
 	}
@@ -1184,7 +1195,7 @@ func (p *Gateway) modelDoor(rt v1Route, bind engine.Binding, agent config.AgentD
 				rb, err := io.ReadAll(io.LimitReader(resp.Body, int64(rt.responseCap)+1))
 				_ = resp.Body.Close()
 				if err != nil {
-					logger.Error("model upstream read failed", "model", logical, "class", errClass(err))
+					logger.Error("model upstream read failed", "model", logical, "class", origin.Class(err))
 					record(engine.Event{
 						Type: "model_call", Agent: agent.Name, Status: "failed",
 						Reason: "upstream read failed", Model: logical, Binding: bind,
@@ -1236,7 +1247,7 @@ func (p *Gateway) modelDoor(rt v1Route, bind engine.Binding, agent config.AgentD
 				// message plus an error class — never err.Error(), for the same
 				// reason the ledger reason is fixed.
 				if !recorded {
-					logger.Error("model call did not complete", "model", logical, "class", errClass(err))
+					logger.Error("model call did not complete", "model", logical, "class", origin.Class(err))
 					appendEvent(engine.Event{
 						Type: "model_call", Agent: agent.Name, Status: "failed",
 						Reason: "model call did not complete", Model: logical, Binding: bind,

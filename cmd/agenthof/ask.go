@@ -259,11 +259,12 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	// The installed snapshot, vouched exactly as run vouches it — never the
 	// raw configuration directory.
 	cfg, reg, h, installed, cfgErrs, unverified := resolveRunConfig(*controlLog, *verifyKey, verifyAndAdvance)
+	roots := runRoots(*controlLog, *cfgDir, *logDir, *artifactDir, *verifyKey)
 	for _, e := range cfgErrs {
 		_, _ = fmt.Fprintln(stderr, e.Error())
 	}
 	if len(cfgErrs) > 0 {
-		return refuse("configuration invalid: " + cfgErrs[0].Error())
+		return refuse(roots.configInvalidReason(cfgErrs[0]))
 	}
 	if unverified != nil {
 		if unverified.Transient() {
@@ -271,7 +272,7 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 			return 1
 		}
 		_, _ = fmt.Fprintf(stderr, "ask: %s\n", unverified.Error())
-		return refuse(unverified.Error())
+		return refuse(roots.scrub(unverified))
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(stderr, "ask: %s under %s; run: agenthof apply --config %s --control-log %s\n",

@@ -42,6 +42,24 @@ func (h *configHost) Apply(inv identity.Invoker, files map[string][]byte, pre ap
 // are logged here, where the operator who has the host reads them.
 func (h *configHost) runApply(req applyRequest) applyOutcome {
 	out := applyConfig(req, io.Discard)
+	if out.Cause != nil {
+		// The full cause, for the operator who has the host: the recorded reason
+		// and the wire carry less. The API proposer shapes some of its text, so it
+		// is cleaned as the recorded reason is.
+		h.logger.Error("apply failed", "err", origin.Clean(out.Cause.Error()), "config_hash", out.ConfigHash)
+	}
+	if out.Kind == applyRejected && len(out.Errors) > 0 {
+		// A load error can name the staging copy by its absolute path. The
+		// operator's log keeps the full error; the wire list (read by Apply and
+		// Grant alike) names files relative to the control root.
+		roots := rootsFor(h.controlLog, "", "", "").with(out.Staging)
+		scrubbed := make([]error, len(out.Errors))
+		for i, e := range out.Errors {
+			h.logger.Warn("apply rejected", "err", origin.Clean(e.Error()))
+			scrubbed[i] = errors.New(roots.scrub(e))
+		}
+		out.Errors = scrubbed
+	}
 	if len(out.KillSwitchReverts) > 0 {
 		// The client renders the full warning from the wire field; the host logs
 		// that it happened, for the operator reading the server's own log. The

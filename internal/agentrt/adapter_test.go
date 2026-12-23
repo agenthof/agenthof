@@ -1,10 +1,12 @@
 package agentrt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,7 @@ import (
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
+	"github.com/agenthof/agenthof/internal/registry"
 )
 
 // TestAdapterExecutor_Execute_Success proves the happy-path wire contract:
@@ -493,5 +496,193 @@ func TestClientAndURLHTTPUsesSharedClient(t *testing.T) {
 	}
 	if url != "https://agent.example/" {
 		t.Fatalf("url = %q, want the endpoint unchanged", url)
+	}
+}
+
+// TestExecuteDialFaultRecordsFixedReason pins that a transport fault dialing
+// the child's unix socket yields a fixed reason plus the error class, never
+// the dial error naming the socket path.
+func TestExecuteDialFaultRecordsFixedReason(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ah")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "gone.sock")
+
+	x := AdapterExecutor{}
+	res, err := x.Execute(context.Background(), engine.Binding{RunID: "r1"},
+		config.AgentDef{Name: "a", Endpoint: config.UnixScheme + sock}, "hi", nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Success {
+		t.Fatal("Success = true, want false")
+	}
+	if res.Reason != "adapter request failed: other" {
+		t.Fatalf("Reason = %q, want the fixed message plus class", res.Reason)
+	}
+	if res.Cause == nil || !strings.Contains(res.Cause.Error(), sock) {
+		t.Fatalf("Cause must keep the dial detail for the operator, got %v", res.Cause)
+	}
+}
+
+// TestExecuteReadFaultRecordsFixedReason pins a body read fault: the response
+// promises more bytes than it sends before closing, so io.ReadAll fails. The
+// reason is fixed plus class; the cause is kept for the operator log only.
+func TestExecuteReadFaultRecordsFixedReason(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ah")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "agent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		buf := make([]byte, 4096)
+		_, _ = c.Read(buf)
+		_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"))
+	}()
+
+	x := AdapterExecutor{}
+	res, err := x.Execute(context.Background(), engine.Binding{RunID: "r1"},
+		config.AgentDef{Name: "a", Endpoint: config.UnixScheme + sock}, "hi", nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Success || res.Reason != "adapter response read failed: other" {
+		t.Fatalf("Success=%v Reason=%q, want the fixed read-failure reason", res.Success, res.Reason)
+	}
+	if res.Class != "other" {
+		t.Fatalf("Class = %q, want other", res.Class)
+	}
+}
+
+// runAdapterEngine runs a one-step workflow whose agent is fronted at
+// endpoint, with a captured operator log, and returns the run's ledger events
+// and that log.
+func runAdapterEngine(t *testing.T, endpoint string) ([]engine.Event, string) {
+	t.Helper()
+	cfg := config.Config{
+		Agents:    []config.AgentDef{{Name: "a", Endpoint: endpoint, SourceFile: "a"}},
+		Workflows: []config.WorkflowDef{{Name: "w", SourceFile: "w", Steps: []config.Step{{Name: "s", Agent: "a"}}}},
+		Roles:     []config.RoleDef{{Name: "r", Workflows: []string{"w"}, AllowedGroups: []string{"*"}, SourceFile: "r"}},
+	}
+	reg, errs := registry.Build(cfg)
+	if reg == nil {
+		t.Fatal(errs)
+	}
+	logDir := t.TempDir()
+	var logBuf bytes.Buffer
+	res, _ := engine.Run(context.Background(), reg, "r", "w", "x", identity.Static("dev@x"), AdapterExecutor{},
+		engine.Options{LogDir: logDir, ArtifactDir: filepath.Join(logDir, "arts"), Logger: slog.New(slog.NewTextHandler(&logBuf, nil))})
+	events, _, rerr := engine.ReadLog(logDir, res.RunID)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	return events, logBuf.String()
+}
+
+func stepFailedReason(t *testing.T, events []engine.Event) string {
+	t.Helper()
+	for _, e := range events {
+		if e.Type == "step_failed" {
+			return e.Reason
+		}
+	}
+	t.Fatalf("no step_failed event in %+v", events)
+	return ""
+}
+
+// TestRunLogsAdapterTransportCauseNotLedger runs the real engine against a
+// gone child socket: the ledger records only the fixed reason plus class,
+// while the operator log carries the dial detail naming the socket.
+func TestRunLogsAdapterTransportCauseNotLedger(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "ahsock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	events, log := runAdapterEngine(t, config.UnixScheme+filepath.Join(sockDir, "gone.sock"))
+	for _, e := range events {
+		if strings.Contains(e.Reason, sockDir) {
+			t.Fatalf("ledger event %s names the socket dir: %q", e.Type, e.Reason)
+		}
+	}
+	if r := stepFailedReason(t, events); r != "adapter request failed: other" {
+		t.Fatalf("step_failed reason = %q", r)
+	}
+	if !strings.Contains(log, sockDir) || !strings.Contains(log, "class=other") {
+		t.Fatalf("operator log must carry the class and the dial detail, got %q", log)
+	}
+}
+
+// TestRunDoesNotLogAgentBytes pins that a fronted agent's malformed response,
+// whose bytes the http client quotes in its error, reaches neither the ledger
+// nor the operator log: only the class is logged.
+func TestRunDoesNotLogAgentBytes(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ahsock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "agent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 8192)
+			_, _ = c.Read(buf)
+			_, _ = c.Write([]byte("AGENTBYTES-" + strings.Repeat("Z", 2000) + "\r\n\r\n"))
+			_ = c.Close()
+		}
+	}()
+	events, log := runAdapterEngine(t, config.UnixScheme+sock)
+	if r := stepFailedReason(t, events); r != "adapter request failed: other" {
+		t.Fatalf("step_failed reason = %q", r)
+	}
+	if strings.Contains(log, "AGENTBYTES") || strings.Contains(log, "ZZZZ") {
+		t.Fatalf("operator log carries agent-supplied bytes: %.300q", log)
+	}
+	if !strings.Contains(log, "class=other") {
+		t.Fatalf("operator log must still carry the class, got %q", log)
+	}
+}
+
+// TestHTTPDialFaultNeverCarriesEndpointURL pins that a dial failure to an
+// http endpoint exposes no URL, query or userinfo through the Cause or the
+// operator log; the host and port the host itself dialed may remain.
+func TestHTTPDialFaultNeverCarriesEndpointURL(t *testing.T) {
+	const endpoint = "http://user:hunter2@127.0.0.1:1/run?token=SECRETQ"
+	res, err := AdapterExecutor{}.Execute(context.Background(), engine.Binding{}, config.AgentDef{Name: "a", Endpoint: endpoint}, "hi", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Cause == nil {
+		t.Fatal("a refused dial should yield a host-side cause")
+	}
+	for _, bad := range []string{"hunter2", "SECRETQ", "/run", "user:"} {
+		if strings.Contains(res.Cause.Error(), bad) || strings.Contains(res.Reason, bad) {
+			t.Fatalf("%q leaked: cause=%q reason=%q", bad, res.Cause, res.Reason)
+		}
+	}
+	if res.Class != "connection_refused" {
+		t.Fatalf("Class = %q", res.Class)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,7 +14,26 @@ import (
 
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/origin"
 )
+
+// transportFailure is the failed StepResult for a transport fault. The fixed
+// reason for the ledger and the class for the operator log come from one
+// classification of the original error, so they cannot disagree. The cause
+// is the first *net.OpError in the chain: the host's own dial or read detail
+// (a child socket path included) and nothing peer-supplied. Anything else,
+// such as a malformed-response error that quotes the agent's bytes, an
+// http transport error or a TLS error, carries no cause and is logged as its
+// class alone.
+func transportFailure(what string, err error) engine.StepResult {
+	class := origin.Class(err)
+	var cause error
+	var op *net.OpError
+	if errors.As(err, &op) {
+		cause = op
+	}
+	return engine.StepResult{Success: false, Reason: what + ": " + class, Class: class, Cause: cause}
+}
 
 // defaultAdapterTimeout is used when AdapterExecutor.Timeout is zero. It is
 // generous because a tool-using agent makes several proxied round-trips
@@ -160,7 +180,7 @@ func (x AdapterExecutor) Execute(ctx context.Context, binding engine.Binding, a 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return engine.StepResult{Success: false, Reason: err.Error()}, nil
+		return transportFailure("adapter request failed", err), nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -170,7 +190,7 @@ func (x AdapterExecutor) Execute(ctx context.Context, binding engine.Binding, a 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes+1))
 	if err != nil {
-		return engine.StepResult{Success: false, Reason: err.Error()}, nil
+		return transportFailure("adapter response read failed", err), nil
 	}
 	if len(body) > maxAdapterResponseBytes {
 		return engine.StepResult{Success: false, Reason: "adapter response exceeds 1 MiB limit"}, nil

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -455,9 +456,9 @@ func TestProxyForwardSetsReasonOnUpstreamFailure(t *testing.T) {
 	}
 }
 
-// TestProxyForwardCapsReasonOnCallError pins that a JSON-RPC failure's text —
-// upstream-controlled, of any length — enters the ledger capped at the same
-// 200 runes as every other upstream string.
+// TestProxyForwardCapsReasonOnCallError pins that a JSON-RPC failure carrying
+// upstream-controlled text of any length is recorded as the fixed reason and
+// class, never the upstream's text.
 func TestProxyForwardCapsReasonOnCallError(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "failing-stub", Version: "v0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "echo", Description: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, args EchoArgs) (*mcp.CallToolResult, any, error) {
@@ -494,12 +495,77 @@ func TestProxyForwardCapsReasonOnCallError(t *testing.T) {
 	if len(events) != 1 || events[0].Status != "failed" {
 		t.Fatalf("events = %+v, want one failed tool_call", events)
 	}
-	reason := events[0].Reason
-	if n := utf8.RuneCountInString(reason); n == 0 || n > 200 {
-		t.Fatalf("Reason has %d runes, want 1..200: %q", n, reason)
+	const want = "tool call failed: other"
+	if events[0].Reason != want || events[0].Artifact != want {
+		t.Fatalf("Reason=%q Artifact=%q, want both %q", events[0].Reason, events[0].Artifact, want)
 	}
-	if !utf8.ValidString(reason) {
-		t.Fatalf("Reason is not valid UTF-8: %q", reason)
+	if strings.Contains(events[0].Reason+events[0].Artifact, "é") {
+		t.Fatal("the upstream's error text must not reach the ledger")
+	}
+}
+
+// roundTripFunc adapts a function to http.RoundTripper.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestProxyForwardRecordsFixedReasonOnTransportFault pins that a transport
+// fault reaching the upstream is recorded as a fixed, path-free reason plus
+// the error class: the reason, the Artifact preview and the preview's hash
+// all cover that one string, never the dial error naming the upstream
+// address. The agent still receives the full error.
+func TestProxyForwardRecordsFixedReasonOnTransportFault(t *testing.T) {
+	ts, _ := newStubUpstream(t, "tok")
+	const sock = "/run/agenthof/upstream-bridge.sock"
+	var broken atomic.Bool
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if broken.Load() {
+			return nil, &net.OpError{Op: "dial", Net: "unix", Addr: &net.UnixAddr{Name: sock, Net: "unix"}, Err: syscall.ECONNREFUSED}
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	client := mcp.NewClient(&mcp.Implementation{Name: "rungateway-test", Version: "v0.1.0"}, nil)
+	upstream, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: ts.URL, HTTPClient: httpClient}, nil)
+	if err != nil {
+		t.Fatalf("connect upstream: %v", err)
+	}
+	defer func() { _ = upstream.Close() }()
+	broken.Store(true) // the next call fails dialing the socket
+	host := sock
+
+	tools := map[string]config.ToolResource{
+		"github": {Kind: "mcp", URL: ts.URL, CredentialSource: "static_env", TokenEnv: "GITHUB_TOKEN"},
+	}
+	p := New(config.GatewayConfig{Tools: tools}, "", broker.StaticEnv{}, nil, "")
+	var events []engine.Event
+	var logBuf bytes.Buffer
+	handler := p.forward(context.Background(), testBinding(), testAgentDef("github"), "github", allowedTools{"github": nil}, upstream,
+		func(e engine.Event) { events = append(events, e) }, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "echo", Arguments: json.RawMessage(`{"text":"x"}`)}}
+	_, callErr := handler(context.Background(), req)
+	if !strings.Contains(logBuf.String(), "class=connection_refused") || strings.Contains(logBuf.String(), sock) {
+		t.Fatalf("slog must carry the class and not the path, got %q", logBuf.String())
+	}
+	if callErr == nil {
+		t.Fatal("forward: want the transport error returned to the agent")
+	}
+	if !strings.Contains(callErr.Error(), host) {
+		t.Fatalf("the agent must still get the full error naming the address; got %q", callErr)
+	}
+	if len(events) != 1 || events[0].Status != "failed" {
+		t.Fatalf("events = %+v, want one failed tool_call", events)
+	}
+	ev := events[0]
+	want := "tool call failed: connection_refused"
+	if ev.Reason != want || ev.Artifact != want {
+		t.Fatalf("Reason=%q Artifact=%q, want both %q", ev.Reason, ev.Artifact, want)
+	}
+	sum := sha256.Sum256([]byte(want))
+	if ev.ArtifactSHA != hex.EncodeToString(sum[:]) {
+		t.Fatalf("ArtifactSHA must hash the recorded preview; got %q", ev.ArtifactSHA)
+	}
+	if strings.Contains(ev.Reason+ev.Artifact, host) {
+		t.Fatalf("recorded text names the upstream address: %+v", ev)
 	}
 }
 
