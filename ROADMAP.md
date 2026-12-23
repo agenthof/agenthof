@@ -341,12 +341,23 @@ The governed core is real and runnable today:
   vault — it catches a tampered or partially-restored installed store, but not a
   restore of the whole control root from backup (which restores the floor too);
   exclude `verify.floor` from the backup set if it must survive one. The
-  signature is bound to the control root that made the install and does not
-  travel with a pull: a configuration pulled and applied on another host is
-  signed afresh there (or not at all), so a central operator key pinned on that
-  host would refuse it. Today the key a host pins is the one its own installs
-  are signed with; carrying the operator's signature along the pull path is the
-  next step (below).
+  signature is bound to the control root that made the install: a configuration
+  pulled and applied on another host is signed there with that host's own key.
+  To run the operator's own signature on another host, adopt it (next item).
+- **Adopting a pinned, operator-signed configuration** — a separate host pins the
+  operator's public key (`verify.pub`), pulls the signed snapshot (from a running
+  `serve`, or a saved `config pull --json`), and `agenthof config adopt` installs
+  it **unaltered**, with the operator's signature, after checking that the files
+  hash as stated, the signature verifies under the pin, and the version is not
+  below what the host has already verified. The host records an `adopted` event
+  in its own control ledger naming the operator's ledger, the version and the
+  install time, and `run`, `ask` and `serve` then execute it only pinned. A host
+  in that state is a pure consumer: it refuses to author, vouch for or sign a
+  configuration locally, and `serve` there answers `422` on its configuration
+  doors. Honest limits: such a host has no local per-agent kill switch (disabling
+  is done at the control plane and the host adopts again); the pin is the host
+  operator's own guardrail and proves nothing to the control plane; the evidence
+  is tamper-evident, and no more than that.
 - **External anchoring of the control-ledger head** — `agenthof audit anchor`
   pins the current head into a transparency log the operator names
   (`anchor: tlog` in `integrity.yaml`, signed with an ephemeral per-anchor key),
@@ -426,17 +437,10 @@ The governed core is real and runnable today:
   the command line today; the same two operations over the API, under the same
   default-deny `control:` authorization, and a structured record of what a
   prune removed, are still to come.
-- **The operator's signature at the edge** — a consuming edge that obtains a
-  configuration by `config pull` verifies the *operator's* signature against its
-  pinned key before running it — whether it executes the pulled bytes directly
-  or applies them to its own root (today the signature stays with the signing
-  root: `config pull` names the signer but does not carry the signature, an
-  edge's own `apply` signs with the edge's key, and so an execution point
-  verifies only installs made on its own root) — so the edge distribution path
-  is provably the operator's, end to end. On its own root an execution point
-  already executes only the install its control ledger records (above); what
-  that cannot catch — a consistent rewrite of pointer and ledger together — is
-  what external anchoring of the head (`anchor: tlog`, above) is for.
+- **More of adopting** — a host that has adopted configuration serving it onward
+  to others, admitting a run under an older adopted snapshot by its hash, and a
+  maximum age for what a host will adopt. Today an adopted host does not
+  re-serve, and the staleness bound is the version floor.
 - **The official Google Drive MCP as a remote tool resource** — front the
   Google-hosted Drive MCP over HTTP, with no bridge, once Agenthof can run a
   per-user OAuth consent flow for a remote resource (distinct from the token

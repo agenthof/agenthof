@@ -15,9 +15,10 @@ a later version, it says so — only shipped behavior is a guarantee.
 
 ## The commands
 
-Eight commands write to the control plane — one of them, `apply`, can
+Nine commands write to the control plane — one of them, `apply`, can
 also arrive over the network; one, `config vouch`, is a recovery act rather
-than a change; and two change no configuration at all: `audit anchor` pins the
+than a change; one, `config adopt`, installs a configuration another control
+plane signed; and two change no configuration at all: `audit anchor` pins the
 ledger's own head outside the machine, and `audit seal` closes the ledger's
 active segment and opens the next:
 
@@ -33,6 +34,7 @@ agenthof audit anchor --control-log .agenthof/control.jsonl --as dana@example.co
 agenthof audit seal --control-log .agenthof/control.jsonl --as dana@example.com --groups platform-eng    # close the active segment into a sealed file and open the next — see "The life of a sealed segment"
 agenthof apply --server https://agenthof.example --token $TOKEN --if-installed sha256:…  # the same apply, over the API (serve)
 agenthof config pull --server https://agenthof.example --token $TOKEN --out ./pulled           # read the installed configuration back, for an execution point (a read: not recorded)
+agenthof config adopt --server https://agenthof.example --server-token $TOKEN --as dana@example.com  # install a pulled, operator-signed snapshot unaltered, under a pinned key — see "The life of an adopted configuration"
 ```
 
 Each one is an *attempt* to change governance state, and each attempt — whether
@@ -154,10 +156,13 @@ point so it can enforce it. It is authorized against the installed roles like
 every other action and, as a read, records nothing — see "Pulling the
 configuration" below.
 
-One command is deliberately outside this gate: `config vouch` is authorized
-against no role (`vouch` is not an operation a role can grant). It is a
-bootstrap-class recovery act, permitted for any identity the host resolves and
-always recorded — see "Recovering an unrecorded install" below.
+Two commands are deliberately outside this gate: `config vouch` and `config
+adopt` are authorized against no role (neither is an operation a role can
+grant). `config vouch` is a bootstrap-class recovery act, permitted for any
+identity the host resolves and always recorded — see "Recovering an unrecorded
+install" below. `config adopt` installs a configuration the operator's pinned
+key signed; what bounds it is that key, not the identity — see "The life of an
+adopted configuration" below.
 
 What each command authorizes against — the **installed** configuration:
 
@@ -204,8 +209,8 @@ the pointer's hash — every enumerated file, not only `roles/` — before any o
 them is parsed; a mismatch (`installed config <hash>: snapshot hashes as
 <got>, not as its pointer`) authorizes nobody, so an edited snapshot decides
 nothing. Second, the **pointer must be the install the control ledger records
-last** — the last successful `apply`, kill-switch flip, or `config vouch` on
-record — or the action is refused, recorded, `configuration not on record`;
+last** — the last successful `apply`, kill-switch flip, `config vouch`, or
+`config adopt` on record — or the action is refused, recorded, `configuration not on record`;
 this is the same vouch the execution read performs, and `apply`, the kill
 switch, `gateway provision`, `runs prune`, `audit anchor` and `audit seal` all require it. `audit repair
 control` is the one exception: it verifies the bytes but does not consult the
@@ -250,7 +255,7 @@ install whose record never landed; a damaged ledger refuses runs and control
 actions, with the repair hint, until it is repaired (`audit repair control` is
 the one command that does not consult the ledger — it repairs it). The
 ledger's account of what is installed therefore changes only by a recorded
-`apply`, kill-switch flip, or `config vouch`. So the store is tamper-evident,
+`apply`, kill-switch flip, `config vouch`, or `config adopt`. So the store is tamper-evident,
 not tamper-proof: whoever can write the store *alone* can no longer make a
 run execute, or a control command authorize from, a re-pointed, dropped-in,
 or edited snapshot — and whoever can rewrite the store and the ledger
@@ -656,8 +661,9 @@ ledger:
 ```
 
 `version` and `installed_at` are the ledger's own account of the install:
-the sequence number and time of the last `apply`, kill-switch flip, or
-`config vouch` that put a snapshot on record. The server answers `503` rather
+the sequence number and time of the last `apply`, kill-switch flip,
+`config vouch`, or `config adopt` that put a snapshot on record (for an
+adopted configuration, the host's own ledger does not serve it: see below). The server answers `503` rather
 than a snapshot the ledger does not vouch for — three situations produce it:
 the moment inside every apply between the pointer moving and its record
 landing (milliseconds); an install whose record was never appended
@@ -727,13 +733,184 @@ fail-closed: with a key pinned, verification is mandatory. This is
 tamper-evidence at the point of execution, with the same honest bound as the
 ledger — it catches a tampered or partially-restored installed store, but a
 restore of the whole control root carries the floor with it, so exclude
-`verify.floor` from the backup set if it must survive one. The signature stays
-with the root that made the install: `config pull` names the signer but writes
-no signature, and an edge's own `apply` signs with the edge's key over the
-edge's ledger — so today a point verifies installs made on its own root, and a
-central operator key pinned at a pulling edge would refuse them. Carrying the
-operator's signature to a pulled configuration, so the edge verifies *the
-operator's* key, is reserved.
+`verify.floor` from the backup set if it must survive one. The signature a pull serves is the one the operator's key made over that
+install, and it is bound to the control ledger that made it. A host that wants
+to *run* what the operator signed does not apply the pulled files — its own
+`apply` would sign them afresh, over its own ledger, with its own key — it
+**adopts** the snapshot, unaltered, with the signature it arrived with; see
+"The life of an adopted configuration" below. `config pull --out` writes the
+files only, never the signature.
+
+## The life of an adopted configuration
+
+A pull hands an execution point the operator's configuration. **Adopting** it
+makes that point *run* the configuration the operator signed — the same bytes,
+under the operator's signature, checked against a key the host's own operator
+pinned — instead of re-authoring it locally. The host becomes a pure consumer:
+it holds the control plane's **public** key and nothing it could sign with.
+
+```
+ control plane (one root)                        host (a separate root)
+ ────────────────────────                        ──────────────────────
+ apply ──► sign (operator key) ──► serve         pin the operator's public key (verify.pub, out of band)
+                    │                                      │
+                    └──── GET /v1/config  ────────►  pull  (or a saved `config pull --json`)
+                          {hash, version,                  │
+                           files, signature}               ▼
+                                                    verify ── bytes hash · signature verifies under the pin · floor
+                                                           │      (nothing is installed until all three hold)
+                                                           ▼
+                                                    install ── the files, the plane's signature, unaltered
+                                                           │
+                                                           ▼
+                                                    record ── `adopted` event in the host's own control ledger
+                                                           │
+                                                           ▼
+                                                    run / ask / serve (verified under the pin, every time)
+```
+
+### 1. Pin first
+
+The host's operator puts the control plane's public key at `verify.pub` beside
+the host's control ledger — out of band, exactly as for any pinned-key host
+(see "Pulling the configuration" above). `config adopt` never writes the pin and
+refuses without one (`no pinned key`, recorded). It also refuses on a host that
+holds a signing key of its own: an adopting host does not sign.
+
+### 2. Obtain, then verify before installing
+
+`agenthof config adopt` takes the snapshot from a running `serve`
+(`--server`, with the host's own bearer in `--server-token` or
+`AGENTHOF_SERVER_TOKEN` — never `--token`, which says who is adopting) or from a
+saved `config pull --json` document (`--snapshot`). The bearer is authorized by
+the *control plane's* `pull` grant; the host's own roles play no part, since the
+host may have none yet.
+
+Everything is checked **before anything is installed**, in this order, under the
+host's installed-configuration lock:
+
+1. The pinned key is present and parses; the host holds no signing key.
+2. The files hash as the snapshot says they do.
+3. The signature verifies under the pinned key. The signed payload is rebuilt
+   from the facts the snapshot carries — the configuration hash, the control
+   plane's ledger identity, its version for the install, and the install time —
+   so a snapshot whose files, hash, signature or any of those facts was edited
+   does not verify. A signature by any other key is refused, naming both keys.
+4. The floor accepts it. As for any pinned host, `verify.floor` remembers the
+   highest `(control ledger, version)` this host has verified: an older version
+   of the same control plane is refused as *stale*, and a different control
+   ledger as *foreign*, until the floor file is removed.
+5. If this exact adoption is already in place — the record, the pointer and the
+   signature all agree — it is reported as already adopted and nothing is
+   written.
+
+Only then does it install: stage the files, check the staged bytes hash again,
+move the installed pointer, write the control plane's signature beside the
+snapshot **byte for byte**, append the `adopted` record, and advance the floor
+last. An adoption cut short before the record lands leaves a host whose runs
+refuse (`configuration not on record`, or unsigned) and that running `config
+adopt` again heals. One cut short after the record but before the floor
+advanced is already whole and runs; the floor advances at the next execution
+that verifies it.
+
+Adopting validates nothing beyond the signature, and it authors nothing: it is a
+stated exception to the default-deny control gate, bounded by the pinned key
+rather than by the identity at the host, which chooses only *when* a signed
+configuration is installed, never what it says. Whether the configuration is
+well-formed is judged where it always is, on the execution read (`configuration
+invalid`).
+
+### 3. The `adopted` record
+
+Every attempt is recorded in the host's own control ledger as action `adopted`:
+a success, or a refusal or error with its reason (`no pinned key`, `signature
+does not verify`, `foreign ledger`, `stale`, and so on), under the invoker the
+host resolved (`--as`, or a verified `--token`). A success carries the hash, a
+`bootstrap` flag when nothing was installed before, and a payload of three
+facts: the control plane's ledger identity (`control_log_id`), its version, and
+its install time.
+
+Those three facts are recorded because the signature binds them and the host's
+own ledger cannot supply them: the host's ledger has its own identity and its
+own sequence numbers, which say nothing about the control plane's. Each time the
+host verifies the installed signature, it reads the facts from this record.
+`audit control` names the install `adopted config <hash> from control ledger
+<id> version <n>`; `audit <run-id>` and `investigate` carry the same account.
+
+### 4. Running an adopted configuration
+
+`run`, `ask` and `serve` execute an adopted configuration only **pinned**: they
+verify the installed signature under `verify.pub` and the floor before every
+execution, exactly as for any pinned host, and an adopted configuration with no
+pinned key is refused (`configuration not verifiable`), recorded. They refuse it
+too when the pointer is not the install the host's ledger records last
+(`configuration not on record`), in which case the remedy named is
+`agenthof config adopt`, never `config vouch`.
+
+### 5. What a consumer host does not do
+
+At a host running an adopted configuration, every command that would author or
+sign a configuration here is refused with `this host runs an adopted
+configuration; author it on the control plane`. `apply`, `registry
+enable|disable|grant|revoke`, `enroll`, `enroll mcp` and `config vouch` record
+the refusal (reason `config_adopted`); `config sign` and `config keygen`
+(which never write the control ledger) and `audit restore control` (which
+refuses before it writes anything) print it and record nothing. The host also does not serve the configuration
+onward: `config pull` without `--server` says so, and `serve` answers `422` to
+`GET /v1/config`, `GET /v1/config/hash`, `POST /v1/config/apply` and the grant
+door. A refusal leaves the installed pointer, the signature and the floor as
+they were.
+
+### Leaving adoption
+
+Remove `installed/current`, then `apply` a configuration locally (a bootstrap,
+which ends the adopted lineage); re-pin a different key, or remove `verify.pub`
+and `verify.floor`, as the new arrangement needs. The earlier `adopted` records
+stay in the ledger.
+
+### Shipped today vs reserved
+
+| Shipped today | Reserved for later |
+|---|---|
+| `config adopt` from a running `serve` or a saved `config pull --json`; verify-before-install under the pinned key and the floor; the `adopted` record; `run`, `ask` and `serve` verifying an adopted install pinned-only; local authoring and signing refused; `serve` answering `422` for the configuration doors | an adopted host re-serving the configuration to others |
+| a host runs the one configuration it has installed (its current install) | admitting a run under an older adopted snapshot, looked up by its hash |
+| the floor as the staleness bound | a maximum age at adoption |
+
+### Limits
+
+These are what an adopted configuration does **not** give you; none of it is
+hidden by the design.
+
+- **No local kill switch.** A host running an adopted configuration cannot
+  disable one agent locally: a flip is a new install, and the host cannot sign
+  a modified install under the control plane's pinned key. Disabling happens at
+  the control plane, and the host re-adopts. Between the central flip and the
+  host's next `config adopt`, a standalone host still runs the disabled agent.
+  An operator who cannot reach the control plane has only coarse stops: stop
+  running; remove the installed pointer (every run is then a recorded
+  `no configuration installed` refusal); or leave adoption.
+- **The adopted state is only as durable as the local ledger.** If the ledger is
+  lost and the pin removed, `config vouch` returns the host to local authoring.
+  With the pin still present, runs refuse until the host adopts again.
+- **Which key vouched a past adoption cannot be reconstructed.** The record
+  carries no key id, the signature file is replaced with each snapshot, and
+  `verify.pub` is a file the operator can change. The record shows an adoption
+  that verified under whatever was pinned at the time.
+- **The pin is the host operator's own guardrail.** Anyone who can write beside
+  the host's ledger can replace `verify.pub` and `verify.floor`; the pin proves
+  nothing to the control plane. The control plane also does not learn who
+  adopted: a pull is a read and is not recorded there.
+- **Local operations are authorized by roles authored at the control plane.**
+  `runs prune`, `audit seal`, `audit anchor`, `gateway provision` and `audit
+  repair control` check the installed roles, which an adopted configuration
+  brings with it; if none of them names an identity this host resolves, nobody
+  can run them here.
+- **Tamper-evident, and no more than that.** The signature and the floor catch a
+  tampered, replayed or rolled-back install at the point of execution. They do
+  not catch a consistent rewrite of the pointer, the ledger, the signature and
+  the floor together, or a restore of the whole root from backup; the ledger's
+  own evidence is limited in the same way (see Article I and III of the
+  [constitution](constitution.md)).
 
 ## 6. Reading it back
 
@@ -1588,7 +1765,7 @@ installer recorded it; a control `apply` stamps the hash of the configuration it
 adopted. Because both carry the same key:
 
 - `agenthof audit <run-id>` prints a **config-join** line naming the install —
-  the `apply`, the kill-switch flip, or the `config vouch` — that put the
+  the `apply`, the kill-switch flip, the `config vouch`, or the `config adopt` — that put the
   config a given run ran under on record — who applied (or vouched for) it,
   how, and when.
 - `agenthof investigate` merges control actions and runs into one time-ordered
@@ -1602,13 +1779,14 @@ adopted. Because both carry the same key:
 |---|---|
 | `apply`, `registry enable/disable`, `audit repair control`, `gateway provision`, `runs prune`, `config vouch`, `audit anchor`, `audit seal` | policy-as-config approval workflows |
 | operator signing of the installed snapshot: `config keygen` mints the Ed25519 pair on the host, every install signs (opt-in), and `serve` returns the signature on the pull and verifies it as it serves — 200 only when the ledger vouches **and** a matching signature verifies, else a retryable *not yet signed*; `config sign` (re)signs an install; the public key is pinned at the edge | a recorded key-lifecycle event for rotation and revocation |
-| `run` and `serve` verify the installed configuration against a pinned key (`verify.pub` / `run --verify-key`) before executing — unsigned/wrong-key/tampered/stale/foreign refused and recorded, a held lock a retryable busy, a persisted `verify.floor` bounding rollback; opt-in and fail-closed; Article VI names it | carrying the operator's signature with a pulled configuration so a consuming edge verifies the operator's key (today a point verifies only installs made on its own root); `--verify-floor` to relocate the floor outside a backup set; a `--max-age` bound on `installed_at` |
+| `run` and `serve` verify the installed configuration against a pinned key (`verify.pub` / `run --verify-key`) before executing — unsigned/wrong-key/tampered/stale/foreign refused and recorded, a held lock a retryable busy, a persisted `verify.floor` bounding rollback; opt-in and fail-closed; Article VI names it | `--verify-floor` to relocate the floor outside a backup set; a `--max-age` bound on `installed_at` |
 | `apply` over the API (`POST /v1/config/apply`) with a required compare-and-swap on the installed hash, authorization at the API against the installed roles, one writer lock across apply and the kill switch, and `origin` on the record; pulling the installed configuration over the API (`GET /v1/config`, `GET /v1/config/hash`, `config pull`), authorized by `pull` (or `apply`, which includes it), content-addressed, unrecorded | `registry enable\|disable` and `audit repair control` over the API; `audit control --server` |
 | default-deny authorization of every control action against the `control:` grants of the **installed** configuration (what the last successful `apply` installed; the first apply bootstraps); the authorization read verifies the snapshot's bytes against the pointer and requires the control ledger to vouch for that pointer as its last install — an unvouched pointer is a recorded `not_on_record` refusal (`audit repair control` excepted: bytes verified, ledger not consulted); refusals recorded (repair: printed); `config vouch` puts an unrecorded install on record — bytes untouched, any identity, always recorded | per-object ownership; pruning of the snapshot store; a byte-verification verdict in `audit control` / `audit verify control` (today they compare pointer and ledger, never bytes); `config vouch` over the API |
 | `run` and `serve` execute the installed configuration, resolved per run; nothing installed is a recorded refusal; the kill switch re-installs; the snapshot's bytes are verified against the pointer on the execution read, on the authorization read, and on the kill switch's re-snapshot read; the execution read executes only an install the control ledger records as its last (an `apply`, a kill-switch flip, or a `config vouch`) — a pointer it does not vouch for is a recorded refusal, a damaged ledger refuses runs until repaired, a held configuration lock a retryable busy | a warning at `apply` when it reverts a kill-switch flip; a disabled agent downing only the workflows that reference it; `registry list` over the installed snapshot |
 | `gateway provision` and `runs prune` authorized against the installed roles (`provision`, `prune`) and recorded; prune spares the control ledger by name and by identity | `provision`/`prune` over the API; a structured prune record; `detail` in `investigate/1` |
 | hash-chained control ledger with `seq`/`prev` + torn/broken/tainted verdicts; `anchor: tlog` external anchoring of the head (`audit anchor` pins it into a transparency log, `audit verify control` checks every recorded anchor — exit 6 only for a genuine content mismatch (a head the chain no longer reproduces, or a proof that fails under a verified key), exit 7 when unverifiable; a still-reserved sink or anchor — `sink: external`, `anchor: signed` — is refused) | a non-erasable storage sink for the whole ledger (`sink: external`) and `anchor: signed` |
 | sealing and rotating the control ledger: `audit seal` closes the active segment into a sealed file (`<log>.seg-NNNNNN`) and opens the next, recorded as an authorized `seal` action and listed in an advisory `<log>.segments` manifest; the segments and the active read, verify and append as one chain with one `seq`; an interrupted rotation is completed by the next `audit seal`, never left broken (`audit verify control` exit 8 while it is owed); `audit repair control` recovers a torn tail of the active and, when bytes landed after a seal, moves them aside and completes that rotation — a sealed segment is never repaired in place; `--if-larger-than` for a cron; a never-sealed ledger is unchanged; `sink: worm`: each seal also writes the sealed segment's exact bytes to S3 Object Lock storage (compliance mode) and does not complete until the copy is confirmed — the seal record names the copy and its lock date, `audit verify control` fails on a copy that is missing, under-locked or holds other bytes (exit 9; unreachable is exit 10, never tampering), `audit restore control` puts a damaged sealed segment back from it and `--rebuild --log-id <id>` reconstructs the whole sealed set and its manifest from the sink; the active and every local file stay ordinary files | pinning the whole ledger into a non-erasable `sink: external` storage sink; pruning sealed segments under a retention rule (the manifest reserves the keys); sealing a ledger whose genesis predates `log_id` (refused today, single file) |
+| `config adopt` and the adopted lineage, as in "The life of an adopted configuration": the operator's signed snapshot installed unaltered under a pinned key, recorded as `adopted`, run only pinned; local authoring and signing refused | an adopted host re-serving the configuration; running an older adopted snapshot by its hash; a maximum age at adoption |
 | three identities per action (invoker / asserted_as / witness) | agent-to-IdP federation for the invoker's authority |
 | `--expect-head` off-machine head check | continuous/remote attestation of the head |
 | `config_hash` join to runs (`audit <run-id>`, `investigate`) | SIEM export / multi-org investigation at scale |

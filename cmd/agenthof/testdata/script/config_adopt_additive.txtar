@@ -1,0 +1,34 @@
+# The path that existed before adoption still works beside it: a configuration
+# pulled from one root is applied on another, signed locally by that root's own
+# key, pinned with that same key, and run. No adoption is involved, and a lost
+# ledger is still healed by vouching, which signs again.
+
+# a source root: apply, then pull the bundle to a directory
+exec agenthof apply --config examples/config --control-log src/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof config pull --control-log src/control.jsonl --out pulled
+stdout 'wrote 11 files to pulled'
+
+# a second root applies the pulled directory, signs it with its own key, and
+# pins that key
+exec agenthof apply --config pulled --control-log control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof config keygen --control-log control.jsonl
+exec agenthof config sign --control-log control.jsonl
+stdout 'signed: sha256:'
+cp signing.pub verify.pub
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config pulled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# the ledger is lost: the install is no longer on record, a run refuses, and
+# vouching for it signs it again so the root runs once more
+rm control.jsonl verify.floor
+! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config pulled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'configuration not on record'
+exec agenthof config vouch --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'vouched: sha256:'
+stdout 'signed: key_id [0-9a-f]{64}'
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config pulled --control-log control.jsonl --log-dir logs --artifact-dir artifacts
+stdout 'finished: succeeded'
+
+# adoption never entered the picture
+! grep '"action":"adopted"' control.jsonl
+! grep '"action":"adopted"' src/control.jsonl

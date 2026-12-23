@@ -528,8 +528,8 @@ step started/succeeded/failed, any bounces, and how the run finished. That is
 the full loop — *who asked → what ran → what it touched → whether the record can
 be trusted* — with no cross-referencing required. When the run's
 `workflow_started` carries a config hash, `audit <run-id>` also prints one
-more line naming the control-plane install — the `apply`, kill-switch flip, or
-`config vouch` — that put that config on record (or
+more line naming the control-plane install — the `apply`, kill-switch flip,
+`config vouch`, or `config adopt` — that put that config on record (or
 saying plainly that none is on record, or that the control ledger isn't
 available right now) — see
 [`reference/config.md`](reference/config.md#control-plane-cli) for the exact
@@ -575,6 +575,7 @@ Only shipped behavior is a guarantee.
 - [`lifecycle-spawn.md`](lifecycle-spawn.md) — the life of a spawn: a governed child run in compartments of its own, linked to its parent, bounded by config.
 - [`lifecycle-ask.md`](lifecycle-ask.md) — the life of an ask: the orchestrator that classifies a prompt, runs the chosen agent as a governed child, and returns its answer with a receipt.
 - [`control-plane-lifecycle.md`](control-plane-lifecycle.md) — the life of a control action (the governance plane that decides what may run).
+- [`control-plane-lifecycle.md`](control-plane-lifecycle.md#the-life-of-an-adopted-configuration) — the life of an adopted configuration: a host that runs the configuration an operator signed, pinned to the operator's key, instead of authoring its own.
 - [`concepts.md`](concepts.md) — the pieces and why they're arranged this way.
 - [`constitution.md`](constitution.md) — the invariants every run must honor.
 - [`reference/config.md`](reference/config.md) — every field that shapes a run.

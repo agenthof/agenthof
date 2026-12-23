@@ -394,9 +394,11 @@ mid-step; its ledger then has no final event and reads back as
   way already: `run` and `serve` check the installed signature against a pinned
   key before executing, refusing a tampered or rolled-back install (see
   [`reference/config.md`](config.md) — `run --verify-key` and `verify.pub`).
-  `config pull` names the signer but does not carry the signature, so an edge
-  that pulls and applies signs afresh with its own key; verifying the
-  **operator's** signature at a consuming edge is reserved. With no key
+  The pull answer carries the signature, so an edge can **adopt** the
+  snapshot unaltered under the operator's pinned key (`config adopt`, see
+  [the life of an adopted configuration](../control-plane-lifecycle.md#the-life-of-an-adopted-configuration));
+  an edge that instead applies the pulled files signs them afresh with its own
+  key. With no key
   configured nothing is signed, the puller's check is a content address against
   a hash the server stated, and the authenticated channel is the trust — so put
   TLS in front of `serve` (above). A broken key state fails closed with `500`

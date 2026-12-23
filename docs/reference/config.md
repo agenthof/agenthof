@@ -998,11 +998,34 @@ possession of the signing key on the host (constitution, Article VI).
 event the ledger lacks for the snapshot already installed — a recovery act
 authorized against no role, permitted for any identity the host resolves (see
 [`docs/control-plane-lifecycle.md`](../control-plane-lifecycle.md#recovering-an-unrecorded-install)).
+`config adopt` is recorded too: it installs, unaltered, a snapshot a control
+plane signed, once the signature verifies under the key pinned at `verify.pub`
+and the floor accepts it, and records an `adopted` event naming the control
+plane's ledger, version and install time. `--server` takes the snapshot from a
+running `serve` with its own bearer (`--server-token`, or
+`AGENTHOF_SERVER_TOKEN`; never `--token`, which says who is adopting, and it
+does not read `AGENTHOF_SERVER`); `--snapshot` takes a saved `config pull
+--json` document; give exactly one. It is authorized against no role: the pinned
+key bounds it, not the identity. A refusal is recorded with its reason
+(`signature_failure` for a missing pin, an unsigned snapshot, a key other than
+the pinned one, a signature that does not verify, a foreign ledger or a stale
+version; `validation_failed` for files that do not hash as the snapshot says or
+a host that holds a signing key; `token_verification_failed` for a `--token`
+that fails), and a refused adoption changes nothing installed. At a host
+running an adopted configuration every command that would author or sign one
+(`apply`, `registry enable|disable|grant|revoke`, `enroll`, `enroll mcp`,
+`config vouch`, `config sign`, `config keygen`, `audit restore control`) is
+refused with `this host runs an adopted configuration; author it on the control
+plane` — recorded, with reason `config_adopted`, by the commands that record —
+`config pull` without `--server` answers that the host does not serve it, and
+`serve` answers `422` on its configuration doors. See [the life of an adopted
+configuration](../control-plane-lifecycle.md#the-life-of-an-adopted-configuration).
 
 | Command | Flags |
 |---|---|
 | `agenthof apply --config <dir> [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>] [--if-installed <sha256:hex\|none>] [--server <url> [--bundle <file\|->]]` | `--control-log`, `--as`, `--groups`, `--token`, `--if-installed`, `--server`, `--bundle` |
 | `agenthof config pull [--server <url> [--token <jwt>]] [--control-log <path>] [--out <dir>] [--json]` | `--server`, `--token`, `--control-log`, `--out`, `--json` |
+| `agenthof config adopt (--server <url> [--server-token <bearer>] \| --snapshot <file>) [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--server`, `--server-token`, `--snapshot`, `--control-log`, `--as`, `--groups`, `--token` |
 | `agenthof config keygen [--control-log <path>]` | `--control-log` |
 | `agenthof config sign [--control-log <path>]` | `--control-log` |
 | `agenthof config vouch [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--control-log`, `--as`, `--groups`, `--token` |
@@ -1105,7 +1128,7 @@ only way `run` finds what to execute. `run` finds that snapshot under the same
 the same path to `run`. Every read of a snapshot verifies its bytes against
 the pointer before parsing them. `audit control` and `audit verify
 control` report whether the pointer matches the last recorded install (an
-`apply`, a kill-switch flip, or a `config vouch`) — and `run` and `serve`
+`apply`, a kill-switch flip, a `config vouch`, or a `config adopt`) — and `run` and `serve`
 **execute only when it does**, as the control commands **authorize only when
 it does**: the execution read and the authorization read both check the
 pointer against the control ledger and refuse, recorded, a pointer that is not
@@ -1162,10 +1185,15 @@ and never pulled. The floor is restored with the root: a restore of the whole
 control root from backup brings back the older floor too, and that rollback is
 accepted — exclude `verify.floor` from the backup set if it must survive one.
 On a single host, `cp signing.pub verify.pub` turns on self-verification against
-your own key. The signature is bound to this root's ledger and does not travel
-with `config pull`; a configuration pulled and applied on another host is signed
-there with that host's key, so the key to pin on a host is the one its own
-installs carry.
+your own key. The signature is bound to the ledger that made the install. A
+configuration pulled to another host can reach it by two supported paths:
+re-apply it and sign it locally (`config pull --out`, then `apply --config`; that
+host's own key signs it over that host's own ledger, so the key to pin there is
+the one its own installs carry), or **adopt** it — `config adopt` installs the
+control plane's files and the control plane's signature, unaltered, which the
+pull document carries (`config pull --json`, or `GET /v1/config`), and the host
+pins the *control plane's* public key. The two do not mix on one root: a host
+that has adopted does not author or sign a configuration (see `config adopt`).
 
 The **integrity posture** of the control ledger, when one is declared, lives
 beside it too: `<dir>/integrity.yaml`, operator-written — Agenthof never writes
@@ -1193,7 +1221,7 @@ resource's credential uses — `credential_source`, `token_env`, `grant_type`,
 values: no field in this file can hold a secret. An unknown key at any level,
 a document that is not a mapping, and a file holding more than one YAML
 document are refused too, so a typo can never read as the floor. Every control
-writer — `apply`, `registry enable|disable`, `config vouch`, `gateway
+writer — `apply`, `registry enable|disable`, `config vouch`, `config adopt`, `gateway
 provision`, `runs prune`, `audit repair control`, `audit anchor` — reads the
 file before it
 touches the ledger and, on a posture it cannot honor or a file it cannot read
@@ -1617,6 +1645,14 @@ A commit needs the caller's role to grant both the editing operation (`grant` or
 | `1` | A recorded `refused` (a `--token` that failed verification), `error` (the pointer is malformed, the snapshot is gone, or its bytes do not hash as the pointer — never vouched for; the hatch names `installed/current`), or `rejected` (`no-apply-floor`: no installed role grants `apply` to a named group); or — nothing recorded — nothing is installed under the store (`nothing to vouch for`), the control ledger is torn or broken (the repair hint; repair first), or another process holds the installed-configuration lock or the ledger lock (`retry`); or the vouch event could not be appended (`vouch NOT recorded` — nothing changed, re-run); or the vouch was recorded but its signature could not be written (`signature NOT written`, the vouch stands; `config sign` is the remedy) |
 | `2` | Usage error — bad flags, or `--token` given without `AGENTHOF_OIDC_ISSUER` set |
 
+`agenthof config adopt`:
+
+| Exit | Meaning |
+|---|---|
+| `0` | Adopted — the files, the control plane's signature, the pointer and an `adopted` `success` event with its three facts were written and the floor advanced; or **already adopted** (the record, the pointer and the signature all agree): printed, nothing recorded |
+| `1` | A recorded `refused` or `error` (no pinned key, an unusable key, a signing key on the host, files that do not hash as the snapshot, an unsigned snapshot, a key other than the pinned one, a signature that does not verify, a foreign ledger or a stale version, a failed `--token` check, a store fault); or, nothing recorded, the server refused or could not be reached, the snapshot file is unreadable, the control ledger is not writable, the installed-configuration lock is held (`retry`), or the adoption landed but its record or the floor did not (`adopted; event NOT recorded`, `floor NOT advanced`: run it again) |
+| `2` | Usage error — not exactly one of `--server` and `--snapshot`, `--server` without `--server-token` or `AGENTHOF_SERVER_TOKEN`, `--token` without `AGENTHOF_OIDC_ISSUER`, or an integrity posture the root cannot honor |
+
 `agenthof config pull`:
 
 | Exit | Meaning |
@@ -1635,7 +1671,7 @@ A commit needs the caller's role to grant both the editing operation (`grant` or
 
 | Exit | Meaning |
 |---|---|
-| `0` | Rendered the chain — including a chain that verifies clean but is tainted (a `repair` event was ever appended): the taint shows in the trailing integrity line, but only `audit verify control` turns it into a distinct exit code — and, when something is installed, a trailing `installed config:` line saying whether the pointer matches the last recorded install — the last successful `apply`, kill-switch flip, or `config vouch` (informational here; see `verify control`; only the pointer is compared, the snapshot's bytes are not hashed). On a root that has sealed, one `segment k:` line per sealed segment precedes the events, and the integrity line reads `verified (N events, k sealed segments)`. A seal whose rotation did not finish prints its state line and still exits 0; `audit verify control` exits 8 for it. An event recorded over the API shows its way in beside the method — `dana@example.com (oidc, via api)` |
+| `0` | Rendered the chain — including a chain that verifies clean but is tainted (a `repair` event was ever appended): the taint shows in the trailing integrity line, but only `audit verify control` turns it into a distinct exit code — and, when something is installed, a trailing `installed config:` line saying whether the pointer matches the last recorded install — the last successful `apply`, kill-switch flip, `config vouch`, or `config adopt` (informational here; see `verify control`; only the pointer is compared, the snapshot's bytes are not hashed). On a root that has sealed, one `segment k:` line per sealed segment precedes the events, and the integrity line reads `verified (N events, k sealed segments)`. A seal whose rotation did not finish prints its state line and still exits 0; `audit verify control` exits 8 for it. An event recorded over the API shows its way in beside the method — `dana@example.com (oidc, via api)` |
 | `1` | No control log at that path yet, another open/IO failure, or a torn/broken chain — a torn or broken chain still renders whatever valid prefix was recovered, with the failure named in the trailing integrity line; or a segment-set fault (named in the integrity line; a missing active beside a manifest prints the fault, never `nothing recorded yet`) |
 | `2` | Usage error |
 
@@ -1649,7 +1685,7 @@ then exits by precedence **1, 6, 9, 3, 4, 5, 7, 10, 8**:
 | `9` | **Protected copy mismatch** — a definitive disagreement between the local set and the sink for at least one sealed segment: the key the seal record names holds no version (`MISSING`); the oldest version at that key does not hold the local segment's bytes (`LOCAL MISMATCH` — the seal wrote the oldest, so a later matching version is not the copy; the local file was altered); the version holds the bytes but is locked less strongly or less long than the seal recorded (`UNDER-LOCKED`: `GOVERNANCE`, unlocked, or a compliance lock ending before the recorded date, while that date has not passed); or the sink holds an object under this ledger's prefix that no local segment accounts for — an ordinal past the last local segment, a local segment with no sink block at that ordinal, or one whose oldest version does not match — which is the local set having lost or replaced what the sink still holds. Every copy is still listed, with `agenthof audit restore control --segment N` as the remedy where one applies |
 | `3` | Tainted — a `repair` event has ever been appended |
 | `4` | `--expect-head` did not hold (either form) |
-| `5` | The installed pointer (`installed/current` beside the log) does not name the last recorded install (the last successful `apply`, kill-switch flip, or `config vouch`) — an install whose event was never appended or whose record was lost (`config vouch` is the remedy) — or the pointer itself is damaged (unreadable or malformed). Only the pointer is read, never the snapshot directory, so a matching pointer whose snapshot bytes were deleted is still exit 0 |
+| `5` | The installed pointer (`installed/current` beside the log) does not name the last recorded install (the last successful `apply`, kill-switch flip, `config vouch`, or `config adopt`) — an install whose event was never appended or whose record was lost (`config vouch` is the remedy) — or the pointer itself is damaged (unreadable or malformed). Only the pointer is read, never the snapshot directory, so a matching pointer whose snapshot bytes were deleted is still exit 0 |
 | `7` | **Anchor unverifiable** — no verdict could be reached for at least one anchor and none mismatched: the log unreachable, slow, redirecting, or answering anything but the entry; a log key the verifier does not hold (the proof's signer is not the pinned key, or the served key is not the one recorded at anchor time); no key at all (`--offline` without a pin); `anchor.pub`/`--anchor-key` missing, malformed or not ECDSA P-256; a proof format or backend kind this build does not read. Never tamper detected: retry, or pin a key, as the line says |
 | `10` | **Protected copy unverifiable** — no verdict could be reached for at least one protected copy, or for the listing of this ledger's prefix, and none was definitive: the sink unreachable, slow, redirecting, refusing (`status 403 … from <host> (<operation>)`) or answering anything but the object, its versions or its retention, or answering an incomplete one (a listing and an object that disagree on size, a retention document with a date but no mode); an object sealed while the verification ran (the ledger is re-read under its lock before any object past the verified set can count — `sealed during this verification; re-run`); no sink credential configured (a `sink: local` posture while seal records carry sink blocks); the posture (`integrity.yaml` beside the ledger, or the `--integrity` file) missing, unreadable, not parsing or not validating; a sink kind this build does not read; or a seal record naming a sink other than the one the posture names (pass the posture that names it). Never tamper detected, and never exit 2: a reader never exits 2 on root state |
 | `8` | **Rotation not completed** — a seal was recorded but its rotation did not finish (the manifest update or the swap into the fresh active is still owed). Every control writer refuses until `agenthof audit seal` completes it. Not an integrity verdict: the chain is intact, and it is last in precedence (**1, 6, 9, 3, 4, 5, 7, 10, 8**), so every other verdict outranks it. A protected copy the sink already holds for the segment whose rotation did not complete is reported as pending, not as unaccounted for |
@@ -2080,9 +2116,9 @@ Field notes:
 
 `agenthof audit <run-id>` prints a config-join line right after the run's own
 timeline, for a run whose `workflow_started` event carries a `config_hash`:
-it names the install — the `apply`, kill-switch flip, or `config vouch` —
+it names the install — the `apply`, kill-switch flip, `config vouch`, or `config adopt` —
 that put that exact config on record, drawn from `--control-log` (default
-`.agenthof/control.jsonl`). Six forms, verbatim:
+`.agenthof/control.jsonl`). Seven forms, verbatim:
 
 - A matching install at or before the run started — a successful `apply`:
   `config sha256:<hash> — applied by <identity> (<method>) at <RFC3339 time>`
@@ -2092,6 +2128,9 @@ that put that exact config on record, drawn from `--control-log` (default
   put on record afterwards — a healed kill-switch gap reads this way, not as a
   flip):
   `config sha256:<hash> — vouched for by <identity> (<method>) at <RFC3339 time>`
+- …or a successful `config adopt` (the configuration a control plane signed,
+  installed unaltered on this host):
+  `config sha256:<hash> — adopted from control ledger <32-hex id> version <n> by <identity> (<method>) at <RFC3339 time>`
 - The hash matches only a later install — the install→record gap put on
   record later, or clock skew — none at or before the run's start:
   `config sha256:<hash> — no install on record at the run's start (matches a later apply, kill-switch flip, vouch or adoption)`

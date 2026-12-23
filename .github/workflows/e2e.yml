@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - 'scripts/e2e-dex.sh'
+      - 'scripts/e2e-adopt-dex.sh'
+      - 'scripts/acceptance-lib.sh'
       - 'scripts/e2e-worm-minio.sh'
       - '.github/workflows/e2e.yml'
       - 'deploy/**'
@@ -26,6 +28,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: ./scripts/e2e-dex.sh
+      - run: ./scripts/e2e-adopt-dex.sh
   worm:
     runs-on: ubuntu-latest
     timeout-minutes: 20
