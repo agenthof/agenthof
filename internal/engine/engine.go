@@ -283,7 +283,7 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 					storeErr := fmt.Errorf("artifact store: %w", perr)
 					logger.Error("artifact store write failed", "step", step.Name, "err", perr)
 					finishStep(false, Event{Step: step.Name, Agent: agent.Name, Reason: reasonArtifactStoreWriteFailed, Execution: execTier}, doorCalls)
-					emit(Event{Type: "workflow_finished", Status: "failed", Reason: "artifact store: " + perr.Error()})
+					emit(Event{Type: "workflow_finished", Status: "failed", Reason: reasonArtifactStoreWriteFailed})
 					if logErr != nil {
 						logger.Error("ledger write failed", "err", logErr)
 						return failed(errors.Join(storeErr, fmt.Errorf("%w: %w", ErrLedgerWrite, logErr)))

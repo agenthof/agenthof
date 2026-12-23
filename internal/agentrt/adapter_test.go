@@ -495,3 +495,31 @@ func TestClientAndURLHTTPUsesSharedClient(t *testing.T) {
 		t.Fatalf("url = %q, want the endpoint unchanged", url)
 	}
 }
+
+// TestExecuteDialFaultRecordsFixedReason pins that a transport fault dialing
+// the child's unix socket yields a fixed reason plus the error class, never
+// the dial error naming the socket path.
+func TestExecuteDialFaultRecordsFixedReason(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ah")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "gone.sock")
+
+	x := AdapterExecutor{}
+	res, err := x.Execute(context.Background(), engine.Binding{RunID: "r1"},
+		config.AgentDef{Name: "a", Endpoint: config.UnixScheme + sock}, "hi", nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Success {
+		t.Fatal("Success = true, want false")
+	}
+	if strings.Contains(res.Reason, sock) || strings.Contains(res.Reason, dir) {
+		t.Fatalf("Reason names the socket path: %q", res.Reason)
+	}
+	if !strings.HasPrefix(res.Reason, "adapter request failed: ") {
+		t.Fatalf("Reason = %q, want the fixed message plus a class", res.Reason)
+	}
+}

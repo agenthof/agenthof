@@ -470,8 +470,11 @@ func TestArtifactStoreWriteFailureEmitsStepFailed(t *testing.T) {
 	if sf.Step != "plan" || sf.Reason != reasonArtifactStoreWriteFailed || sf.DoorCalls == nil || *sf.DoorCalls != 0 {
 		t.Fatalf("step_failed must name the step, carry the fixed reason and door_calls: %+v", sf)
 	}
-	if events[3].Status != "failed" || !strings.HasPrefix(events[3].Reason, "artifact store: ") {
-		t.Fatalf("workflow_finished unchanged: %+v", events[3])
+	if events[3].Status != "failed" || events[3].Reason != reasonArtifactStoreWriteFailed {
+		t.Fatalf("workflow_finished must carry the same fixed reason, not the path-bearing error: %+v", events[3])
+	}
+	if strings.Contains(events[3].Reason, arts) {
+		t.Fatalf("workflow_finished names the artifact dir: %q", events[3].Reason)
 	}
 }
 

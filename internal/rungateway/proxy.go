@@ -576,7 +576,7 @@ func (p *Gateway) forward(stepCtx context.Context, bind engine.Binding, agent co
 		var reason string
 		if callErr != nil {
 			status = "failed"
-			reason = capRunes(callErr.Error(), 200)
+			reason = toolCallTransportReason(callErr)
 			// Class only: callErr can wrap a *url.Error carrying the upstream URL.
 			logger.Warn("tool call failed", "resource", resourceID, "tool", req.Params.Name, "class", origin.Class(callErr))
 		} else if result != nil && result.IsError {
@@ -810,13 +810,22 @@ func isJSONObject(b []byte) bool {
 
 // capRunes truncates s to at most n runes. It is the one place the ledger
 // caps agent- or upstream-controlled text before it enters an event, so
-// hashResult's preview, resultErrorText's failure text, a tool call's error
-// text, and the model door's echoed model name all share the same bound.
+// hashResult's preview, resultErrorText's failure text, and the model door's
+// echoed model name all share the same bound.
 func capRunes(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n])
 	}
 	return s
+}
+
+// toolCallTransportReason is the fixed ledger text for a tool call that
+// failed in transport: the error's own text can carry the upstream URL, a
+// unix-socket path or an exec path, so only its class is recorded. The
+// reason, the preview and the preview's hash all use this one string; the
+// agent still receives the full error.
+func toolCallTransportReason(callErr error) string {
+	return "tool call failed: " + origin.Class(callErr)
 }
 
 // hashResult computes the tool_call event's result hash + preview, mirroring
@@ -827,7 +836,7 @@ func hashResult(result *mcp.CallToolResult, callErr error) (sha, preview string)
 	var body []byte
 	switch {
 	case callErr != nil:
-		body = []byte(callErr.Error())
+		body = []byte(toolCallTransportReason(callErr))
 	case result != nil:
 		body, _ = json.Marshal(result)
 	}

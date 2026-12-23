@@ -13,7 +13,16 @@ import (
 
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/origin"
 )
+
+// transportReason is the ledger reason for a transport fault talking to the
+// adapter (dial, round-trip, body read). The error's text is never recorded:
+// it can carry the child's unix-socket path. The class still tells an
+// operator timeout from refused from other.
+func transportReason(what string, err error) string {
+	return what + ": " + origin.Class(err)
+}
 
 // defaultAdapterTimeout is used when AdapterExecutor.Timeout is zero. It is
 // generous because a tool-using agent makes several proxied round-trips
@@ -160,7 +169,7 @@ func (x AdapterExecutor) Execute(ctx context.Context, binding engine.Binding, a 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return engine.StepResult{Success: false, Reason: err.Error()}, nil
+		return engine.StepResult{Success: false, Reason: transportReason("adapter request failed", err)}, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -170,7 +179,7 @@ func (x AdapterExecutor) Execute(ctx context.Context, binding engine.Binding, a 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes+1))
 	if err != nil {
-		return engine.StepResult{Success: false, Reason: err.Error()}, nil
+		return engine.StepResult{Success: false, Reason: transportReason("adapter response read failed", err)}, nil
 	}
 	if len(body) > maxAdapterResponseBytes {
 		return engine.StepResult{Success: false, Reason: "adapter response exceeds 1 MiB limit"}, nil
