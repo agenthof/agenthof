@@ -439,9 +439,9 @@ func cmdRegistry(args []string, out io.Writer) int {
 
 // maxRecordedErrLen bounds how much of an underlying config/IO error's
 // text is copied into a control event's reason message: config and IO
-// errors carry no secrets or invoker identity, so including the text is
-// safe, but it must still be bounded before it goes into an append-only
-// ledger.
+// errors carry no secrets or invoker identity, and host paths are removed
+// before the text is recorded, but it must still be bounded before it goes
+// into an append-only ledger.
 const maxRecordedErrLen = 200
 
 // truncateErr renders err's message, cut to at most maxRecordedErrLen

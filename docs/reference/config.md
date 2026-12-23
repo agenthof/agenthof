@@ -1133,7 +1133,8 @@ control` report whether the pointer matches the last recorded install (an
 it does**: the execution read and the authorization read both check the
 pointer against the control ledger and refuse, recorded, a pointer that is not
 the last recorded install (`configuration not on record`) or a ledger they
-cannot read (`configuration not verifiable: control ledger …`). The remedy
+cannot read (`configuration not verifiable: control ledger …`); the recorded
+reason omits the host's paths, which the command prints on its own output. The remedy
 depends on the fault: a pointer whose bytes verify but which the ledger does
 not vouch for is healed by `agenthof config vouch --control-log <path>` — or, on a host
 running an adopted configuration, by `agenthof config adopt` (`config vouch`

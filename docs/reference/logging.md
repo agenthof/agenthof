@@ -51,7 +51,10 @@ Engine lines carry `run` (the run id), `role`, and `workflow`. The gateway
 scopes its lines with `run` and `agent`; tool lines add `resource` and `tool`;
 model lines add `model` (the logical name, never the provider's). A transport
 failure carries a `class` (`timeout`, `connection_refused`, `dns`, `canceled`,
-`other`) rather than the error's text.
+`other`) rather than the error's text. A step-executor (adapter) transport
+fault is the one exception: it logs the host network error (a `*net.OpError`, a
+dial or read on the agent's socket) with the class, and never the agent's bytes
+or the endpoint URL.
 
 ## What is never logged
 

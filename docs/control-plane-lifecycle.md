@@ -826,8 +826,11 @@ Every attempt that reaches a verdict is recorded in the host's own control
 ledger as action `adopted`: a success, or a refusal or error with its reason
 (`no pinned key`, `signature does not verify`, `foreign ledger`, `stale`, and
 so on), under the invoker the host resolved (`--as`, or a verified `--token`).
-Those verification refusals record no host path; a store or I/O fault (a held
-lock, a failed write) may name one in its reason, as elsewhere in the engine.
+The reasons the engine composes for these refusals, and for a store or I/O
+fault (a failed write, an unreadable file), are recorded without the host's
+directory layout: a path under the control root is recorded relative to it, and
+any other path as its base name. The operator sees the full path on the
+command's own output (stderr) or, under `serve`, in the server's log.
 Several outcomes are not recorded — the server could not be reached or refused,
 the snapshot file could not be read, the installed-configuration lock is held
 (`retry`), a snapshot already adopted (`already adopted`, which only re-advances

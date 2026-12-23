@@ -228,7 +228,7 @@ below.
 | `args_sha` | the SHA-256 of the raw arguments. The arguments themselves are never recorded |
 | `auth_mode` | how the resource's credential was obtained: `static_env`, `client_credentials`, or `token_exchange` |
 | `resources_touched` | the id of the resource the call went to |
-| `artifact_sha` | the SHA-256 of the result — or, when the call itself failed, of the error text |
+| `artifact_sha` | the SHA-256 of the result — or, when the call itself failed, of that fixed failure message |
 | `artifact` | a single-line preview of that same body, capped at 200 characters |
 | `runtime_attestation` | only when the resource declares `runtime: refbridge`: the bridge's first-hand account of the call — `runtime`, `session`, `command` (the spawned argv), `pid`, `spawn` (the child's generation within the session), `credential_env` (a variable name), `env_names` (the child's whole environment, names only), `materialization` |
 | `status` | `succeeded`, `failed`, or `refused` |
@@ -242,7 +242,7 @@ neither `artifact_sha` nor `artifact`.
 | --- | --- |
 | the resource returned a result | `succeeded` |
 | the resource flagged its result an error | `failed`, reason taken from that result's own text, capped at 200 characters |
-| the call did not complete (transport error, timeout) | `failed`, reason from the error, and the agent sees the same failure. The hash and preview are of that error text |
+| the call did not complete (transport error, timeout) | `failed`, reason `tool call failed: <class>` (the error's class, such as `timeout` or `connection_refused`, never its text), and the agent still sees the full failure. The hash and preview are of that fixed message, not of the error text |
 | the name was never mirrored | `refused`, reason `tool is not available to this run`. Nothing is forwarded |
 | the call arrives while the step is being torn down | the agent gets an error result, `tool proxy is shutting down`, and no event is written |
 

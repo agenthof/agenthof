@@ -211,8 +211,9 @@ const (
 // from installLabel (a kill-switch flip's target — a name the run ledger
 // already carries in a paused-workflow refusal, "… depends on agent …"), or a
 // parser's fixed vocabulary (ParseSignatureFile, ParseSigningPub incl.
-// x509's and a %T, ParseVerifyFloor, an OS error); never a key, never file
-// contents.
+// x509's and a %T, ParseVerifyFloor), or an OS error. The operator's output prints it whole,
+// host path included; the recorded reason is scrubbed of host paths by the
+// caller. Never a key, never file contents.
 type verifyRefusal struct {
 	Kind   verifyKind
 	Detail string
