@@ -846,8 +846,8 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 	if setErr := registry.SetEnabled(temp, target, enabled); setErr != nil {
 		// SetEnabled names the file by its absolute staging path; make it
 		// relative so neither the operator nor the recorded reason leaks the
-		// host path or the random staging name (and so truncateErr's cap is
-		// spent on the cause, not the path).
+		// host path or the random staging name (and so the recorded reason's cap
+		// is spent on the cause, not the path).
 		roots := cmdRoots{}.with(temp, store)
 		_, _ = fmt.Fprintln(out, roots.scrub(setErr))
 		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(setErr)})

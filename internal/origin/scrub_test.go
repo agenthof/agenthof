@@ -123,3 +123,52 @@ func TestScrubRootsAncestorFormattedInIsAResidual(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestScrubErrorDoesNotWorsenWhenPathIsAnAncestorOfARoot(t *testing.T) {
+	root := "/home/u/proj/.agenthof/installed"
+	err := fmt.Errorf("create %s/ab: %w", root, &fs.PathError{Op: "mkdir", Path: "/home", Err: syscall.EACCES})
+	got := ScrubError(err, root)
+	if want := "create ab: mkdir home: permission denied"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	joined := ScrubError(errors.Join(err, errors.New("x")), root)
+	if strings.Contains(joined, "u/proj") {
+		t.Fatalf("layout leaked through Join: %q", joined)
+	}
+}
+
+func TestScrubErrorPathIsAWholeTokenOnly(t *testing.T) {
+	err := fmt.Errorf("agents/x.yaml: see https://h/x/y: %w", &fs.PathError{Op: "open", Path: "/x", Err: syscall.ENOENT})
+	got := ScrubError(err)
+	if want := "agents/x.yaml: see https://h/x/y: open x: no such file or directory"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestScrubRootsAfterNonSpaceSeparators(t *testing.T) {
+	for _, sep := range []string{"\n", "\t", "'", "[", ",", "<", "`", ";", "@", "{"} {
+		in := "a.yaml: bad" + sep + "/r/cfg/agents/b.yaml"
+		got := ScrubRoots(in, "/r/cfg")
+		if strings.Contains(got, "/r/cfg") {
+			t.Fatalf("sep %q leaked: %q", sep, got)
+		}
+	}
+	joined := ScrubError(errors.Join(errors.New("a.yaml: bad"), errors.New("/r/cfg/agents/b.yaml: bad")), "/r/cfg")
+	if joined != "a.yaml: bad\nagents/b.yaml: bad" {
+		t.Fatalf("got %q", joined)
+	}
+}
+
+func TestScrubRootsRelativeRootLeavesQuotedEvidence(t *testing.T) {
+	for _, in := range []string{`agent "config/reader" failed`, "role=config/x"} {
+		if got := ScrubRoots(in, "config"); got != in {
+			t.Fatalf("over-scrubbed %q -> %q", in, got)
+		}
+	}
+}
+
+func TestScrubRootsRootWithTrailingSepAndNothingAfter(t *testing.T) {
+	if got := ScrubRoots("open /r/cfg/: x", "/r/cfg"); got != "open cfg: x" {
+		t.Fatalf("got %q", got)
+	}
+}

@@ -1,6 +1,9 @@
 // Package origin is the request channel's account of itself: where a run
 // or a control action arrived from. It is provenance, not identity and not
 // corroboration — the verified invoker is the who; Origin is the way in.
+// It also hosts the small stdlib-only helpers every layer shares for text
+// that heads for a ledger or a log: Clean, Class (a transport error reduced
+// to a stable class) and ScrubError/ScrubRoots (host-layout paths removed).
 // It is a leaf package (no imports beyond the standard library) so both
 // ledgers, the engine and the API can share one type without the control
 // ledger depending on the run engine.
@@ -91,7 +94,9 @@ func ScrubError(err error, roots ...string) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
+	// Pass 2 first: it removes every bound root together with the text
+	// around it, so pass 1 only has to name what no root covered.
+	msg := ScrubRoots(err.Error(), roots...)
 	var paths []string
 	collectPaths(err, &paths)
 	// Longest first, so a path that is a prefix of another cannot cut it.
@@ -100,9 +105,35 @@ func ScrubError(err error, roots ...string) string {
 		if p == "" || !filepath.IsAbs(p) {
 			continue
 		}
-		msg = strings.ReplaceAll(msg, p, relativeTo(p, roots))
+		msg = replaceToken(msg, p, relativeTo(p, roots))
 	}
-	return ScrubRoots(msg, roots...)
+	return msg
+}
+
+// replaceToken replaces old with repl wherever old stands as a whole path
+// token: not preceded by a path-element byte and not followed by one or by a
+// separator. A path "/x" therefore never matches inside "agents/x.yaml" or
+// "https://h/x/y".
+func replaceToken(msg, old, repl string) string {
+	var b strings.Builder
+	i := 0
+	for i < len(msg) {
+		j := strings.Index(msg[i:], old)
+		if j < 0 {
+			break
+		}
+		at := i + j
+		end := at + len(old)
+		if boundaryBefore(msg, at) && bareRootEnd(msg, end) && !strings.HasPrefix(msg[end:], string(filepath.Separator)) {
+			b.WriteString(msg[i:at])
+			b.WriteString(repl)
+		} else {
+			b.WriteString(msg[i:end])
+		}
+		i = end
+	}
+	b.WriteString(msg[i:])
+	return b.String()
 }
 
 // collectPaths gathers the Path of every *fs.PathError and the Old/New of
@@ -164,11 +195,15 @@ func usableRoot(root string) string {
 // (longest first) both its as-given and its filepath.Clean spelling are
 // removed, so a trailing-slash root matches; a caller binds a symlinked
 // root's resolved spelling as a further root. A match counts only at a
-// path-token boundary — the start of msg, or right after a space, '"', '=',
-// '(' or ':' — so a short root such as "logs" never matches inside
-// "catalogs/" or a URL. "root/rest" becomes "rest"; the bare root becomes
-// its base name. Roots that are "", ".", "/" or shorter than minRootLen are
-// no-ops. Use ScrubError when an error value is available: it also catches
+// path-token boundary — the start of msg, or right after any byte that is
+// not a path-element byte (alphanumeric, '_', '-', '.', '/') — so a short
+// root such as "logs" never matches inside "catalogs/" or a URL, while a
+// root after a newline, quote, bracket, comma and the like is still caught.
+// A RELATIVE root names no host layout, so it is matched only at the start
+// or after a space or ':' and never eats quoted evidence such as
+// `agent "config/reader"`. "root/rest" becomes "rest"; the bare root (or a
+// root with nothing after its separator) becomes its base name. Roots that
+// are "", ".", "/" or shorter than minRootLen are no-ops. Use ScrubError when an error value is available: it also catches
 // paths a message names that no root covers.
 func ScrubRoots(msg string, roots ...string) string {
 	seen := map[string]bool{}
@@ -194,6 +229,7 @@ func ScrubRoots(msg string, roots ...string) string {
 
 // stripRoot removes one root spelling from msg at token boundaries.
 func stripRoot(msg, root string) string {
+	relative := !filepath.IsAbs(root)
 	sep := string(filepath.Separator)
 	var b strings.Builder
 	i := 0
@@ -204,7 +240,7 @@ func stripRoot(msg, root string) string {
 		}
 		at := i + j
 		end := at + len(root)
-		if !boundaryBefore(msg, at) {
+		if !boundaryBefore(msg, at) || (relative && !relativeBoundary(msg, at)) {
 			b.WriteString(msg[i : at+1])
 			i = at + 1
 			continue
@@ -212,7 +248,12 @@ func stripRoot(msg, root string) string {
 		switch {
 		case strings.HasPrefix(msg[end:], sep):
 			b.WriteString(msg[i:at])
-			i = end + 1
+			if rest := end + 1; rest < len(msg) && (isPathChar(msg[rest]) || msg[rest] == '.') {
+				i = rest
+			} else {
+				b.WriteString(filepath.Base(root))
+				i = rest
+			}
 		case bareRootEnd(msg, end):
 			b.WriteString(msg[i:at])
 			b.WriteString(filepath.Base(root))
@@ -226,15 +267,22 @@ func stripRoot(msg, root string) string {
 	return b.String()
 }
 
+// boundaryBefore reports whether a token may start at msg[at]: the start of
+// msg, or any previous byte that is not part of a path element. The rule is
+// inverted on purpose — an unknown separator (newline from errors.Join, tab,
+// quote, bracket, comma) is a boundary, so an unforeseen spelling fails
+// closed rather than leaking.
 func boundaryBefore(msg string, at int) bool {
 	if at == 0 {
 		return true
 	}
-	switch msg[at-1] {
-	case ' ', '"', '=', '(', ':':
-		return true
-	}
-	return false
+	c := msg[at-1]
+	return !isPathChar(c) && c != '.' && c != '/'
+}
+
+// relativeBoundary is the narrower boundary for relative roots.
+func relativeBoundary(msg string, at int) bool {
+	return at == 0 || msg[at-1] == ' ' || msg[at-1] == ':'
 }
 
 // bareRootEnd reports whether the root ending at msg[end] stands alone as a

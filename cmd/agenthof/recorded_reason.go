@@ -3,56 +3,70 @@ package main
 import (
 	"path/filepath"
 
+	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/origin"
 )
 
 // cmdRoots is the set of host directories one command works under: the
 // control directory (as given and symlink-resolved), the installed store,
 // and whichever of the config, log and artifact directories it was given.
-// A command binds it once and renders every error it records through
+// A command binds it once and renders every error it RECORDS through
 // recordedReason, so a ledger reason names files relative to those roots
-// rather than the host layout. The operator's own output keeps the full
-// error. The set is extendable with with, for a root only a later step
-// learns (a key file's directory, a staging directory).
+// rather than the host layout. The command's own operator output is its
+// business: it prints the full error, or uses scrub where a line must not
+// name a staging path. The set is extendable with with, for a root only a
+// later step learns (a key file's directory, a staging directory).
 type cmdRoots struct {
 	roots []string
 }
 
+// add appends root and, when it is a symlink or sits under one, its
+// EvalSymlinks spelling: the ledger and the filesystem report the resolved
+// form. Empty roots are omitted.
+func (c *cmdRoots) add(root string) {
+	if root == "" {
+		return
+	}
+	c.roots = append(c.roots, root)
+	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != root {
+		c.roots = append(c.roots, resolved)
+	}
+}
+
 // rootsFor binds the roots for a command. The installed store is derived
-// from controlLog; the control directory's EvalSymlinks spelling is added
-// when it differs, because a symlinked control log is recorded in its
-// resolved form. Empty arguments are omitted.
+// from controlLog; so are the directory and store of the RESOLVED control
+// log file, because a control log that is a symlink into another directory
+// is recorded and formatted in its resolved form. Empty arguments are
+// omitted.
 func rootsFor(controlLog, cfgDir, logDir, artifactDir string) cmdRoots {
 	var c cmdRoots
 	if controlLog != "" {
-		dir := filepath.Dir(controlLog)
-		c.roots = append(c.roots, dir, installedStore(controlLog))
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != dir {
-			c.roots = append(c.roots, resolved, installedStore(filepath.Join(resolved, "control.jsonl")))
+		c.add(filepath.Dir(controlLog))
+		c.add(installedStore(controlLog))
+		// The store may not exist yet, so EvalSymlinks on it fails; bind the
+		// store beside the resolved control DIRECTORY explicitly.
+		if rd, err := filepath.EvalSymlinks(filepath.Dir(controlLog)); err == nil {
+			c.add(installedStore(filepath.Join(rd, filepath.Base(controlLog))))
+		}
+		if resolved := control.ResolvedPath(controlLog); resolved != controlLog {
+			c.add(filepath.Dir(resolved))
+			c.add(installedStore(resolved))
 		}
 	}
 	for _, d := range []string{cfgDir, logDir, artifactDir} {
-		if d == "" {
-			continue
-		}
-		c.roots = append(c.roots, d)
-		if resolved, err := filepath.EvalSymlinks(d); err == nil && resolved != d {
-			c.roots = append(c.roots, resolved)
-		}
+		c.add(d)
 	}
 	return c
 }
 
-// with returns a copy of c extended by extra roots; c is not modified.
+// with returns a copy of c extended by extra roots (each with its resolved
+// spelling); c is not modified.
 func (c cmdRoots) with(extra ...string) cmdRoots {
-	roots := make([]string, 0, len(c.roots)+len(extra))
-	roots = append(roots, c.roots...)
+	n := cmdRoots{roots: append([]string(nil), c.roots...)}
 	for _, e := range extra {
-		if e != "" {
-			roots = append(roots, e)
-		}
+		n.add(e)
 	}
-	return cmdRoots{roots: roots}
+	return n
 }
 
 // scrub renders err with host-layout paths removed and no length bound; it

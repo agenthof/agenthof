@@ -74,6 +74,17 @@ func resolveControlLog(controlLog string) (string, error) {
 	return filepath.Join(dir, filepath.Base(target)), nil
 }
 
+// ResolvedPath is the path the control ledger is actually opened at: the
+// controlLog with symlinks resolved exactly as the reader and writer do. If
+// it cannot be resolved the name is returned unchanged. Callers that must
+// recognise the resolved location in an error message bind it.
+func ResolvedPath(controlLog string) string {
+	if r, err := resolveControlLog(controlLog); err == nil {
+		return r
+	}
+	return controlLog
+}
+
 // State is the rotation state the set is found in.
 type State int
 
