@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,6 +24,20 @@ import (
 // operator timeout from refused from other.
 func transportReason(what string, err error) string {
 	return what + ": " + origin.Class(err)
+}
+
+// transportFailure is the failed StepResult for a transport fault: the fixed
+// reason for the ledger, and the cause for the operator's log only. A
+// *url.Error is peeled to its inner error so the endpoint URL (and query)
+// never reach the log; the dial or read detail, including a child socket
+// path, is kept.
+func transportFailure(what string, err error) engine.StepResult {
+	cause := err
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		cause = ue.Err
+	}
+	return engine.StepResult{Success: false, Reason: transportReason(what, err), Cause: cause}
 }
 
 // defaultAdapterTimeout is used when AdapterExecutor.Timeout is zero. It is
@@ -169,7 +185,7 @@ func (x AdapterExecutor) Execute(ctx context.Context, binding engine.Binding, a 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return engine.StepResult{Success: false, Reason: transportReason("adapter request failed", err)}, nil
+		return transportFailure("adapter request failed", err), nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -179,7 +195,7 @@ func (x AdapterExecutor) Execute(ctx context.Context, binding engine.Binding, a 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes+1))
 	if err != nil {
-		return engine.StepResult{Success: false, Reason: transportReason("adapter response read failed", err)}, nil
+		return transportFailure("adapter response read failed", err), nil
 	}
 	if len(body) > maxAdapterResponseBytes {
 		return engine.StepResult{Success: false, Reason: "adapter response exceeds 1 MiB limit"}, nil

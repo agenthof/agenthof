@@ -576,7 +576,7 @@ func (p *Gateway) forward(stepCtx context.Context, bind engine.Binding, agent co
 		var reason string
 		if callErr != nil {
 			status = "failed"
-			reason = toolCallTransportReason(callErr)
+			reason = toolCallIncompleteReason(callErr)
 			// Class only: callErr can wrap a *url.Error carrying the upstream URL.
 			logger.Warn("tool call failed", "resource", resourceID, "tool", req.Params.Name, "class", origin.Class(callErr))
 		} else if result != nil && result.IsError {
@@ -819,12 +819,13 @@ func capRunes(s string, n int) string {
 	return s
 }
 
-// toolCallTransportReason is the fixed ledger text for a tool call that
-// failed in transport: the error's own text can carry the upstream URL, a
-// unix-socket path or an exec path, so only its class is recorded. The
+// toolCallIncompleteReason is the fixed ledger text for a tool call that did
+// not complete (a transport fault or an upstream JSON-RPC error): the error's
+// own text can carry the upstream URL, a unix-socket path, an exec path or
+// upstream-controlled content, so only its class is recorded. The
 // reason, the preview and the preview's hash all use this one string; the
 // agent still receives the full error.
-func toolCallTransportReason(callErr error) string {
+func toolCallIncompleteReason(callErr error) string {
 	return "tool call failed: " + origin.Class(callErr)
 }
 
@@ -836,7 +837,7 @@ func hashResult(result *mcp.CallToolResult, callErr error) (sha, preview string)
 	var body []byte
 	switch {
 	case callErr != nil:
-		body = []byte(toolCallTransportReason(callErr))
+		body = []byte(toolCallIncompleteReason(callErr))
 	case result != nil:
 		body, _ = json.Marshal(result)
 	}

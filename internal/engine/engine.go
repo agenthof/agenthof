@@ -11,6 +11,7 @@ import (
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/obs"
+	"github.com/agenthof/agenthof/internal/origin"
 	"github.com/agenthof/agenthof/internal/registry"
 )
 
@@ -18,6 +19,11 @@ type StepResult struct {
 	Artifact string
 	Success  bool
 	Reason   string
+	// Cause is the operator-only detail behind a failed step: it is logged
+	// (class and error) and NEVER written to the ledger, which carries only
+	// Reason. An executor sets it with any URL already peeled off, since the
+	// operational log promises not to carry one.
+	Cause error
 }
 
 type StepExecutor interface {
@@ -302,7 +308,11 @@ func Run(ctx context.Context, reg *registry.Registry, role, workflow, input stri
 		}
 		// failure: resolve the fail-back target. The executor's reason text
 		// goes to the ledger only — it may quote an adapter response.
-		logger.Warn("step failed", "step", step.Name, "agent", agent.Name)
+		if res.Cause != nil {
+			logger.Warn("step failed", "step", step.Name, "agent", agent.Name, "class", origin.Class(res.Cause), "cause", res.Cause)
+		} else {
+			logger.Warn("step failed", "step", step.Name, "agent", agent.Name)
+		}
 		finishStep(false, Event{Step: step.Name, Agent: agent.Name, Reason: res.Reason, Execution: execTier}, doorCalls)
 		// A step that failed because the RUN was cancelled is not a step to
 		// bounce from: the run is over, and its honest outcome is cancelled,

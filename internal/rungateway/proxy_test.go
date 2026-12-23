@@ -32,7 +32,6 @@ import (
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/obs"
-	"github.com/agenthof/agenthof/internal/origin"
 )
 
 // EchoArgs is the stub upstream tool's argument shape.
@@ -457,9 +456,9 @@ func TestProxyForwardSetsReasonOnUpstreamFailure(t *testing.T) {
 	}
 }
 
-// TestProxyForwardCapsReasonOnCallError pins that a JSON-RPC failure with
-// upstream-controlled text of any length still yields a bounded, valid-UTF-8
-// reason (the fixed transport reason, never the upstream's text).
+// TestProxyForwardCapsReasonOnCallError pins that a JSON-RPC failure carrying
+// upstream-controlled text of any length is recorded as the fixed reason and
+// class, never the upstream's text.
 func TestProxyForwardCapsReasonOnCallError(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "failing-stub", Version: "v0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "echo", Description: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, args EchoArgs) (*mcp.CallToolResult, any, error) {
@@ -496,12 +495,12 @@ func TestProxyForwardCapsReasonOnCallError(t *testing.T) {
 	if len(events) != 1 || events[0].Status != "failed" {
 		t.Fatalf("events = %+v, want one failed tool_call", events)
 	}
-	reason := events[0].Reason
-	if n := utf8.RuneCountInString(reason); n == 0 || n > 200 {
-		t.Fatalf("Reason has %d runes, want 1..200: %q", n, reason)
+	const want = "tool call failed: other"
+	if events[0].Reason != want || events[0].Artifact != want {
+		t.Fatalf("Reason=%q Artifact=%q, want both %q", events[0].Reason, events[0].Artifact, want)
 	}
-	if !utf8.ValidString(reason) {
-		t.Fatalf("Reason is not valid UTF-8: %q", reason)
+	if strings.Contains(events[0].Reason+events[0].Artifact, "é") {
+		t.Fatal("the upstream's error text must not reach the ledger")
 	}
 }
 
@@ -539,10 +538,14 @@ func TestProxyForwardRecordsFixedReasonOnTransportFault(t *testing.T) {
 	}
 	p := New(config.GatewayConfig{Tools: tools}, "", broker.StaticEnv{}, nil, "")
 	var events []engine.Event
+	var logBuf bytes.Buffer
 	handler := p.forward(context.Background(), testBinding(), testAgentDef("github"), "github", allowedTools{"github": nil}, upstream,
-		func(e engine.Event) { events = append(events, e) }, obs.Discard())
+		func(e engine.Event) { events = append(events, e) }, slog.New(slog.NewTextHandler(&logBuf, nil)))
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "echo", Arguments: json.RawMessage(`{"text":"x"}`)}}
 	_, callErr := handler(context.Background(), req)
+	if !strings.Contains(logBuf.String(), "class=connection_refused") || strings.Contains(logBuf.String(), sock) {
+		t.Fatalf("slog must carry the class and not the path, got %q", logBuf.String())
+	}
 	if callErr == nil {
 		t.Fatal("forward: want the transport error returned to the agent")
 	}
@@ -553,7 +556,7 @@ func TestProxyForwardRecordsFixedReasonOnTransportFault(t *testing.T) {
 		t.Fatalf("events = %+v, want one failed tool_call", events)
 	}
 	ev := events[0]
-	want := "tool call failed: " + origin.Class(callErr)
+	want := "tool call failed: connection_refused"
 	if ev.Reason != want || ev.Artifact != want {
 		t.Fatalf("Reason=%q Artifact=%q, want both %q", ev.Reason, ev.Artifact, want)
 	}
