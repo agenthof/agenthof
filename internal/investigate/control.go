@@ -8,6 +8,7 @@ import (
 
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/ledger"
+	"github.com/agenthof/agenthof/internal/origin"
 )
 
 // LoadControl reads+verifies the control ledger as one logical chain across
@@ -83,7 +84,7 @@ func loadControl(path string) (records []ledger.Record, events []control.Decoded
 // after the run's start — events is in seq order, so the last qualifying
 // event is the latest install with no clock comparison. The forms rendered
 // here: applied by (an apply); installed by … (kill switch: …) (a flip);
-// vouched for by … (a vouch); no install on record at
+// vouched for by … (a vouch); adopted from control ledger … (an adoption); no install on record at
 // the run's start (the hash matches only later installs — the install→record
 // gap re-installed later, or clock skew — known but not vouched for at run
 // time); no install on record; control ledger unavailable.
@@ -109,12 +110,18 @@ func ConfigJoin(events []control.DecodedEvent, verdict string, runHash string, r
 
 	switch {
 	case install == nil && later:
-		return fmt.Sprintf("config %s — no install on record at the run's start (matches a later apply, kill-switch flip or vouch)", runHash)
+		return fmt.Sprintf("config %s — no install on record at the run's start (matches a later apply, kill-switch flip, vouch or adoption)", runHash)
 	case install == nil:
 		return fmt.Sprintf("config %s — no install on record", runHash)
 	case install.Action == "apply":
 		return fmt.Sprintf("config %s — applied by %s (%s) at %s",
 			runHash, install.Invoker.Display(), install.Invoker.Method, install.Time.Format(time.RFC3339))
+	case install.Action == "adopted":
+		if install.Adopted == nil {
+			return fmt.Sprintf("config %s — adopted (record carries no control-plane facts)", runHash)
+		}
+		return fmt.Sprintf("config %s — adopted from control ledger %s version %d by %s (%s) at %s",
+			runHash, origin.Clean(install.Adopted.ControlLogID), install.Adopted.Version, install.Invoker.Display(), install.Invoker.Method, install.Time.Format(time.RFC3339))
 	case install.Action == "vouch":
 		return fmt.Sprintf("config %s — vouched for by %s (%s) at %s",
 			runHash, install.Invoker.Display(), install.Invoker.Method, install.Time.Format(time.RFC3339))

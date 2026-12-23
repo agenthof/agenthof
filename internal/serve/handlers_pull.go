@@ -66,6 +66,11 @@ func (s *Server) answerPull(w http.ResponseWriter, inv identity.Invoker, withFil
 		s.logger.Info("config pull", "invoker", inv.Subject, "status", res.Status)
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, apiclient.PullBodyNotRecorded, http.StatusServiceUnavailable)
+	case PullAdopted:
+		// Not retryable: the answer is the host's standing, so no Retry-After.
+		// 422, not 409: 409 is this API's busy-retry code.
+		s.logger.Info("config pull", "invoker", inv.Subject, "status", res.Status)
+		http.Error(w, apiclient.PullBodyAdopted, http.StatusUnprocessableEntity)
 	case PullNotSigned:
 		// Retryable like not-on-record, with its own body so an edge's error
 		// names the right remedy (config sign, not re-apply). The host logs

@@ -138,6 +138,12 @@ type Event struct {
 	// config_hash) and Installing never accepts it. Additive and omitempty
 	// (Article VI).
 	Grant *GrantChange `json:"grant,omitempty"`
+	// Adopted is the payload of a successful action "adopted" record: the
+	// facts the control plane's signature bound when this node adopted its
+	// configuration. Append admits it only under a structural permit. An
+	// adopted record installs: it carries the adopted snapshot's config_hash
+	// and Installing accepts it. Additive and omitempty (Article VI).
+	Adopted *Adopted `json:"adopted,omitempty"`
 }
 
 // GrantChange is what a "grant" or "revoke" record says about the change it

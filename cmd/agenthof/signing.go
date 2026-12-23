@@ -143,15 +143,24 @@ const msgKeygenPin = "pin this public key at every execution point that verifies
 // the missing public file, derived from the private one. The private key is
 // written first, the public file second; if the second write fails the first
 // is removed, so the host is left with nothing rather than half a pair. It
-// never prints the private key, never touches the ledger, and reads only
-// the installed pointer — to say, when something is installed, that it is
-// not signed yet. Exit 0; 1 on a refusal or a write failure; 2 for usage.
+// never prints the private key and never writes the ledger. It reads the
+// ledger only to refuse in an adopted lineage, and the installed pointer to
+// say, when something is installed, that it is not signed yet. Exit 0; 1 on a refusal or a write failure; 2 for usage.
 func cmdConfigKeygen(args []string, out io.Writer) int {
 	flags := flag.NewFlagSet("config keygen", flag.ContinueOnError)
 	controlLog := flags.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the signing pair is written beside it")
 	flags.SetOutput(out)
 	if err := flags.Parse(args); err != nil {
 		return 2
+	}
+	// An adopted host signs nothing. The read is unlocked, and may be: this is
+	// hygiene (the signing backstop refuses every sign whatever keys exist,
+	// and config adopt refuses while a key is present).
+	if _, installed, _ := config.InstalledHash(installedStore(*controlLog)); installed {
+		if v, _ := control.Read(*controlLog, ledger.Locked); control.InAdoptedLineage(v.Records) {
+			_, _ = fmt.Fprintf(out, "config keygen: %s\n", msgAdoptedLineage)
+			return 1
+		}
 	}
 	keyPath, pubPath := signingKeyPath(*controlLog), signingPubPath(*controlLog)
 	if err := os.MkdirAll(filepath.Dir(*controlLog), 0o700); err != nil {
@@ -268,7 +277,8 @@ type signatureInfo struct {
 
 // buildSignature computes — and does not write — the operator's signature
 // over what the control ledger vouches for. The caller holds the
-// installed-configuration writer lock. Order: the key state (off →
+// installed-configuration writer lock. Order: the adopted lineage (judged
+// first, from the ledger alone → errAdoptedLineage); the key state (off →
 // errSigningOff; public file alone → errSigningKeyMissing; private key
 // alone → errSigningPubMissing); the pointer (absent → errNothingInstalled);
 // the ledger, read and verified with exactly the pull's classification (lock
@@ -284,6 +294,14 @@ type signatureInfo struct {
 // it before serving — and the signature. It never invents a version or a
 // time: what is signed is what the ledger vouches for, by construction.
 func buildSignature(controlLog string) (signatureInfo, error) {
+	// The adopted-lineage backstop: this host never authors a signature over
+	// a control plane's install, whatever keys are here. Judged first, from
+	// the ledger alone, so that no key state — absent included — changes the
+	// answer. An unreadable ledger is not a verdict here: the ordered checks
+	// below refuse it, and none of them writes.
+	if early, _ := control.Read(controlLog, ledger.Locked); control.InAdoptedLineage(early.Records) {
+		return signatureInfo{}, errAdoptedLineage
+	}
 	state, err := signingStateOf(controlLog)
 	if err != nil {
 		return signatureInfo{}, err
@@ -313,6 +331,9 @@ func buildSignature(controlLog string) (signatureInfo, error) {
 		records = nil
 	case verr != nil:
 		return signatureInfo{}, fmt.Errorf("%w: %w", errLedgerDamaged, verr)
+	}
+	if control.InAdoptedLineage(records) {
+		return signatureInfo{}, errAdoptedLineage
 	}
 	last, found := control.LastInstalling(records)
 	if !found || last.ConfigHash != hash {
@@ -376,6 +397,9 @@ func signIfConfigured(controlLog string) (info signatureInfo, signed bool, err e
 // keygen when the public file is missing (it re-derives it), config sign
 // otherwise.
 func signRemedy(controlLog string, cause error) string {
+	if errors.Is(cause, errAdoptedLineage) {
+		return remedyAdopt
+	}
 	if errors.Is(cause, errSigningPubMissing) {
 		return "run: agenthof config keygen --control-log " + controlLog
 	}
@@ -414,6 +438,9 @@ func cmdConfigSign(args []string, out io.Writer) int {
 	info, err := buildSignature(*controlLog)
 	switch {
 	case err == nil:
+	case errors.Is(err, errAdoptedLineage):
+		_, _ = fmt.Fprintf(out, "config sign: %s\n", msgAdoptedLineage)
+		return 1
 	case errors.Is(err, errSigningOff):
 		_, _ = fmt.Fprintf(out, "config sign: no signing key; run: agenthof config keygen --control-log %s\n", *controlLog)
 		return 1
@@ -465,6 +492,10 @@ func cmdConfigSign(args []string, out io.Writer) int {
 func signingStartupWarning(controlLog string) string {
 	state, err := signingStateOf(controlLog)
 	if err != nil || !state.configured() {
+		return ""
+	}
+	// An adopted host signs nothing, so no sign or keygen hint applies.
+	if early, _ := control.Read(controlLog, ledger.Locked); control.InAdoptedLineage(early.Records) {
 		return ""
 	}
 	if state == signingKeyOnly {

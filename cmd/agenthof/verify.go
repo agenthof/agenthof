@@ -335,11 +335,22 @@ func vouchInstalled(controlLog, hash string) (records []ledger.Record, last cont
 	last, found := control.LastInstalling(records)
 	switch {
 	case !found:
-		return records, control.DecodedEvent{}, &verifyRefusal{Kind: verifyNotOnRecord, Detail: "no install on record; " + remedyNotOnRecord}
+		return records, control.DecodedEvent{}, &verifyRefusal{Kind: verifyNotOnRecord, Detail: "no install on record; " + notOnRecordRemedy(controlLog, hash, records)}
 	case last.ConfigHash != hash:
-		return records, last, &verifyRefusal{Kind: verifyNotOnRecord, Detail: fmt.Sprintf("last recorded install is %s (%s); %s", last.ConfigHash, installLabel(last), remedyNotOnRecord)}
+		return records, last, &verifyRefusal{Kind: verifyNotOnRecord, Detail: fmt.Sprintf("last recorded install is %s (%s); %s", last.ConfigHash, installLabel(last), notOnRecordRemedy(controlLog, hash, records))}
 	}
 	return records, last, nil
+}
+
+// notOnRecordRemedy is the remedy a not-on-record verdict names: config adopt
+// for an install that came from a control plane (the ledger is in an adopted
+// lineage, or the pointer's signature is one the pinned key made under another
+// ledger), config vouch for every other install.
+func notOnRecordRemedy(controlLog, hash string, records []ledger.Record) string {
+	if control.InAdoptedLineage(records) || foreignSigUnderPin(controlLog, hash, records) {
+		return remedyAdopt
+	}
+	return remedyNotOnRecord
 }
 
 // vouchRefused is the recorded reason for a control action refused because
@@ -356,16 +367,39 @@ func vouchRefused(r *verifyRefusal) *control.Reason {
 // records the vouch returned, so the ledger is read once per resolve. A
 // genesis without a log_id is not verifiable, named: no ledger this package
 // wrote looks like that, and a signature must not bind to a guessed identity.
+// An adopted install takes its facts from the adopted record instead
+// (adoptedFacts), never from this ledger's genesis or position.
 func recordedInstall(controlLog, hash string) (installFacts, *verifyRefusal) {
 	records, last, refusal := vouchInstalled(controlLog, hash)
 	if refusal != nil {
 		return installFacts{}, refusal
+	}
+	if last.Action == "adopted" {
+		return adoptedFacts(records, hash)
 	}
 	logID, err := control.GenesisLogID(records)
 	if err != nil {
 		return installFacts{}, notVerifiable(err.Error())
 	}
 	return installFacts{LogID: logID, Version: last.Seq, At: last.Time.UTC()}, nil
+}
+
+// adoptedFacts is the install's account for a snapshot this root adopted from
+// a control plane: the log_id, version and installed_at that plane signed,
+// read from the adopted record — the local ledger's identity and position say
+// nothing about them. It fails closed: no record, no payload, or a payload
+// that does not validate is not verifiable, naming the remedy.
+func adoptedFacts(records []ledger.Record, hash string) (installFacts, *verifyRefusal) {
+	unusable := notVerifiable("adopted record for " + hash + " carries no usable control-plane facts; run: agenthof config adopt")
+	d, ok := control.LastAdopted(records, hash)
+	if !ok || control.ValidateAdopted(d.Adopted) != nil {
+		return installFacts{}, unusable
+	}
+	t, err := d.Adopted.Time()
+	if err != nil {
+		return installFacts{}, unusable
+	}
+	return installFacts{LogID: d.Adopted.ControlLogID, Version: d.Adopted.Version, At: t}, nil
 }
 
 // judgeFloor applies the staleness floor to a signature that VERIFIED as the

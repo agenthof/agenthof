@@ -1,0 +1,127 @@
+# A host that pins a control plane's public key adopts the plane's signed
+# snapshot unaltered: the bytes, the plane's signature and the plane's ledger
+# identity and version are installed as served, the host's own ledger records
+# an "adopted" event carrying them, and runs then verify under the pinned key.
+# A host in that state is a pure consumer: it refuses to author, vouch for or
+# sign a configuration locally, and refuses a snapshot that is edited, signed
+# by another key or ledger, or older than what it has already verified.
+
+# the control plane: apply, sign, then flip an agent off and on so the
+# installed version is above 1
+exec agenthof apply --config examples/config --control-log cp/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof config keygen --control-log cp/control.jsonl
+exec agenthof config sign --control-log cp/control.jsonl
+stdout 'signed: sha256:'
+exec agenthof config pull --json --control-log cp/control.jsonl
+cp stdout snap.v1.json
+exec agenthof registry disable coder --config examples/config --control-log cp/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof registry enable coder --config examples/config --control-log cp/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof config pull --json --control-log cp/control.jsonl
+cp stdout snap.json
+
+# no pinned key: refused, recorded, and nothing installed
+! exec agenthof config adopt --snapshot snap.json --control-log edge/control.jsonl --as dana@example.com
+stdout 'no pinned key'
+! exists edge/installed/current
+grep '"action":"adopted"' edge/control.jsonl
+grep '"outcome":"refused"' edge/control.jsonl
+
+# pin the plane's public key, then adopt
+cp cp/signing.pub edge/verify.pub
+exec agenthof config adopt --snapshot snap.json --control-log edge/control.jsonl --as dana@example.com
+stdout 'adopted: sha256:'
+grep '"action":"adopted"' edge/control.jsonl
+grep '"outcome":"success"' edge/control.jsonl
+grep '"control_log_id":"[0-9a-f]{32}"' edge/control.jsonl
+exists edge/verify.floor
+exists edge/installed/current
+sigfile edge/control.jsonl
+cp $SIG sig.adopted
+
+# the adopted configuration runs, verified under the pinned key
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log edge/control.jsonl --log-dir edge/logs --artifact-dir edge/artifacts
+stdout 'finished: succeeded'
+
+# adopting the same snapshot again changes nothing
+exec agenthof config adopt --snapshot snap.json --control-log edge/control.jsonl --as dana@example.com
+stdout 'already adopted'
+
+# the control plane moves on; the host adopts again, and the plane's new
+# signature replaces the old one on the host
+exec agenthof apply --config examples/config --control-log cp/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof config pull --json --control-log cp/control.jsonl
+cp stdout snap.next.json
+exec agenthof config adopt --snapshot snap.next.json --control-log edge/control.jsonl --as dana@example.com
+stdout 'adopted: sha256:'
+grep -count=2 '"action":"adopted","outcome":"success"' edge/control.jsonl
+grep -count=1 '"bootstrap":true' edge/control.jsonl
+sigfile edge/control.jsonl
+! cmp $SIG sig.adopted
+cp $SIG sig.adopted
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log edge/control.jsonl --log-dir edge/logs --artifact-dir edge/artifacts
+stdout 'finished: succeeded'
+
+# the host does not author, vouch for or sign anything locally
+! exec agenthof apply --config examples/config --control-log edge/control.jsonl --as dana@example.com --groups platform-eng
+stdout 'this host runs an adopted configuration'
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+! exec agenthof registry disable coder --config examples/config --control-log edge/control.jsonl --as dana@example.com --groups platform-eng
+stdout 'this host runs an adopted configuration'
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+! exec agenthof config vouch --control-log edge/control.jsonl --as dana@example.com --groups platform-eng
+stdout 'this host runs an adopted configuration'
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+! exec agenthof config sign --control-log edge/control.jsonl
+stdout 'this host runs an adopted configuration'
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+! exec agenthof config keygen --control-log edge/control.jsonl
+stdout 'this host runs an adopted configuration'
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+! exec agenthof config pull --control-log edge/control.jsonl
+stdout 'does not serve it'
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+
+# a run needs the pinned key to verify: without it the run is refused
+rm edge/verify.pub
+! exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log edge/control.jsonl --log-dir edge/logs --artifact-dir edge/artifacts
+stdout 'configuration not verifiable'
+cp cp/signing.pub edge/verify.pub
+exec agenthof run software-engineer fix-bug --input hi --as dana@example.com --config examples/config --control-log edge/control.jsonl --log-dir edge/logs --artifact-dir edge/artifacts
+stdout 'finished: succeeded'
+
+# foreign: a second control plane, with its own key, is refused under this pin
+exec agenthof apply --config examples/config --control-log cp2/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof config keygen --control-log cp2/control.jsonl
+exec agenthof config sign --control-log cp2/control.jsonl
+exec agenthof config pull --json --control-log cp2/control.jsonl
+cp stdout snap.foreign.json
+! exec agenthof config adopt --snapshot snap.foreign.json --control-log edge/control.jsonl --as dana@example.com
+stdout 'pinned key'
+grep -count=1 'signature is by key' edge/control.jsonl
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+
+# stale: a snapshot the plane served before it moved on is below the floor
+# this host has already verified
+! exec agenthof config adopt --snapshot snap.v1.json --control-log edge/control.jsonl --as dana@example.com
+stdout 'below this root''s verified floor'
+grep -count=1 'below this root''s verified floor' edge/control.jsonl
+sigfile edge/control.jsonl
+cmp $SIG sig.adopted
+
+# the control ledger tells the story and verifies
+exec agenthof audit control --control-log edge/control.jsonl
+stdout 'adopted config sha256:'
+exec agenthof audit verify control --control-log edge/control.jsonl
+
+# the way out: remove the installed pointer, then author locally again
+rm edge/installed/current
+exec agenthof apply --config examples/config --control-log edge/control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof registry disable coder --config examples/config --control-log edge/control.jsonl --as dana@example.com --groups platform-eng
+stdout 'agent coder disabled'

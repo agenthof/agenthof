@@ -46,6 +46,7 @@ func TestPullConfigStatusMapping(t *testing.T) {
 		{PullBusy, http.StatusServiceUnavailable, apiclient.PullBodyBusy, true},
 		{PullNotRecorded, http.StatusServiceUnavailable, apiclient.PullBodyNotRecorded, true},
 		{PullNotSigned, http.StatusServiceUnavailable, apiclient.PullBodyNotSigned, true},
+		{PullAdopted, http.StatusUnprocessableEntity, apiclient.PullBodyAdopted, false},
 		{"something-new", http.StatusInternalServerError, apiclient.ReasonStoreUnusable, false},
 	}
 	for _, path := range []string{"/v1/config", "/v1/config/hash"} {

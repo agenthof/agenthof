@@ -126,7 +126,7 @@ func TestConfigJoinBootstrapFlipIsNotAnInstall(t *testing.T) {
 func TestConfigJoinLaterOnlyIsForm3(t *testing.T) {
 	runStart := time.Now()
 	time.Sleep(2 * time.Millisecond)
-	const want = "config sha256:aaa — no install on record at the run's start (matches a later apply, kill-switch flip or vouch)"
+	const want = "config sha256:aaa — no install on record at the run's start (matches a later apply, kill-switch flip, vouch or adoption)"
 	ev := joinFixture(t, control.Event{Action: "apply", Outcome: "success", ConfigHash: "sha256:aaa"})
 	if line := ConfigJoin(ev, "verified", "sha256:aaa", runStart); line != want {
 		t.Fatalf("later apply: line=%q", line)
@@ -217,7 +217,7 @@ func TestConfigJoinVouchInstall(t *testing.T) {
 func TestConfigJoinLaterFormNamesVouch(t *testing.T) {
 	ev := joinFixture(t, control.Event{Action: "vouch", Outcome: "success", ConfigHash: "sha256:aaa"})
 	line := ConfigJoin(ev, "verified", "sha256:aaa", ev[0].Time.Add(-time.Hour))
-	if line != "config sha256:aaa — no install on record at the run's start (matches a later apply, kill-switch flip or vouch)" {
+	if line != "config sha256:aaa — no install on record at the run's start (matches a later apply, kill-switch flip, vouch or adoption)" {
 		t.Fatalf("line=%q", line)
 	}
 }

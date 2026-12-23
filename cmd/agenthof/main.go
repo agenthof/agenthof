@@ -230,7 +230,13 @@ func resolveRunConfig(controlLog, verifyKey string, mode verifyMode) (cfg config
 			// it returned — one ledger read.
 			refusal, storeErr = pinnedVerify(controlLog, hash, pub, mode)
 		} else {
-			_, _, refusal = vouchInstalled(controlLog, hash)
+			var records []ledger.Record
+			records, _, refusal = vouchInstalled(controlLog, hash)
+			if refusal == nil && control.InAdoptedLineage(records) {
+				// An adopted configuration is trusted only through the
+				// control plane's signature, so it never runs unpinned.
+				refusal = notVerifiable("adopted configuration and no pinned key; restore " + verifyPubPath(controlLog))
+			}
 		}
 		return cfg, hash, true, nil, refusal, storeErr
 	}()
@@ -601,7 +607,14 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 	// writable check; not on record is a recorded refusal, before
 	// authorization — no vouched roles exist until the vouch passes.
 	if installed {
-		if _, _, refusal := vouchInstalled(controlLog, installedHash); refusal != nil {
+		records, _, refusal := vouchInstalled(controlLog, installedHash)
+		if refusal == nil {
+			if reason := refuseIfAdoptedLineage(records, installed); reason != nil {
+				_, _ = fmt.Fprintf(out, "registry %s: %s\n", action, reason.Message)
+				return recordExit("refused", reason)
+			}
+		}
+		if refusal != nil {
 			switch {
 			case refusal.Transient():
 				_, _ = fmt.Fprintf(out, "registry %s: %s\n", action, msgLockBusy)

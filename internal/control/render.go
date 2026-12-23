@@ -86,6 +86,16 @@ func label(rec record) string {
 			return "vouched for installed config " + rec.ConfigHash
 		}
 		return "vouch " + rec.Outcome
+	case "adopted":
+		// The facts shown are the control plane's own, as the record carries
+		// them; rendering is not verifying.
+		if rec.Outcome == "success" {
+			if rec.Adopted == nil {
+				return "adopted record without payload"
+			}
+			return fmt.Sprintf("adopted config %s from control ledger %s version %d", rec.ConfigHash, origin.Clean(rec.Adopted.ControlLogID), rec.Adopted.Version)
+		}
+		return "adopt " + rec.Outcome
 	case "seal":
 		// A successful seal is the last record of the segment it closes; the
 		// label names the unit so a reader can find the segment by ordinal,

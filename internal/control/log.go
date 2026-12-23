@@ -59,8 +59,10 @@ type record struct {
 	EnrollMCP *EnrollMCP `json:"enroll_mcp,omitempty"`
 	// Grant is the payload of an action "grant" or "revoke" record.
 	Grant *GrantChange `json:"grant,omitempty"`
-	Prev  string       `json:"prev"`
-	LogID string       `json:"log_id,omitempty"`
+	// Adopted is the payload of an action "adopted" record (control.Adopted).
+	Adopted *Adopted `json:"adopted,omitempty"`
+	Prev    string   `json:"prev"`
+	LogID   string   `json:"log_id,omitempty"`
 }
 
 // MaxAnchorProofLen bounds Anchor.Proof on a record: 8192 bytes of standard
@@ -452,7 +454,7 @@ func checkAnchorCoverage(a *Anchor, count int) error {
 func checkShape(e Event) error {
 	for _, check := range []func(Event) error{
 		checkAnchorShape, checkSealShape, checkRestoreShape, checkEnrollShape,
-		checkEnrollMCPShape, checkGrantShape,
+		checkEnrollMCPShape, checkGrantShape, checkAdoptedShape,
 	} {
 		if err := check(e); err != nil {
 			return err
@@ -547,6 +549,7 @@ func appendOn(c *ledger.Chain, view View, e Event) (ledger.Head, []byte, error) 
 		Enroll:      e.Enroll,
 		EnrollMCP:   e.EnrollMCP,
 		Grant:       e.Grant,
+		Adopted:     e.Adopted,
 		Prev:        c.Prev(),
 	}
 	if c.Base() == 0 && c.Count() == 0 {

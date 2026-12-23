@@ -439,6 +439,9 @@ func printApplyResult(res apiclient.ApplyResult, pre apiclient.Precondition, loc
 		}
 		_, _ = fmt.Fprintf(out, "apply: precondition failed: installed configuration is %s, not %s; retry with --if-installed %s%s\n", res.CurrentHash, expected, res.CurrentHash, hint)
 	case apiclient.ApplyRejected:
+		if res.ReasonCode != "" {
+			_, _ = fmt.Fprintf(out, "apply: %s\n", res.Reason)
+		}
 		for _, e := range res.Errors {
 			_, _ = fmt.Fprintln(out, e)
 		}

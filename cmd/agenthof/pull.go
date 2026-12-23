@@ -42,6 +42,7 @@ const (
 	pullBusy                             // 503: the ledger's flock is held past the retry
 	pullNotRecorded                      // 503: the ledger does not vouch for the pointer
 	pullNotSigned                        // 503: signing is configured and installed/<hex>.sig is absent, stale, foreign or does not verify
+	pullAdopted                          // 422: the installed configuration is adopted; this host does not re-serve it
 )
 
 // pullOutcome is what both callers read.
@@ -80,7 +81,8 @@ func pullAllowed(roles []config.RoleDef, inv identity.Invoker) bool {
 // expensive step and the one that can block on a lock — a refused or empty
 // pull never pays it; (6) the ledger must vouch for the hash served: the
 // last installing event names it, or the answer is "not yet on record";
-// (7) when a signing key is configured beside the ledger, installed/<hex>.sig
+// (6b) an adopted lineage is not re-served: the answer is refused as
+// adopted, before any signing state is read; (7) when a signing key is configured beside the ledger, installed/<hex>.sig
 // must exist and verify — under signing.pub, for exactly the served hash,
 // log_id, version and installed_at — or the answer is "not yet signed"; the
 // pull never reads signing.key.
@@ -141,6 +143,13 @@ func pullConfig(req pullRequest) pullOutcome {
 	last, found := control.LastInstalling(records)
 	if !found || last.ConfigHash != hash {
 		return pullOutcome{Kind: pullNotRecorded}
+	}
+	// An adopted configuration is not re-served: it is the control plane's to
+	// distribute, so this host answers no pull for it, signed or not. Decided
+	// here, before the signing state is read, so a host with signing off
+	// never serves the adopted bytes unsigned under a local version.
+	if control.InAdoptedLineage(records) {
+		return pullOutcome{Kind: pullAdopted}
 	}
 	// The ONE normalization of the install time: the served installed_at
 	// and — when signing — the signed line are both this value, so the two
