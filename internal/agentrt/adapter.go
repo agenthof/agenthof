@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -18,26 +17,22 @@ import (
 	"github.com/agenthof/agenthof/internal/origin"
 )
 
-// transportReason is the ledger reason for a transport fault talking to the
-// adapter (dial, round-trip, body read). The error's text is never recorded:
-// it can carry the child's unix-socket path. The class still tells an
-// operator timeout from refused from other.
-func transportReason(what string, err error) string {
-	return what + ": " + origin.Class(err)
-}
-
-// transportFailure is the failed StepResult for a transport fault: the fixed
-// reason for the ledger, and the cause for the operator's log only. A
-// *url.Error is peeled to its inner error so the endpoint URL (and query)
-// never reach the log; the dial or read detail, including a child socket
-// path, is kept.
+// transportFailure is the failed StepResult for a transport fault. The fixed
+// reason for the ledger and the class for the operator log come from one
+// classification of the original error, so they cannot disagree. The cause
+// is the first *net.OpError in the chain: the host's own dial or read detail
+// (a child socket path included) and nothing peer-supplied. Anything else,
+// such as a malformed-response error that quotes the agent's bytes, an
+// http transport error or a TLS error, carries no cause and is logged as its
+// class alone.
 func transportFailure(what string, err error) engine.StepResult {
-	cause := err
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		cause = ue.Err
+	class := origin.Class(err)
+	var cause error
+	var op *net.OpError
+	if errors.As(err, &op) {
+		cause = op
 	}
-	return engine.StepResult{Success: false, Reason: transportReason(what, err), Cause: cause}
+	return engine.StepResult{Success: false, Reason: what + ": " + class, Class: class, Cause: cause}
 }
 
 // defaultAdapterTimeout is used when AdapterExecutor.Timeout is zero. It is
