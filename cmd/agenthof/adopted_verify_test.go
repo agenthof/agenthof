@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
@@ -190,6 +191,47 @@ func TestAdoptedRecordWithATypeMismatchedPayloadIsNotOnRecord(t *testing.T) {
 		`"adopted":{"control_log_id":"`+strings.Repeat("c", 32)+`","version":"x","installed_at":"2026-12-23T10:00:00Z"},"prev":"%s"}`)
 	if _, r := recordedInstall(ctl, hash); r == nil || r.Kind != verifyNotOnRecord {
 		t.Fatalf("verdict = %v", r)
+	}
+}
+
+// A newer adopted record whose payload does not decode is skipped, so the
+// older record's facts are the vouched ones. The .sig on disk is for the newer
+// version, so the install is refused: the fall-back never verifies under
+// stale facts.
+func TestNewerAdoptedRecordWithATypeMismatchedPayloadFailsClosed(t *testing.T) {
+	h := adoptedRoot(t)
+	if r, err := pinnedVerify(h.Ctl, h.Hash, h.Pub, verifyOnly); err != nil || r != nil {
+		t.Fatalf("premise: the install must verify under the older record: %v %v", r, err)
+	}
+	c, err := ledger.Open(h.Ctl, ledger.Locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(`{"v":"control/1","seq":%d,"time":"2026-12-23T11:00:00Z","action":"adopted","outcome":"success",`+
+		`"invoker":{"subject":"dana@example.com","issuer":"local","method":"asserted"},`+
+		`"witness":{"os_user":"dana","hostname":"host"},"config_hash":%q,`+
+		`"adopted":{"control_log_id":%q,"version":"x","installed_at":"2026-12-23T11:00:00Z"},"prev":%q}`,
+		c.Count()+1, h.Hash, h.Snap.Signature.LogID, c.Prev())
+	if err := c.Append([]byte(line)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	newer := h.Snap.Version + 1
+	payload, err := config.SignaturePayload(h.Hash, h.Snap.Signature.LogID, newer, h.Snap.InstalledAt.Add(time.Hour), h.Snap.Signature.KeyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteSignatureFile(installedStore(h.Ctl), h.Hash, payload, config.Sign(hostPriv(t, h.CPCtl), payload)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := pinnedVerify(h.Ctl, h.Hash, h.Pub, verifyOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r == nil || r.Kind != verifyUnsigned {
+		t.Fatalf("verdict = %v, want unsigned (the signature is newer than the vouched facts)", r)
 	}
 }
 

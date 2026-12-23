@@ -356,6 +356,8 @@ func vouchRefused(r *verifyRefusal) *control.Reason {
 // records the vouch returned, so the ledger is read once per resolve. A
 // genesis without a log_id is not verifiable, named: no ledger this package
 // wrote looks like that, and a signature must not bind to a guessed identity.
+// An adopted install takes its facts from the adopted record instead
+// (adoptedFacts), never from this ledger's genesis or position.
 func recordedInstall(controlLog, hash string) (installFacts, *verifyRefusal) {
 	records, last, refusal := vouchInstalled(controlLog, hash)
 	if refusal != nil {
