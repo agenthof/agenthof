@@ -243,10 +243,13 @@ type runHost struct {
 
 func (h *runHost) Prepare(_ identity.Invoker, subjectToken string) (serve.Prepared, error) {
 	cfg, reg, hash, installed, errs, unverified := resolveRunConfig(h.controlLog, "", verifyAndAdvance)
+	// The reasons built here are recorded in the run ledger and re-served by
+	// the status view: they name files relative to the roots serve works under.
+	roots := runRoots(h.controlLog, "", h.logDir, h.artifactDir, "")
 	if len(errs) > 0 {
 		// Before the installed flag, as in cmdRun: a damaged install is
 		// "configuration invalid", never "nothing installed".
-		return nil, fmt.Errorf("%w: %s", serve.ErrConfigInvalid, errs[0].Error())
+		return nil, fmt.Errorf("%w: %s", serve.ErrConfigInvalid, roots.recordedReason(errs[0]))
 	}
 	if unverified != nil {
 		// Before the installed flag too: busy carries installed=false. serve
@@ -254,7 +257,7 @@ func (h *runHost) Prepare(_ identity.Invoker, subjectToken string) (serve.Prepar
 		if unverified.Transient() {
 			return nil, serve.ErrConfigBusy
 		}
-		return nil, &serve.ConfigNotVerifiedError{Headline: unverified.Headline(), Reason: unverified.Error()}
+		return nil, &serve.ConfigNotVerifiedError{Headline: unverified.Headline(), Reason: roots.scrub(unverified.Recorded())}
 	}
 	if !installed {
 		return nil, serve.ErrNoConfigInstalled

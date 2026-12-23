@@ -1468,8 +1468,15 @@ func TestRunRefusalMatrixWhenPinned(t *testing.T) {
 	valid := mustRead(t, sigPath)
 	events := len(controlEvents(t, ctl))
 
-	run := func(name, wantReason, wantHeadline string) {
+	// run asserts the PRINTED reason (full, naming host files) and the RECORDED
+	// one (wantRecorded; the same text when omitted): the run ledger never names
+	// the control directory.
+	run := func(name, wantReason, wantHeadline string, wantRecorded ...string) {
 		t.Helper()
+		recorded := wantReason
+		if len(wantRecorded) > 0 {
+			recorded = wantRecorded[0]
+		}
 		logs := t.TempDir()
 		var out bytes.Buffer
 		code := cmdRun([]string{"software-engineer", "fix-bug", "--input", "hi", "--as", "dana@example.com", "--config", root, "--control-log", ctl, "--log-dir", logs}, &out, io.Discard)
@@ -1481,7 +1488,7 @@ func TestRunRefusalMatrixWhenPinned(t *testing.T) {
 			t.Fatalf("%s: result line:\n%s", name, out.String())
 		}
 		ev, _, err := engine.ReadLog(logs, m[1])
-		if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Reason != wantReason {
+		if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Reason != recorded {
 			t.Fatalf("%s: ledger %+v %v", name, ev, err)
 		}
 		if len(controlEvents(t, ctl)) != events {
@@ -1508,7 +1515,8 @@ func TestRunRefusalMatrixWhenPinned(t *testing.T) {
 	if err := os.WriteFile(verifyFloorPath(ctl), []byte(strings.Repeat("f", 32)+" 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	run("foreign ledger", "configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+strings.Repeat("f", 32)+" (version 1); remove "+verifyFloorPath(ctl)+" to accept the new ledger", "configuration not verified: foreign ledger")
+	run("foreign ledger", "configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+strings.Repeat("f", 32)+" (version 1); remove "+verifyFloorPath(ctl)+" to accept the new ledger", "configuration not verified: foreign ledger",
+		"configuration not verified: foreign ledger: install is of ledger "+logID+"; this root last verified ledger "+strings.Repeat("f", 32)+" (version 1)")
 
 	if err := os.WriteFile(verifyFloorPath(ctl), []byte("garbage\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1521,7 +1529,8 @@ func TestRunRefusalMatrixWhenPinned(t *testing.T) {
 	if err := os.WriteFile(verifyPubPath(ctl), []byte("junk\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	run("not verifiable: pin", "configuration not verifiable: pinned key "+verifyPubPath(ctl)+": signing public key: no PEM block", "configuration not verifiable")
+	run("not verifiable: pin", "configuration not verifiable: pinned key "+verifyPubPath(ctl)+": signing public key: no PEM block", "configuration not verifiable",
+		"configuration not verifiable: pinned key verify.pub: signing public key: no PEM block")
 	pinHostKey(t, ctl)
 
 	// And the pass, for the matrix's sake: exit 0, floor created.
@@ -1609,7 +1618,11 @@ func TestRunRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) {
 	hashA := readPointer(t, ctl)
 	h := &runHost{controlLog: ctl, logDir: t.TempDir(), artifactDir: t.TempDir(), logger: obs.New(io.Discard, slog.LevelDebug, obs.FormatText), broker: newBroker(subjectTokenTypeFromEnv(os.Getenv))}
 
-	run := func(name, wantReason, wantHeadline string) {
+	run := func(name, wantReason, wantHeadline string, wantRecorded ...string) {
+		recorded := wantReason
+		if len(wantRecorded) > 0 {
+			recorded = wantRecorded[0]
+		}
 		t.Helper()
 		events := ledgerBytes(t, ctl)
 		logs := t.TempDir()
@@ -1623,7 +1636,7 @@ func TestRunRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) {
 			t.Fatalf("%s: result line with the headline:\n%s", name, out.String())
 		}
 		ev, _, err := engine.ReadLog(logs, m[1])
-		if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Reason != wantReason {
+		if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Reason != recorded {
 			t.Fatalf("%s: ledger %+v %v", name, ev, err)
 		}
 		if !bytes.Equal(events, ledgerBytes(t, ctl)) {
@@ -1631,7 +1644,7 @@ func TestRunRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) {
 		}
 		_, perr := h.Prepare(identity.Invoker{}, "")
 		var nv *serve.ConfigNotVerifiedError
-		if !errors.As(perr, &nv) || nv.Headline != wantHeadline || nv.Reason != wantReason {
+		if !errors.As(perr, &nv) || nv.Headline != wantHeadline || nv.Reason != recorded {
 			t.Fatalf("%s: Prepare %T %v", name, perr, perr)
 		}
 		if errors.Is(perr, serve.ErrConfigInvalid) || errors.Is(perr, serve.ErrNoConfigInstalled) || errors.Is(perr, serve.ErrConfigBusy) {
@@ -1670,7 +1683,8 @@ func TestRunRefusesAnInstallTheLedgerDoesNotVouchFor(t *testing.T) {
 
 	// damaged ledger
 	appendFragment(t, ctl)
-	run("damaged ledger", "configuration not verifiable: control ledger damaged; run: agenthof audit repair control --control-log "+ctl, "configuration not verifiable")
+	run("damaged ledger", "configuration not verifiable: control ledger damaged; run: agenthof audit repair control --control-log "+ctl, "configuration not verifiable",
+		"configuration not verifiable: control ledger damaged; run: agenthof audit repair control --control-log control.jsonl")
 	repairAs(t, root, ctl)
 	out.Reset()
 	if code := cmdRun([]string{"software-engineer", "fix-bug", "--input", "hi", "--as", "dana@example.com", "--config", root, "--control-log", ctl, "--log-dir", t.TempDir(), "--artifact-dir", t.TempDir()}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "finished: succeeded") {

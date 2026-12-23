@@ -85,3 +85,22 @@ func (c cmdRoots) recordedReason(err error) string {
 	}
 	return s
 }
+
+// configInvalidReason is the recorded reason for a damaged installed
+// configuration. The cause is scrubbed and capped FIRST and the fixed prefix
+// added after: the tamper verdict is exactly the cap long and must be kept
+// whole, which capping the prefixed string would cut.
+func (c cmdRoots) configInvalidReason(cause error) string {
+	return "configuration invalid: " + c.recordedReason(cause)
+}
+
+// runRoots binds the roots for a command that reads the installed
+// configuration: rootsFor, plus the directory of --verify-key when one is
+// given (the pinned key may live outside the control root).
+func runRoots(controlLog, cfgDir, logDir, artifactDir, verifyKey string) cmdRoots {
+	c := rootsFor(controlLog, cfgDir, logDir, artifactDir)
+	if verifyKey != "" {
+		c = c.with(filepath.Dir(verifyKey))
+	}
+	return c
+}

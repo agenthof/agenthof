@@ -1029,6 +1029,9 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	}
 
 	cfg, reg, h, installed, cfgErrs, unverified := resolveRunConfig(*controlLog, *verifyKey, verifyAndAdvance)
+	// What the run ledger records names files relative to these roots; the
+	// lines printed here keep the full error.
+	roots := runRoots(*controlLog, *cfgDir, *logDir, *artifactDir, *verifyKey)
 	for _, e := range cfgErrs {
 		_, _ = fmt.Fprintln(out, e.Error())
 	}
@@ -1038,7 +1041,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 		// first". No fallback to --config, no re-bootstrap hint: a run has
 		// no business touching the store; the control-plane remedies are in
 		// docs/control-plane-lifecycle.md.
-		reason := "configuration invalid: " + cfgErrs[0].Error()
+		reason := roots.configInvalidReason(cfgErrs[0])
 		runID, refErr := engine.Refuse(*logDir, role, workflow, inv, reason, nil)
 		if refErr != nil {
 			_, _ = fmt.Fprintln(out, refErr)
@@ -1055,11 +1058,11 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(out, "run: %s\n", msgLockBusy)
 			return 1
 		}
-		// The operator's verdict on the installed configuration: the whole
-		// reason in the ledger (as "configuration invalid: …" is), the
-		// headline on the result line.
+		// The operator's verdict on the installed configuration: the reason
+		// in the ledger without host paths — whole, not capped: Detail is
+		// bounded (see verifyRefusal) — the headline on the result line.
 		_, _ = fmt.Fprintf(out, "run: %s\n", unverified.Error())
-		runID, refErr := engine.Refuse(*logDir, role, workflow, inv, unverified.Error(), nil)
+		runID, refErr := engine.Refuse(*logDir, role, workflow, inv, roots.scrub(unverified.Recorded()), nil)
 		if refErr != nil {
 			_, _ = fmt.Fprintln(out, refErr)
 			return 1
