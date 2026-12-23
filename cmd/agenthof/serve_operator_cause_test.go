@@ -37,9 +37,10 @@ func TestServeApplyIOFaultLogsTheFullCause(t *testing.T) {
 	if len(ev) != 1 || ev[0].Reason == nil || ev[0].Reason.Code != control.CodeIOError {
 		t.Fatalf("recorded %+v", ev)
 	}
-	// The recorded reason is unchanged by this increment: still the raw cause.
-	if !strings.Contains(ev[0].Reason.Message, installedLock(ctl)) {
-		t.Fatalf("recorded reason changed: %q", ev[0].Reason.Message)
+	// The recorded reason is path-free: the operator's log above holds the
+	// full cause, the ledger names the file relative to the control root.
+	if want := "open installed.lock: is a directory"; ev[0].Reason.Message != want {
+		t.Fatalf("recorded reason\n got %q\nwant %q", ev[0].Reason.Message, want)
 	}
 }
 

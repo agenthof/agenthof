@@ -302,6 +302,9 @@ func cmdEnrollMCP(argv []string, stdout, stderr io.Writer) int {
 		return record("refused", &control.Reason{Code: control.CodeTokenVerificationFailed, Message: "token verification failed"}, nil, 1)
 	}
 
+	// Recorded errors name files relative to the control root and store; the
+	// printed line keeps the full error.
+	roots := rootsFor(*controlLog, "", "", "")
 	store := installedStore(*controlLog)
 	unlock, lockErr := ledger.LockFileShared(installedLock(*controlLog))
 	if lockErr != nil {
@@ -309,7 +312,7 @@ func cmdEnrollMCP(argv []string, stdout, stderr io.Writer) int {
 			return mcpRefusal(stderr, "%s", msgLockBusy)
 		}
 		_, _ = fmt.Fprintln(stderr, lockErr)
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, nil, 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, nil, 1)
 	}
 	instCfg, hash, installed, instErrs, refusal, adopted := func() (config.Config, string, bool, []error, *verifyRefusal, *control.Reason) {
 		defer unlock()
@@ -328,7 +331,7 @@ func cmdEnrollMCP(argv []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stderr, e)
 		}
 		_, _ = fmt.Fprint(stderr, installedHatch("enroll", "enroll", store))
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErrs[0])}, nil, 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErrs[0])}, nil, 1)
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(stderr, "enroll mcp: %s\n", msgNothingInstalled)

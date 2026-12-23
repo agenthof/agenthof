@@ -103,6 +103,9 @@ func cmdConfigVouch(args []string, out io.Writer) int {
 
 	// 4. The writer lock, held to the end: an apply or flip racing this
 	// command waits (bounded) and then sees the vouched pair whole.
+	// Recorded errors name files relative to the control root and store; the
+	// printed line keeps the full error.
+	roots := rootsFor(*controlLog, "", "", "")
 	unlock, lockErr := ledger.LockFile(installedLock(*controlLog))
 	if lockErr != nil {
 		if errors.Is(lockErr, ledger.ErrLockHeld) {
@@ -110,7 +113,7 @@ func cmdConfigVouch(args []string, out io.Writer) int {
 			return 1
 		}
 		_, _ = fmt.Fprintln(out, lockErr)
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, "", "", 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, "", "", 1)
 	}
 	defer unlock()
 
@@ -122,7 +125,7 @@ func cmdConfigVouch(args []string, out io.Writer) int {
 	if instErr != nil {
 		_, _ = fmt.Fprintln(out, instErr)
 		_, _ = fmt.Fprint(out, installedHatch("config vouch", "vouch", store))
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErr)}, "", "", 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErr)}, "", "", 1)
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(out, "config vouch: nothing is installed under %s; nothing to vouch for\n", store)

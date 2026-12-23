@@ -687,7 +687,14 @@ func (a *applyRun) refusedAs(kind applyKind, reason *control.Reason) applyOutcom
 // config_hash.
 func (a *applyRun) ioError(err error) applyOutcome {
 	a.res.Cause = err
-	return a.record(applyError, "error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(err)}, "")
+	return a.record(applyError, "error", &control.Reason{Code: control.CodeIOError, Message: a.roots().recordedReason(err)}, "")
+}
+
+// roots is the host directories this apply works under: the control root, the
+// installed store, and the staging copy once one exists. The printed line keeps
+// the full error; the recorded reason names files relative to these.
+func (a *applyRun) roots() cmdRoots {
+	return rootsFor(a.req.ControlLog, "", "", "").with(a.res.Staging)
 }
 
 // hashFailure records a hash that could not be computed after
@@ -705,8 +712,7 @@ func (a *applyRun) hashFailure(hashErr error) applyOutcome {
 // proposer is any authorized token-holder and the message carries names
 // from the proposed YAML, so over the API (Origin present) it is cleaned
 // (printable, 200 runes) before the byte cap; a CLI apply (no Origin) records
-// it raw via truncateErr, byte-identical to what the local command recorded
-// before the API path existed.
+// it scrubbed of host paths and byte-capped, as the local command does.
 func (a *applyRun) rejected(temp string, cause error) applyOutcome {
 	h, hashErr := hashConfigDir(temp)
 	if hashErr != nil {
@@ -719,18 +725,17 @@ func (a *applyRun) rejected(temp string, cause error) applyOutcome {
 // the proposer is any authorized token-holder) it sanitizes through
 // origin.Clean first, so attacker-shaped names from the proposed YAML cannot
 // put control runes or an over-long line into the ledger. On the CLI path
-// (no Origin) it is exactly truncateErr, byte-identical to what the local
-// command recorded before the API path existed — so no existing control record
-// changes (a multi-line yaml TypeError keeps its original form on the CLI; a
-// blanket Clean would have collapsed it to one line).
+// (no Origin) it is the scrubbed, byte-capped reason (a multi-line yaml
+// TypeError keeps its original form on the CLI; a blanket Clean would have
+// collapsed it to one line). Both paths strip host paths first.
 func (a *applyRun) cleanReason(err error) string {
 	if a.req.Origin == nil {
-		return truncateErr(err)
+		return a.roots().recordedReason(err)
 	}
 	// origin.Clean already bounds the result (printable runes, length-capped);
 	// do NOT then truncateErr it — a byte cap over a rune cap would split a
 	// multibyte rune into U+FFFD, defeating the sanitizer it just applied.
-	return origin.Clean(err.Error())
+	return origin.Clean(a.roots().scrub(err))
 }
 
 func orNothing(hash string) string {

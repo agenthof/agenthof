@@ -557,6 +557,10 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 		return 1
 	}
 
+	// The host directories this command works under: every recorded error below
+	// names files relative to them; the printed line keeps the full error.
+	roots := rootsFor(controlLog, cfgDir, "", "")
+
 	if refused {
 		// Never echo the raw token, nor the go-oidc error text, into the
 		// ledger: it can echo claim values from the (unverified) token
@@ -581,7 +585,7 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 			return 1
 		}
 		_, _ = fmt.Fprintln(out, lockErr)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)})
 	}
 	defer unlock()
 
@@ -599,7 +603,7 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 	if instErr != nil {
 		_, _ = fmt.Fprintln(out, instErr)
 		_, _ = fmt.Fprint(out, installedHatch("registry "+action, action, installedStore(controlLog)))
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErr)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErr)})
 	}
 	// The ledger must vouch for the pointer those roles came from (the same
 	// judgment apply and the execution read make; definitive under the
@@ -652,7 +656,7 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 		for _, e := range loadErrs {
 			_, _ = fmt.Fprintln(out, e)
 		}
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(loadErrs[0])})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(loadErrs[0])})
 	}
 	if !authz.ControlAllows(cfg.Roles, inv, action) {
 		reason := control.NotAuthorized(action)
@@ -674,7 +678,7 @@ func cmdRegistryFlip(action, target, cfgDir, controlLog, as, groups, token strin
 	enabled := action == "enable"
 	if setErr := registry.SetEnabled(cfgDir, target, enabled); setErr != nil {
 		_, _ = fmt.Fprintln(out, setErr)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(setErr)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(setErr)})
 	}
 	state := "disabled"
 	if enabled {
@@ -794,16 +798,18 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 	// and vouched this hash under the same lock; this is the function's own
 	// guard before StageSnapshot re-reads the bytes. Nothing is staged, so
 	// there is no .staging-* residue, and the recorded message (200 bytes for
-	// two sha256 hashes) fits truncateErr's cap whole.
+	// two sha256 hashes) fits the recorded cap whole.
+	roots := rootsFor(controlLog, "", "", "")
 	if verr := config.VerifyInstalled(store, hash); verr != nil {
 		_, _ = fmt.Fprintln(out, verr)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(verr)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(verr)})
 	}
 	temp, stageErr := config.StageSnapshot(store, config.SnapshotDir(store, hash))
 	if stageErr != nil {
 		_, _ = fmt.Fprintln(out, stageErr)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(stageErr)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(stageErr)})
 	}
+	roots = roots.with(temp)
 	committed := false
 	defer func() {
 		if !committed {
@@ -826,7 +832,7 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		for _, e := range loadErrs {
 			_, _ = fmt.Fprintln(out, e)
 		}
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(loadErrs[0])})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(loadErrs[0])})
 	}
 	// The lookup is in the INSTALLED snapshot: an agent whose file exists in
 	// the directory but was never applied is not installed, so there is
@@ -848,7 +854,6 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 		// relative so neither the operator nor the recorded reason leaks the
 		// host path or the random staging name (and so the recorded reason's cap
 		// is spent on the cause, not the path).
-		roots := cmdRoots{}.with(temp, store)
 		_, _ = fmt.Fprintln(out, roots.scrub(setErr))
 		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(setErr)})
 	}
@@ -857,12 +862,12 @@ func flipInstalled(action, target, store, hash, controlLog string, inv identity.
 	h, hashErr := hashConfigDir(temp)
 	if hashErr != nil {
 		_, _ = fmt.Fprintln(out, hashErr)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(hashErr)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(hashErr)})
 	}
 	if err := config.CommitSnapshot(store, temp, h); err != nil {
 		// CommitSnapshot leaves the pointer exactly as it was on any error.
 		_, _ = fmt.Fprintln(out, err)
-		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(err)})
+		return recordExit("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(err)})
 	}
 	committed = true
 	state := "disabled"
@@ -1233,6 +1238,10 @@ func cmdGatewayProvision(args []string, out io.Writer) int {
 		return code
 	}
 
+	// Recorded errors name files relative to these; the printed line keeps the
+	// full error.
+	roots := rootsFor(*controlLog, "", "", "")
+
 	if refused {
 		// The recorded reason is fixed: the OIDC error can echo claim values
 		// from the unverified token, so only the printed line shows it.
@@ -1253,7 +1262,7 @@ func cmdGatewayProvision(args []string, out io.Writer) int {
 			return 1
 		}
 		_, _ = fmt.Fprintln(out, lockErr)
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, "", 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, "", 1)
 	}
 	installedRoles, hash, installed, refusal, instErr := func() (roles []config.RoleDef, hash string, installed bool, refusal *verifyRefusal, err error) {
 		defer unlock()
@@ -1269,7 +1278,7 @@ func cmdGatewayProvision(args []string, out io.Writer) int {
 		// authorized. Fail closed, recorded, the hatch named.
 		_, _ = fmt.Fprintln(out, instErr)
 		_, _ = fmt.Fprint(out, installedHatch("gateway provision", "provision", store))
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErr)}, "", 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErr)}, "", 1)
 	}
 	if !installed {
 		// No roles, so nobody is authorized; provision consumes roles, it
@@ -2020,9 +2029,12 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 		_, _ = fmt.Fprintf(out, "control head: seq=%d sha256=%s\n", head.Count, head.Hash)
 		return code
 	}
+	// Recorded errors name files relative to these (the control root, the run
+	// log and artifact stores); the printed line keeps the full error.
+	roots := rootsFor(*controlLog, "", *logDir, *artifactDir)
 	ioError := func(err error, detail string) int {
 		_, _ = fmt.Fprintln(out, err)
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(err)}, detail, 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(err)}, detail, 1)
 	}
 
 	if refused {
@@ -2042,7 +2054,7 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 			return 1
 		}
 		_, _ = fmt.Fprintln(out, lockErr)
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(lockErr)}, "", 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, "", 1)
 	}
 	installedRoles, _, installed, refusal, instErr := func() (roles []config.RoleDef, hash string, installed bool, refusal *verifyRefusal, err error) {
 		defer unlock()
@@ -2056,7 +2068,7 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 	if instErr != nil {
 		_, _ = fmt.Fprintln(out, instErr)
 		_, _ = fmt.Fprint(out, installedHatch("runs prune", "prune", store))
-		return record("error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(instErr)}, "", 1)
+		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(instErr)}, "", 1)
 	}
 	if !installed {
 		_, _ = fmt.Fprintf(out, "runs prune: %s\n", msgNothingInstalled)
