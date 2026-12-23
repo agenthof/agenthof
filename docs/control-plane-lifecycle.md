@@ -826,10 +826,13 @@ Every attempt that reaches a verdict is recorded in the host's own control
 ledger as action `adopted`: a success, or a refusal or error with its reason
 (`no pinned key`, `signature does not verify`, `foreign ledger`, `stale`, and
 so on), under the invoker the host resolved (`--as`, or a verified `--token`).
-A recorded reason never carries a host path. Four outcomes are not recorded: the
-server could not be reached or refused, the snapshot file could not be read,
-the installed-configuration lock is held (`retry`), and a snapshot already
-adopted (`already adopted`, which only re-advances the floor if it is behind). A success carries the hash, a
+Those verification refusals record no host path; a store or I/O fault (a held
+lock, a failed write) may name one in its reason, as elsewhere in the engine.
+Several outcomes are not recorded — the server could not be reached or refused,
+the snapshot file could not be read, the installed-configuration lock is held
+(`retry`), a snapshot already adopted (`already adopted`, which only re-advances
+the floor if it is behind), a pre-apply check fault, or a write that fails after
+the state changed; the exit table lists them. A success carries the hash, a
 `bootstrap` flag when nothing was installed before, and a payload of three
 facts: the control plane's ledger identity (`control_log_id`), its version, and
 its install time.
