@@ -174,6 +174,15 @@ type applyOutcome struct {
 	Roles       int
 	KeyID       string // installed: the signing key's id, when a signature was written
 	SignCause   error  // the sign step's failure, set whenever it failed (also under installed_companion_failed); printed by the CLI, logged by the host, never served
+	// Cause is the full, path-bearing error behind an applyError outcome. The
+	// CLI has already printed it; the serve host logs it, because over the API
+	// the apply prints to io.Discard and the recorded reason is the only other
+	// place the failure is named. Never served.
+	Cause error
+	// Staging is the staging copy's directory when one was made: the root a
+	// load error's path is relative to, so the host can strip it from a served
+	// error. Never served.
+	Staging string
 	// CompanionHead is the control head after the Companion event, set only
 	// when it was appended; CompanionCause is why it was not (kind
 	// applyInstalledCompanionFailed).
@@ -360,6 +369,7 @@ func applyConfig(req applyRequest, out io.Writer) applyOutcome {
 		_, _ = fmt.Fprintln(out, stageErr)
 		return a.ioError(stageErr)
 	}
+	a.res.Staging = temp
 	committed := false
 	defer func() {
 		// A copy that was never installed is removed; after CommitSnapshot
@@ -676,6 +686,7 @@ func (a *applyRun) refusedAs(kind applyKind, reason *control.Reason) applyOutcom
 // ioError records an already-printed I/O failure as error/io_error with no
 // config_hash.
 func (a *applyRun) ioError(err error) applyOutcome {
+	a.res.Cause = err
 	return a.record(applyError, "error", &control.Reason{Code: control.CodeIOError, Message: truncateErr(err)}, "")
 }
 

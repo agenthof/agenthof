@@ -13,9 +13,11 @@ import (
 // A command binds it once and renders every error it RECORDS through
 // recordedReason (scrubbed, then capped) or scrub (scrubbed only, for a
 // reason already bounded), so a ledger reason names files relative to those
-// roots rather than the host layout. The command's own operator output is its
-// business: it prints the full error. The set is extendable with with, for a root only a
-// later step learns (a key file's directory, a staging directory).
+// roots rather than the host layout. A command's own operator output keeps the
+// full error, except where it would name a staging copy (the registry flip and
+// the grant edit door), which strip it on purpose. The set is extendable with
+// with, for a root only a later step learns (a key file's directory, a staging
+// directory).
 type cmdRoots struct {
 	roots []string
 }
