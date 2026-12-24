@@ -47,14 +47,43 @@ Every action carries three identities:
 3. **Delegation binding** (per run) — `invoker → role → workflow → agent →
    run-id`, stamped on every ledger event and every gateway call.
 
+For a run admitted for execution at an enrolled execution point (Article
+VI), the control plane records on the admission, and the point on the run's
+first event, which point and the operator class its enrollment declared.
+This is where the run was admitted to execute — provenance beside the
+delegation binding — not a fourth identity: no action is attributed to a
+point and a point is never accepted as an invoker; a point asks and reports,
+as Article VI bounds it, and authorizes nothing.
+
 The external credentials Agenthof injects live only in its gateways, never in
 agent config or agent runtime state; config may reference an env-var name,
-never a secret value. Credentials Agenthof does not govern — e.g. a key a
+never a secret value. Agenthof never sends an enrolled execution point
+(Article VI) an external credential that serves more than one invoker — a
+role's provider key, or a resource credential a gateway injects for a role —
+and offers no operation that places one on a point from the control plane.
+Where a point's operator places a credential in that point's gateways, it is
+that operator's to hold and to answer for: the door there injects it as
+Article I describes, and the control plane neither holds nor sees it. At a
+point enrolled as operated by its invoker, injection keeps a credential from
+the agent, never from that person, and no Agenthof document describes it
+otherwise. The client credential a point authenticates with is the point's
+own: the host holds it outside any agent's config and runtime, and it is
+never injected at a door. Credentials Agenthof does not govern — e.g. a key a
 non-conforming agent obtains outside Agenthof's gateways — are the
 operator's, outside Agenthof. Only mature, universally supported standards are
 load-bearing: OIDC login and M2M client-credentials. Emerging agent-identity
 standards (token exchange, SPIFFE/WIMSE, IdP agent-SSO products) are optional
 federation upgrades, never prerequisites for a release.
+
+An enrolled execution point authenticates to the control plane as a host, by
+M2M client-credentials, under the client identity its enrollment recorded.
+That establishes which enrolled client is asking and reporting — that the
+caller holds its credential — and no person, and not which machine holds
+that credential. It does not by itself admit a run: a run at a point is
+admitted only for an invoker the control plane has itself authenticated. A
+run started beneath an admitted run is requested by the point alone; the
+control plane admits it only for the invoker it authenticated for the first
+run, whom it does not authenticate again.
 
 A run may pause for a human to consent to a consequential action before it
 proceeds. The consent decision — grant or denial, its reason, and the identity
