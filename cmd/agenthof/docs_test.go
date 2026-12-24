@@ -75,7 +75,7 @@ func TestConfigReferenceDocumentsSeal(t *testing.T) {
 		"`control.jsonl.segments`",
 		"never ends in `.jsonl`",
 		"upgrade every binary that shares the control root before the first seal, and never run an older one against it afterwards",
-		"`anchor`, `seal`, `enroll`, `grant`, `revoke` — the twelve fixed operations",
+		"`anchor`, `seal`, `enroll`, `grant`, `revoke`, `point-enroll`, `point-revoke` — the fourteen fixed operations",
 		"| `8` | **Rotation not completed**",
 		"rotation_incomplete",
 		"`broken` covers a set fault",
