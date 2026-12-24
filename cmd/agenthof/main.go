@@ -61,6 +61,7 @@ Usage:
   agenthof serve [--addr 127.0.0.1:8080] [--allow-non-loopback] [--allow-api-bootstrap] [--addr-file <path>] [--config <dir>] [--log-dir <dir>] [--artifact-dir <dir>] [--control-log <path>] [--max-concurrent-runs <n>] [--shutdown-timeout <dur>] [--log-level ...] [--log-format ...]  (AGENTHOF_OIDC_ISSUER required)
   agenthof audit <run-id> [--log-dir <dir>] [--control-log <path>] [--anchor-key <path>] [--server <url>] [--token <jwt>]
   agenthof receipt <run-id> [--log-dir <dir>] [--json] [--server <url>] [--token <jwt>]  (the honest receipt for an ask run — its grounding, door counts and verdicts — rebuilt from that run's ledgers; --json is local-only)
+  agenthof audit report --point <name> --run <run-id> [--control-root <dir>] [--json]
   agenthof audit verify <run-id> [--expect-head <hex>|<count>:<hex>] [--log-dir <dir>] [--control-log <path>] [--anchor-key <path>] [--offline] [--anchor-timeout 30s]
   agenthof audit verify control [--control-log <path>] [--expect-head <hex>|<seq>:<hex>] [--anchor-key <path>] [--integrity <path>] [--offline] [--anchor-timeout 30s] [--sink-timeout 60s]
   agenthof audit anchor [--control-log <path>] [--run <run-id> | --pending [--limit 50]] [--log-dir <dir>] [--as <user>] [--groups <a,b>] [--token <jwt>] [--timeout 30s]  (pins the control-ledger head into the transparency log integrity.yaml names; with --run, a finished run's ledger head, the proof written beside it as <run-id>.anchor; an authorized control action, recorded whether it succeeded or failed; prints the anchored head and entry to ship off the box)
@@ -1398,6 +1399,11 @@ func cmdAudit(args []string, out io.Writer) int {
 	// (engine.NewRunID), which "seal" can never match.
 	if args[0] == "seal" {
 		return cmdAuditSeal(args[1:], out)
+	}
+	// "report" is disambiguated the same way: a run id is always "r-<hex>"
+	// (engine.NewRunID), which "report" can never match.
+	if args[0] == "report" {
+		return cmdAuditReport(args[1:], out)
 	}
 	runID := args[0]
 	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
