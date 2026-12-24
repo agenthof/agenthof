@@ -636,6 +636,27 @@ func (c *Client) Admit(ctx context.Context, req AdmitRequest, pointToken string)
 	if err != nil {
 		return AdmitResponse{}, err
 	}
+	return decodeAdmit(resp)
+}
+
+// AdmitChild asks the host to admit a child run under one of the calling
+// point's own admitted parent runs. Child admission is point-only: only the
+// point's credential is sent, never an invoker bearer. The answer is decoded
+// exactly as Admit decodes it.
+func (c *Client) AdmitChild(ctx context.Context, req AdmitChildRequest, pointToken string) (AdmitResponse, error) {
+	resp, err := c.send(ctx, http.MethodPost, "/v1/admit/child", req, func(r *http.Request) {
+		r.Header.Del("Authorization")
+		r.Header.Set("X-Agenthof-Point-Authorization", "Bearer "+pointToken)
+	})
+	if err != nil {
+		return AdmitResponse{}, err
+	}
+	return decodeAdmit(resp)
+}
+
+// decodeAdmit decodes an admission envelope, accepting only the outcomes that
+// fit the response status and failing closed on anything else.
+func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
 	body, err := readBody(resp)
 	if err != nil {
 		return AdmitResponse{}, err
