@@ -21,10 +21,11 @@ type admitRuns struct {
 	max     int
 	pending int
 	held    map[string]*points.WitnessLog
+	logger  *slog.Logger
 }
 
 func newAdmitRuns(max int) *admitRuns {
-	return &admitRuns{max: max, held: map[string]*points.WitnessLog{}}
+	return &admitRuns{max: max, held: map[string]*points.WitnessLog{}, logger: slog.New(slog.DiscardHandler)}
 }
 
 // reserve takes one slot, or reports false at the cap.
@@ -42,17 +43,31 @@ func (a *admitRuns) reserve() bool {
 func (a *admitRuns) release() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.pending > 0 {
-		a.pending--
+	if a.pending == 0 {
+		a.logger.Error("admit table accounting breach: release without a reservation")
+		return
 	}
+	a.pending--
 }
 
 // store converts one reservation into a held witness for runID.
 func (a *admitRuns) store(runID string, w *points.WitnessLog) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.pending > 0 {
+	if a.pending == 0 {
+		a.logger.Error("admit table accounting breach: store without a reservation", "run", runID)
+	} else {
 		a.pending--
+	}
+	if _, dup := a.held[runID]; dup {
+		// Never orphan a live witness: keep the existing handle, close the new.
+		a.logger.Error("admit table already holds a witness for this run", "run", runID)
+		if w != nil {
+			if err := w.Close(); err != nil {
+				a.logger.Error("closing a duplicate witness failed", "run", runID, "err", err)
+			}
+		}
+		return
 	}
 	a.held[runID] = w
 }

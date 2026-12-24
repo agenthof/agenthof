@@ -430,6 +430,7 @@ func New(cfg Config) (*Server, error) {
 		runs: newRunTable(), slots: make(chan struct{}, cfg.MaxConcurrentRuns),
 		followSlots: make(chan struct{}, cfg.MaxFollowConns), mux: http.NewServeMux(), admits: newAdmitRuns(maxAdmittedRuns),
 	}
+	s.admits.logger = s.logger
 	s.routes()
 	return s, nil
 }

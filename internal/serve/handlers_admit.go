@@ -22,6 +22,16 @@ var configHashShape = regexp.MustCompile(`^(sha256:)?[0-9a-f]{1,128}$`)
 // reserve a table slot BEFORE the host opens a witness, then let the host
 // decide. Nothing is ledgered here: the host records its own refusals.
 func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.Invoker, token string) {
+	// The drain gate first: Shutdown waits for every admit that got past it,
+	// so a witness stored here is closed by Shutdown's closeAll, and none is
+	// opened after the drain began.
+	release, ok := s.admit()
+	if !ok {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
+
 	var req apiclient.AdmitRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRunBody)).Decode(&req); err != nil {
 		var tooBig *http.MaxBytesError

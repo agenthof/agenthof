@@ -237,3 +237,44 @@ func TestAdmitRouteAbsentWithoutHost(t *testing.T) {
 		t.Fatalf("status = %d, want the route to be absent", resp.StatusCode)
 	}
 }
+
+func TestAdmitDuringAndAfterShutdownIs503(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	if err := f.ts.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := f.post(t, "Bearer ptok", okReq())
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "shutting down") {
+		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
+	}
+	if f.admit.calls != 0 || f.point.calls != 0 {
+		t.Fatal("authPoint/host reached while draining")
+	}
+	if f.ts.srv.admits.size() != 0 || f.ts.srv.admits.reserved() != 0 {
+		t.Fatal("nothing may be stored or reserved while draining")
+	}
+}
+
+func TestAdmitUntaggedResultIs500AndReleases(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	resp, _ := f.post(t, "Bearer ptok", okReq())
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.StatusCode)
+	}
+	if f.ts.srv.admits.size() != 0 || f.ts.srv.admits.reserved() != 0 {
+		t.Fatal("slot leaked")
+	}
+}
+
+func TestAdmitOversizedBodyIs413(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	big := okReq()
+	big.Role = strings.Repeat("a", maxRunBody+1)
+	resp, _ := f.post(t, "Bearer ptok", big)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+	if f.point.calls != 0 || f.admit.calls != 0 {
+		t.Fatal("reached past the body limit")
+	}
+}
