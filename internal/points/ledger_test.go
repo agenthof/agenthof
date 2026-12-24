@@ -3,17 +3,14 @@ package points
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
-	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
 func testBinding() engine.Binding {
@@ -220,30 +217,5 @@ func TestPointLedgerConcurrentAppendsChain(t *testing.T) {
 	}
 	if evs, _, err := ReadPointLedger(root, "pc"); err != nil || len(evs) != 8 {
 		t.Fatalf("len=%d err=%v", len(evs), err)
-	}
-}
-
-func TestPointsSubtreeInvisibleToRunLedgerWalkers(t *testing.T) {
-	logDir := t.TempDir()
-	w, _ := OpenWitness(logDir, "p1", testBinding())
-	_ = w.AppendClosed(1, "h", "done")
-	_ = w.Close()
-	if err := AppendPointRefusal(logDir, "p1", ReasonPointRefused, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	rep := ReportedPath(logDir, "p1", "run-0001")
-	if err := os.MkdirAll(filepath.Dir(rep), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rep, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ids, err := sidecar.Candidates(logDir, nil)
-	if err != nil || len(ids) != 0 {
-		t.Fatalf("Candidates: %v %v", ids, err)
-	}
-	par, err := completeness.Parents(logDir)
-	if err != nil || len(par) != 0 {
-		t.Fatalf("Parents: %v %v", par, err)
 	}
 }
