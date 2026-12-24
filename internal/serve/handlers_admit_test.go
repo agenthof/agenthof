@@ -266,7 +266,7 @@ func TestShutdownWaitsForAnInFlightAdmit(t *testing.T) {
 	shut := make(chan error, 1)
 	go func() { shut <- f.ts.srv.Shutdown(context.Background()) }()
 	select {
-	case <-shut:
+	case <-shut: //nolint:errcheck // signal-wait only; the Shutdown error is checked at the drain below
 		t.Fatal("Shutdown returned while an admit was still writing its witness")
 	case <-time.After(150 * time.Millisecond):
 	}
