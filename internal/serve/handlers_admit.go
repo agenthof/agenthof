@@ -77,8 +77,10 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 			Point: res.PointName, ExpiresAt: res.ExpiresAt,
 		})
 	case res.AuthRefused:
-		// Identities, never the token or a host path: a revoked point's
-		// attempts are not ledgered, so this line is their only trail.
+		// These fields carry identities, never the token: a revoked or
+		// unknown point's attempts are not ledgered, so this operator-log
+		// line is their only trail. LogReason is operator-facing and may
+		// name a config path; it never reaches the response or the ledger.
 		s.logger.Warn("admission refused", "reason", res.LogReason, "path", r.URL.Path,
 			"point_subject", wl.Subject, "point_issuer", wl.Issuer, "invoker", inv.Subject)
 		if res.Status == http.StatusServiceUnavailable {

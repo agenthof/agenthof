@@ -109,7 +109,7 @@ func TestAdmitOKReturns202(t *testing.T) {
 	}
 }
 
-func TestAdmitRefusedMapsStatusAndReleases(t *testing.T) {
+func TestAdmitRefusedMapsStatus(t *testing.T) {
 	f := newAdmitFixture(t, "aud", nil)
 	f.admit.res = AdmitRootResult{Refused: true, Reason: "role may not run workflow", Kind: engine.RefuseConfigState, Status: http.StatusForbidden, RecordedRunID: "rec-9"}
 	resp, body := f.post(t, "Bearer ptok", okReq())
@@ -232,7 +232,7 @@ func TestAdmitDuringAndAfterShutdownIs503(t *testing.T) {
 	}
 }
 
-func TestAdmitUntaggedResultIs500AndReleases(t *testing.T) {
+func TestAdmitUntaggedResultIs500(t *testing.T) {
 	f := newAdmitFixture(t, "aud", nil)
 	resp, _ := f.post(t, "Bearer ptok", okReq())
 	if resp.StatusCode != http.StatusInternalServerError {

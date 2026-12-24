@@ -121,8 +121,8 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 	}
 	// The two control-ledger reads (the enrollment lookup above, the install
 	// Prepare resolves below) are not one atomic snapshot: a revoke landing
-	// between them is accepted. Revocation is re-checked at child admission,
-	// and expires_at bounds the root.
+	// between them is accepted for this run. expires_at bounds how long an
+	// issued admission stands.
 	prep, err := h.host.Prepare(req.Invoker, req.SubjectToken)
 	if err != nil {
 		var nv *serve.ConfigNotVerifiedError
@@ -184,10 +184,10 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 		h.host.logger.Error("admission could not be witnessed", "err", err)
 		return authRefused(http.StatusInternalServerError, "admission could not be witnessed")
 	}
-	// Nothing reads or appends through this handle after run_admitted in this
-	// increment (reopen and child admission open their own), so it is not
-	// held: a held handle per admit would pin a descriptor for the process
-	// lifetime. The record is durable; a close error is only logged.
+	// Nothing appends to this witness after run_admitted, and the record is
+	// durable on disk, so the handle is not held open: holding one per admit
+	// would pin a file descriptor for the server's lifetime. A close error is
+	// only logged.
 	if err := w.Close(); err != nil {
 		h.host.logger.Warn("admission witness close failed; the record is durable", "run", b.RunID, "err", err)
 	}
