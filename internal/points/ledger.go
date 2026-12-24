@@ -143,6 +143,9 @@ func OpenWitnessExisting(root, point, runID string) (*WitnessLog, error) {
 	if err == nil && (len(evs) == 0 || evs[0].Kind != KindRunAdmitted) {
 		err = fmt.Errorf("run %s: first witness record is not %s", runID, KindRunAdmitted)
 	}
+	if err == nil && evs[0].Binding.RunID != runID {
+		err = fmt.Errorf("run %s: witness admission is bound to a different run", runID)
+	}
 	if err != nil {
 		_ = c.Close()
 		return nil, err

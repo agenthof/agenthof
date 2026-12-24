@@ -387,3 +387,45 @@ func TestOpenWitnessExistingConcurrentReopens(t *testing.T) {
 		t.Fatalf("len=%d head=%+v", len(evs), head)
 	}
 }
+
+func TestOpenWitnessExistingRejectsFirstRecordNotAdmitted(t *testing.T) {
+	root := t.TempDir()
+	w, err := OpenWitness(root, "p1", testBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendReportRefused(ReasonReportMalformed); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	if w2, err := OpenWitnessExisting(root, "p1", "run-0001"); err == nil {
+		_ = w2.Close()
+		t.Fatal("reopened a witness whose first record is not run_admitted")
+	}
+}
+
+func TestOpenWitnessExistingRejectsForeignBinding(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	b.RunID = "run-0002"
+	w, err := OpenWitness(root, "p1", b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendAdmitted("cfg1", "standard", "inst1", time.Time{}, time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	// Misplace run-0002's witness under run-0001's path.
+	data, err := os.ReadFile(WitnessPath(root, "p1", "run-0002"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(WitnessPath(root, "p1", "run-0001"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w2, err := OpenWitnessExisting(root, "p1", "run-0001"); err == nil {
+		_ = w2.Close()
+		t.Fatal("reopened a witness bound to a different run id")
+	}
+}
