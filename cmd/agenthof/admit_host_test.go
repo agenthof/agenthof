@@ -465,8 +465,11 @@ func TestPointAudienceConflict(t *testing.T) {
 // askExtra adds the orchestrator agent, the ask workflow and the orchestrator
 // role to the admitSetup configuration.
 var askExtra = map[string]string{
+	// The ask workflow's step is a different, enabled agent: the orchestrator
+	// is present but not a step, so only the ask-only gate can catch it.
 	"agents/orchestrator.yaml": "name: orchestrator\nendpoint: http://localhost:9\n",
-	"workflows/ask.yaml":       "name: ask\nsteps:\n  - {name: s, agent: orchestrator}\n",
+	"agents/front.yaml":        "name: front\nendpoint: http://localhost:9\n",
+	"workflows/ask.yaml":       "name: ask\nsteps:\n  - {name: s, agent: front}\n",
 	"roles/orchestrator.yaml":  "name: orchestrator\nworkflows: [ask]\nallowed_groups: [eng]\n",
 }
 
@@ -522,4 +525,17 @@ func TestAdmitRootAskRootRunsTheOrchestratorGate(t *testing.T) {
 			t.Fatalf("witness %+v %v", evs, err)
 		}
 	})
+}
+
+func TestAdmitRootAskRootGroupRefusalIsRecordedAsOrchestratorAsk(t *testing.T) {
+	e := admitSetupWith(t, askExtra)
+	req := e.req(t)
+	req.IsAsk = true
+	req.Invoker.Groups = []string{"nope"}
+	got := e.h.AdmitRoot(req)
+	wantRefused(t, e, got, engine.RefuseAuthorization, "p-org")
+	evs := e.refusedEvents(t)
+	if evs[0].Binding.Role != serve.OrchestratorRole || evs[0].Binding.Workflow != serve.AskWorkflow {
+		t.Fatalf("recorded binding %+v", evs[0].Binding)
+	}
 }
