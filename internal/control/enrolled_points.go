@@ -1,0 +1,56 @@
+package control
+
+import "github.com/agenthof/agenthof/internal/ledger"
+
+// EnrolledPoints folds the control ledger into the set of execution points
+// currently enrolled. Walking the decodable records in order, a successful
+// point-enroll adds the point or replaces the entry of the same name with its
+// payload, and a successful point-revoke removes the entry it names (a revoke
+// of a point never enrolled changes nothing). A record that did not succeed,
+// or that Decode rejects, is skipped, as LastInstalling skips it. The result
+// is in enroll order: a replaced point keeps its place, and a point enrolled
+// again after a revoke goes to the end.
+func EnrolledPoints(records []ledger.Record) []EnrollPoint {
+	var set []EnrollPoint
+	for _, r := range records {
+		d, err := Decode(r.Raw)
+		if err != nil || d.Outcome != "success" || d.Point == nil {
+			continue
+		}
+		switch d.Action {
+		case "point-enroll":
+			if i := indexPoint(set, d.Point.Name); i >= 0 {
+				set[i] = *d.Point
+			} else {
+				set = append(set, *d.Point)
+			}
+		case "point-revoke":
+			if i := indexPoint(set, d.Point.Name); i >= 0 {
+				set = append(set[:i], set[i+1:]...)
+			}
+		}
+	}
+	return set
+}
+
+// LookupPointByClient returns the currently enrolled point whose client
+// identity is (issuer, subject), or false when none is. Enrollment keeps one
+// point per client identity; were several to match, the earliest enrolled is
+// returned.
+func LookupPointByClient(records []ledger.Record, issuer, subject string) (EnrollPoint, bool) {
+	for _, p := range EnrolledPoints(records) {
+		if p.Issuer == issuer && p.Subject == subject {
+			return p, true
+		}
+	}
+	return EnrollPoint{}, false
+}
+
+func indexPoint(set []EnrollPoint, name string) int {
+	for i, p := range set {
+		if p.Name == name {
+			return i
+		}
+	}
+	return -1
+}
