@@ -139,6 +139,8 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 	expiresAt := now.Add(admissionWindow)
 	if err := w.AppendAdmitted(vouched, pt.Class, vouched, expiresAt, now.Add(childWindow), false); err != nil {
 		_ = w.Close()
+		// Leave no half-made witness behind; an empty one would fail closed anyway.
+		_ = os.Remove(points.WitnessPath(root, pt.Name, b.RunID))
 		h.host.logger.Error("admission could not be witnessed", "err", err)
 		return authRefused(http.StatusInternalServerError, "admission could not be witnessed")
 	}

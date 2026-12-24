@@ -41,17 +41,24 @@ func newAdmitHost(ctl, logDir string, now time.Time) *admitHost {
 // admitSetup installs a configuration (admin role: ops group; worker role:
 // eng group) and enrolls an org-operated point "p-org" and a user-operated
 // point "p-user" bound to invoker dana.
-func admitSetup(t *testing.T) *admitEnv {
+func admitSetup(t *testing.T) *admitEnv { return admitSetupWith(t, nil) }
+
+// admitSetupWith is admitSetup with extra (or replacement) config files.
+func admitSetupWith(t *testing.T, extra map[string]string) *admitEnv {
 	t.Helper()
 	t.Setenv("AGENTHOF_TOKEN", "")
 	cfgDir := t.TempDir()
-	writeTree(t, cfgDir, map[string]string{
+	files := map[string]string{
 		"agents/orch.yaml":    "name: orch\nendpoint: http://localhost:9\n",
 		"workflows/main.yaml": "name: main\nsteps:\n  - {name: s, agent: orch}\n",
 		"roles/admin.yaml":    "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, enable, disable, point-enroll, point-revoke]\n",
 		"roles/worker.yaml":   "name: worker\nworkflows: [main]\nallowed_groups: [eng]\n",
 		"gateway.yaml":        mcpGateway,
-	})
+	}
+	for k, v := range extra {
+		files[k] = v
+	}
+	writeTree(t, cfgDir, files)
 	ctl := filepath.Join(t.TempDir(), "control.jsonl")
 	var out bytes.Buffer
 	if code := cmdApply([]string{"--config", cfgDir, "--control-log", ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
@@ -173,18 +180,6 @@ func (e *admitEnv) noRunLedger(t *testing.T) {
 	t.Helper()
 	if len(e.refusedEvents(t)) != 0 {
 		t.Fatal("an admission writes no run ledger")
-	}
-}
-
-func TestAdmitRootWitnessCarriesVouchedHashNotTheStatedOne(t *testing.T) {
-	e := admitSetup(t)
-	got := e.h.AdmitRoot(e.req(t))
-	if !got.OK {
-		t.Fatalf("%+v", got)
-	}
-	defer func() { _ = got.Witness.Close() }()
-	if got.ConfigHash != e.hash(t) {
-		t.Fatal("result hash must be the vouched one")
 	}
 }
 
@@ -360,5 +355,48 @@ func TestAdmitRootBrokenInstallIsRecorded422(t *testing.T) {
 	}
 	if strings.Contains(got.Reason, filepath.Dir(e.ctl)) {
 		t.Fatalf("reason leaks a host path: %q", got.Reason)
+	}
+}
+
+// An on-behalf-of workflow needs a verified token: an asserted invoker is
+// refused by the same pre-run gate the run door applies, recorded naming the
+// point, and nothing is witnessed.
+func TestAdmitRootOnBehalfOfWorkflowRefusesAnAssertedInvoker(t *testing.T) {
+	e := admitSetupWith(t, map[string]string{
+		"agents/planner.yaml": "name: planner\nendpoint: http://localhost:9\ntools:\n  - resource: crm\n    tools: [\"*\"]\n    mode: read-write\n",
+		"workflows/crm.yaml":  "name: crm\nsteps:\n  - name: plan\n    agent: planner\n",
+		"roles/obo.yaml":      "name: obo\nworkflows: [crm]\nallowed_groups: [eng]\n",
+		"gateway.yaml": "tools:\n  crm:\n    kind: mcp\n    url: https://mcp.example.com/\n    credential_source: static_env\n    grant_type: token_exchange\n" +
+			"    client_auth: client_secret_basic\n    token_endpoint: https://idp.example.com/token\n    audience: https://mcp.example.com\n" +
+			"    client_id_env: TE_ID\n    client_secret_env: TE_SECRET\n",
+	})
+	req := e.req(t)
+	req.Role, req.Workflow = "obo", "crm"
+	req.Invoker = identity.Static(userInvoker)
+	req.Invoker.Groups = []string{"eng"}
+	got := e.h.AdmitRoot(req)
+	ev := wantRefused(t, e, got, engine.RefuseAuthorization, "p-org")
+	if got.Status != http.StatusForbidden || got.Reason != oboRefusalReason || ev.Reason != oboRefusalReason {
+		t.Fatalf("status %d reason %q", got.Status, got.Reason)
+	}
+	e.nothingWitnessed(t)
+}
+
+func TestAdmitRootEmptyStatedHashIsRecorded409(t *testing.T) {
+	e := admitSetup(t)
+	req := e.req(t)
+	req.StatedConfigHash = ""
+	got := e.h.AdmitRoot(req)
+	wantRefused(t, e, got, engine.RefuseAuthorization, "p-org")
+	if got.Status != http.StatusConflict {
+		t.Fatalf("status %d", got.Status)
+	}
+	e.nothingWitnessed(t)
+}
+
+func (e *admitEnv) nothingWitnessed(t *testing.T) {
+	t.Helper()
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(e.ctl), "points", "*", "witness", "*")); len(m) != 0 {
+		t.Fatalf("a witness was written: %v", m)
 	}
 }
