@@ -50,6 +50,8 @@ Usage:
   agenthof registry enable|disable <agent> --config <dir> [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]
   agenthof registry grant <agent> (--tool <resource> [--tools a,b] [--mode read-only|read-write] | --model <m> | --embedding <m> | --exec <exe> [--exec-arg <a>]...) [--accept sha256:<hex>] [--config <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]  (widens an agent's rights in the working configuration; discloses the edited agent file's digest and writes nothing until re-run with --accept <that digest>; records the change; installs nothing, run apply)
   agenthof registry revoke <agent> (--tool <resource> [--tools a,b | --mode read-only] | --model | --embedding | --exec <exe> [--exec-arg <a>]...) [--config <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]  (narrows an agent's rights in the working configuration; never prompts; records the change; installs nothing, run apply)
+  agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]  (records an execution point's enrollment in the control ledger; a user-operated point names exactly one invoker; installs nothing and asks for no consent)
+  agenthof point revoke --name <name> [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]  (records that an enrolled execution point is revoked)
   agenthof card keygen [--dir <dir>]  (writes a curator signing pair, curator.key and curator.pub, and prints the public key and kid for a gateway's trusted_signers; never overwrites)
   agenthof card sign --key <curator.key> --kid <kid> [--out <path>] <card.json>  (signs an agent card with a curator key and writes it to stdout or --out; the card must carry one agenthof extension)
   agenthof enroll <card file|https URL> --name <name> --role <role> [--accept sha256:<hex>] [--config <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]  (verifies a curator-signed agent card against gateway trusted_signers and discloses the spawn-only agent it would add; with --accept <the disclosed digest> it creates the new agent, workflow and role files and records the enrollment; the card form only creates new files and never edits an existing one; see enroll mcp below for the MCP form)
@@ -97,6 +99,8 @@ func dispatch(argv []string, stdout, stderr io.Writer) int {
 			return cmdEnrollMCP(argv[2:], stdout, stderr)
 		}
 		return cmdEnroll(argv[1:], stdout, stderr)
+	case "point":
+		return cmdPoint(argv[1:], stdout, stderr)
 	case "card":
 		return cmdCard(argv[1:], stdout, stderr)
 	case "run":
