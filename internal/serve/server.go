@@ -31,6 +31,13 @@ type Authenticator interface {
 	Authenticate(ctx context.Context, rawToken string) (identity.Invoker, error)
 }
 
+// PointAuthenticator verifies an execution point's own token — a machine
+// identity with no email — against a required audience.
+// identity.CachedOIDC is the production implementation.
+type PointAuthenticator interface {
+	VerifyWorkload(ctx context.Context, raw, audience string) (identity.Workload, error)
+}
+
 // RunHost is what serve needs from the process hosting it. Prepare
 // resolves the configuration for one run — the INSTALLED snapshot beside
 // the control ledger, loaded in full and validated — exactly as `agenthof
@@ -203,7 +210,14 @@ var ErrConfigBusy = errors.New("installed configuration is busy; retry")
 // there is no unbounded default.
 type Config struct {
 	Auth Authenticator
-	Host RunHost
+	// PointAuth verifies an execution point's token on an admission
+	// request. Unset (or with PointAudience empty) the point/admission leg
+	// is unavailable and refuses by construction.
+	PointAuth PointAuthenticator
+	// PointAudience is the audience a point token must carry. Unset (or with
+	// PointAuth nil) the point/admission leg is unavailable.
+	PointAudience string
+	Host          RunHost
 	// Config applies configurations; required, like Host.
 	Config     ConfigHost
 	LogDir     string
