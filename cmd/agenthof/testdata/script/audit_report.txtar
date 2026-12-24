@@ -1,0 +1,69 @@
+# `audit report` verifies a point's reported ledger against the control
+# plane's witnessed admission. No command here writes a witness ledger, so this
+# covers what the binary can produce: usage and bad-name errors, a reported
+# ledger with no witnessed admission, and the points/ namespace staying
+# invisible to the run-ledger readers.
+
+# 1. Usage: missing flags, then a bad point name, both exit 2.
+! exec agenthof audit report
+stdout 'audit report needs --point and --run'
+! exec agenthof audit report --point ../x --run r-0000000000000001
+stdout 'invalid point name or run id'
+! exec agenthof audit report --point p1 --run ../r-0000000000000001
+stdout 'invalid point name or run id'
+! stdout $WORK
+
+# 2. A reported ledger with no witness ledger is not verifiable: exit 2, and
+# the reported line is not shown as evidence.
+mkdir .agenthof/points/p1/reported
+cp reported.jsonl .agenthof/points/p1/reported/r-0000000000000001.jsonl
+! exec agenthof audit report --point p1 --run r-0000000000000001
+stdout 'run r-0000000000000001 at point p1: points: run has no witnessed admission'
+! stdout $WORK
+! exec agenthof audit report --point p1 --run r-0000000000000001 --control-root nowhere --json
+stdout 'no witnessed admission'
+
+# 3. Namespace invisibility: a real run's log directory also holds a points/
+# tree. The run-ledger readers see exactly the one real run.
+exec agenthof apply --config config --control-log control.jsonl --as dana@example.com --groups platform-eng
+exec agenthof run se plan-only --input one --as tester --config config --log-dir logs --artifact-dir artifacts --control-log control.jsonl
+lastrun logs
+env RUN1=$RUNID
+mkdir logs/points/p1/reported
+cp reported.jsonl logs/points/p1/reported/r-0000000000000001.jsonl
+exec sh -c 'printf junk > logs/points/p1/point.ledger'
+exec agenthof audit $RUNID --log-dir logs --control-log control.jsonl
+stdout 'integrity: verified'
+! stdout 'r-0000000000000001'
+exec agenthof runs prune --older-than 1ns --log-dir logs --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout '^pruned 1 run\(s\) and 0 artifact\(s\) older than 1ns$'
+! exists logs/$RUN1.jsonl
+exists logs/points/p1/reported/r-0000000000000001.jsonl
+exists logs/points/p1/point.ledger
+
+-- reported.jsonl --
+{"seq":1,"prev":"","kind":"run_refused"}
+-- config/agents/planner.yaml --
+name: planner
+model: fast
+instruction: plan
+output: plan
+-- config/workflows/plan-only.yaml --
+name: plan-only
+steps:
+  - name: plan
+    agent: planner
+-- config/roles/se.yaml --
+name: se
+workflows: [plan-only]
+allowed_groups: ["*"]
+-- config/roles/ops.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply, prune]
+-- config/gateway.yaml --
+models:
+  fast:
+    endpoint: https://example.test/v1
+    model: m
+    api_key_env: K
