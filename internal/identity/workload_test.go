@@ -103,3 +103,14 @@ func TestVerifyWorkloadProviderDownIsUnavailable(t *testing.T) {
 		t.Fatalf("err = %v, want ErrProviderUnavailable", err)
 	}
 }
+
+func TestVerifyWorkloadEmptyAudienceIsRefusedBeforeDiscovery(t *testing.T) {
+	c := NewCachedOIDC(context.Background(), OIDC{IssuerURL: "http://127.0.0.1:1", ClientID: "agenthof"})
+	_, err := c.VerifyWorkload(context.Background(), "x.y.z", "")
+	if !errors.Is(err, ErrNoConfiguredAudience) {
+		t.Fatalf("err = %v, want ErrNoConfiguredAudience", err)
+	}
+	if errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("err = %v, must not be ErrProviderUnavailable", err)
+	}
+}

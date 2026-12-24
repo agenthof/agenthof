@@ -54,6 +54,11 @@ func (c *CachedOIDC) Authenticate(ctx context.Context, rawToken string) (Invoker
 // cached provider for the configured issuer. It is the workload counterpart of
 // Authenticate: no email is required, and the audience is required.
 func (c *CachedOIDC) VerifyWorkload(ctx context.Context, raw, audience string) (Workload, error) {
+	// A missing audience is configuration, not provider health: refuse it
+	// before discovery so it is never reported as a retryable outage.
+	if audience == "" {
+		return Workload{}, ErrNoConfiguredAudience
+	}
 	provider, err := c.providerFor()
 	if err != nil {
 		return Workload{}, fmt.Errorf("%w: discovery for the configured issuer failed", ErrProviderUnavailable)
