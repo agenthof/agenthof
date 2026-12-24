@@ -504,3 +504,28 @@ type AdmitResult struct {
 	Point      string         `json:"point"`
 	ExpiresAt  time.Time      `json:"expires_at"`
 }
+
+// Admission outcomes: the fixed values of AdmitResponse.Outcome.
+const (
+	AdmitOutcomeAdmitted     = "admitted"
+	AdmitOutcomeRefused      = "refused"
+	AdmitOutcomeUnauthorized = "unauthorized"
+	AdmitOutcomeUnavailable  = "unavailable"
+)
+
+// AdmitResponse is the JSON body of every POST /v1/admit answer that reaches
+// the admission handler. Outcome says which of four things happened: admitted
+// (the run fields are set), refused (policy said no; Reason and, when the
+// refusal was recorded, RecordedRunID), unauthorized (the caller or point is
+// not allowed), or unavailable (try again later). Reason is a fixed string,
+// never operator-log detail.
+type AdmitResponse struct {
+	Outcome       string         `json:"outcome"`
+	RunID         string         `json:"run_id,omitempty"`
+	Binding       engine.Binding `json:"binding,omitzero"`
+	ConfigHash    string         `json:"config_hash,omitempty"`
+	Point         string         `json:"point,omitempty"`
+	ExpiresAt     time.Time      `json:"expires_at,omitzero"`
+	Reason        string         `json:"reason,omitempty"`
+	RecordedRunID string         `json:"recorded_run_id,omitempty"`
+}

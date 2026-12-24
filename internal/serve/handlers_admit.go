@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/identity"
@@ -50,18 +51,18 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 	if err != nil {
 		if errors.Is(err, errPointNotConfigured) {
 			s.logger.Warn("admission unavailable", "reason", "point authentication not configured", "path", r.URL.Path)
-			http.Error(w, "admission is not available", http.StatusServiceUnavailable)
+			admitAnswer(w, http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "admission is not available")
 			return
 		}
 		if errors.Is(err, identity.ErrProviderUnavailable) {
 			// An outage is not the token's fault.
 			s.logger.Warn("admission unavailable", "reason", "identity provider unavailable", "path", r.URL.Path)
 			w.Header().Set("Retry-After", "1")
-			http.Error(w, "identity provider unavailable", http.StatusServiceUnavailable)
+			admitAnswer(w, http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "identity provider unavailable")
 			return
 		}
 		s.logger.Warn("request rejected", "reason", "point authorization failed", "path", r.URL.Path)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		admitAnswer(w, http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "unauthorized")
 		return
 	}
 
@@ -72,8 +73,8 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 	switch {
 	case res.OK:
 		s.logger.Info("run admitted", "run", res.RunID, "point", res.PointName, "invoker", inv.Subject)
-		writeJSON(w, http.StatusAccepted, apiclient.AdmitResult{
-			RunID: res.RunID, Binding: res.Binding, ConfigHash: res.ConfigHash,
+		writeJSON(w, http.StatusAccepted, apiclient.AdmitResponse{
+			Outcome: apiclient.AdmitOutcomeAdmitted, RunID: res.RunID, Binding: res.Binding, ConfigHash: res.ConfigHash,
 			Point: res.PointName, ExpiresAt: res.ExpiresAt,
 		})
 	case res.AuthRefused:
@@ -83,16 +84,27 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 		// name a config path; it never reaches the response or the ledger.
 		s.logger.Warn("admission refused", "reason", res.LogReason, "path", r.URL.Path,
 			"point_subject", wl.Subject, "point_issuer", wl.Issuer, "invoker", inv.Subject)
+		outcome := apiclient.AdmitOutcomeUnauthorized
 		if res.Status == http.StatusServiceUnavailable {
 			w.Header().Set("Retry-After", "1")
+			outcome = apiclient.AdmitOutcomeUnavailable
 		}
-		http.Error(w, http.StatusText(res.Status), res.Status)
+		admitAnswer(w, res.Status, outcome, strings.ToLower(http.StatusText(res.Status)))
 	case res.Refused:
 		s.logger.Warn("admission refused and recorded", "run", res.RecordedRunID, "kind", int(res.Kind), "status", res.Status,
 			"point_subject", wl.Subject, "point_issuer", wl.Issuer, "invoker", inv.Subject)
-		http.Error(w, res.Reason+" (recorded as "+res.RecordedRunID+")", res.Status)
+		writeJSON(w, res.Status, apiclient.AdmitResponse{
+			Outcome: apiclient.AdmitOutcomeRefused, Reason: res.Reason, RecordedRunID: res.RecordedRunID,
+		})
 	default:
 		s.logger.Error("admission host returned no outcome", "path", r.URL.Path)
-		http.Error(w, "admission failed", http.StatusInternalServerError)
+		admitAnswer(w, http.StatusInternalServerError, apiclient.AdmitOutcomeUnavailable, "admission failed")
 	}
+}
+
+// admitAnswer writes an outcome that carries no run: only the outcome and a
+// fixed reason, so a caller can tell the four outcomes apart without parsing
+// prose.
+func admitAnswer(w http.ResponseWriter, status int, outcome, reason string) {
+	writeJSON(w, status, apiclient.AdmitResponse{Outcome: outcome, Reason: reason})
 }
