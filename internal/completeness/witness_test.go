@@ -54,6 +54,21 @@ func TestCheckWitnessChildRefusedAfterCloseIsNotAGap(t *testing.T) {
 	}
 }
 
+// A child's own witness opens with run_admitted carrying its parent binding;
+// that binding is not a gap, and the child is complete once closed.
+func TestCheckWitnessChildAdmissionIsNotAGap(t *testing.T) {
+	evs := []points.WitnessEvent{
+		{Kind: points.KindRunAdmitted, Binding: engine.Binding{RunID: "r-c", ParentRunID: "r-p", Depth: 1}},
+		{Kind: points.KindRunClosed},
+	}
+	if r := CheckWitness(evs); r.Verdict != Complete || r.DoorCalls != 0 {
+		t.Fatalf("closed child: %+v", r)
+	}
+	if r := CheckWitness(evs[:1]); r.Verdict != Unterminated {
+		t.Fatalf("open child: %+v", r)
+	}
+}
+
 func TestCheckWitnessStructuralGaps(t *testing.T) {
 	for name, evs := range map[string][]points.WitnessEvent{
 		"wrong first":  wev(points.KindReportReceived, points.KindRunClosed),

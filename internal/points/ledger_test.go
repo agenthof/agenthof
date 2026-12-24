@@ -49,7 +49,7 @@ func TestWitnessRoundTrip(t *testing.T) {
 	if err := w.AppendReportReceived(7, "h7", exp.Add(time.Second), true, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.AppendChildRefused(strings.Repeat("r", 5000), "wf\x00", ReasonChildAgentDisabled, "inst2", "ghost"); err != nil {
+	if _, err := w.AppendChildRefused(strings.Repeat("r", 5000), "wf\x00", ReasonChildAgentDisabled, "inst2", "ghost"); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.AppendReportRefused(ReasonReportMalformed); err != nil {
@@ -78,7 +78,7 @@ func TestWitnessRoundTrip(t *testing.T) {
 		t.Errorf("received: %+v", r)
 	}
 	c := evs[2]
-	if c.Kind != KindChildRefused || len([]rune(c.AskedRole)) >= 5000 || c.AskedWorkflow != "wf" || c.Agent != "ghost" || c.Reason != ReasonChildAgentDisabled {
+	if c.Kind != KindChildRefused || len([]rune(c.AskedRole)) >= 5000 || c.AskedWorkflow != "wf" || c.Agent != "ghost" || c.Reason != ReasonChildAgentDisabled || c.Point != "p1" {
 		t.Errorf("child_refused: role len %d wf %q %+v", len(c.AskedRole), c.AskedWorkflow, c)
 	}
 	if evs[4].Kind != KindRunClosed || evs[4].FinalIndex != 9 || evs[4].FinalHead != "h9" || evs[4].TerminalStatus != "done" {
@@ -319,7 +319,7 @@ func TestOpenWitnessExistingChildRefusedBoundToParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w2.AppendChildRefused("auditor", "deep-review", ReasonChildAgentDisabled, "inst1", "ghost"); err != nil {
+	if _, err := w2.AppendChildRefused("auditor", "deep-review", ReasonChildAgentDisabled, "inst1", "ghost"); err != nil {
 		t.Fatal(err)
 	}
 	_ = w2.Close()
@@ -365,7 +365,7 @@ func TestOpenWitnessExistingConcurrentReopens(t *testing.T) {
 				errs <- err
 				return
 			}
-			err = w.AppendChildRefused("auditor", "deep-review", ReasonChildAgentDisabled, "inst1", "ghost")
+			_, err = w.AppendChildRefused("auditor", "deep-review", ReasonChildAgentDisabled, "inst1", "ghost")
 			if cerr := w.Close(); err == nil {
 				err = cerr
 			}
@@ -435,8 +435,14 @@ func TestAppendChildRefusedIsBoundedPerRun(t *testing.T) {
 	w := admittedWitness(t, root)
 	defer func() { _ = w.Close() }()
 	for i := 0; i < MaxChildRefusalsPerRun+10; i++ {
-		if err := w.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+		written, err := w.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", "")
+		if err != nil {
 			t.Fatalf("refusal %d: %v", i, err)
+		}
+		// Written for the bounded records and the one suppression record;
+		// dropped after that.
+		if want := i <= MaxChildRefusalsPerRun; written != want {
+			t.Fatalf("refusal %d: written=%v, want %v", i, written, want)
 		}
 	}
 	evs, _, err := ReadWitness(root, "p1", "run-0001")
@@ -459,7 +465,7 @@ func TestOpenWitnessExistingRebuildsChildRefusalCounter(t *testing.T) {
 	w := admittedWitness(t, root)
 	const before = MaxChildRefusalsPerRun - 3
 	for i := 0; i < before; i++ {
-		if err := w.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+		if _, err := w.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -470,7 +476,7 @@ func TestOpenWitnessExistingRebuildsChildRefusalCounter(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10; i++ { // crosses the bound only if the prior ones count
-		if err := w2.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+		if _, err := w2.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -481,7 +487,7 @@ func TestOpenWitnessExistingRebuildsChildRefusalCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w3.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+	if _, err := w3.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
 		t.Fatal(err)
 	}
 	_ = w3.Close()

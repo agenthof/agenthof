@@ -220,34 +220,38 @@ func (w *WitnessLog) AppendReportReceived(throughIndex int, headAfter string, ar
 // AppendChildRefused records child_refused. role, workflow and agent come
 // from the caller's request and are capped here; reason must be one of the
 // fixed-text constants. agent is recorded only for ReasonChildAgentDisabled.
+// written reports whether a record reached the ledger: false when the
+// refusal was dropped past the per-run bound (and err is nil).
 //
 // It is bounded per run like AppendReportRefused: after MaxChildRefusalsPerRun
 // records, one record says refusals are being suppressed and later ones are
 // dropped without a write. Dropping is not an error. The bound survives a
 // reopen (OpenWitnessExisting rebuilds the count).
-func (w *WitnessLog) AppendChildRefused(role, workflow, reason, installHash, agent string) error {
+func (w *WitnessLog) AppendChildRefused(role, workflow, reason, installHash, agent string) (written bool, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.childRefused >= MaxChildRefusalsPerRun {
 		w.childSuppressed++
 		if w.childRefused == MaxChildRefusalsPerRun {
 			w.childRefused++
-			return w.append(WitnessEvent{
-				Kind: KindChildRefused, Reason: ReasonChildRefusalsSuppressed,
+			err := w.append(WitnessEvent{
+				Kind: KindChildRefused, Point: w.point, Reason: ReasonChildRefusalsSuppressed,
 				InstallHash: installHash, Suppressed: w.childSuppressed,
 			})
+			return err == nil, err
 		}
-		return nil
+		return false, nil
 	}
 	w.childRefused++
 	e := WitnessEvent{
-		Kind: KindChildRefused, AskedRole: origin.Clean(role), AskedWorkflow: origin.Clean(workflow),
+		Kind: KindChildRefused, Point: w.point, AskedRole: origin.Clean(role), AskedWorkflow: origin.Clean(workflow),
 		Reason: reason, InstallHash: installHash,
 	}
 	if reason == ReasonChildAgentDisabled {
 		e.Agent = origin.Clean(agent)
 	}
-	return w.append(e)
+	err = w.append(e)
+	return err == nil, err
 }
 
 // SuppressedChildRefusals is how many child_refused records were withheld.
@@ -412,7 +416,7 @@ func firstWitnessRecord(path string) (WitnessEvent, bool) {
 	}
 	defer func() { _ = f.Close() }()
 	line, err := bufio.NewReaderSize(f, 64<<10).ReadSlice('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && len(line) > 0) {
+	if err != nil && (!errors.Is(err, io.EOF) || len(line) == 0) {
 		return WitnessEvent{}, false
 	}
 	var e WitnessEvent

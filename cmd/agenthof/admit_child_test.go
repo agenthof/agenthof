@@ -358,14 +358,29 @@ func TestAdmitChildAgentDisabledInTheCurrentInstallIsRecordedWithThatInstall(t *
 	}
 }
 
-func TestAdmitChildDisabledAtRootTimeButEnabledNowIsAdmitted(t *testing.T) {
+// A tree runs under the snapshot its root was admitted under: an agent that
+// snapshot disabled stays refused for the whole tree, even once re-enabled in
+// the current install.
+func TestAdmitChildDisabledAtRootTimeIsRefusedEvenIfReEnabledNow(t *testing.T) {
 	e := childEnv(t)
 	disableKid(t, e, "disable")
 	root := e.root(t)
 	disableKid(t, e, "enable")
 	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
-	if !got.OK || got.InstallHash != e.hash(t) || got.InstallHash == root.ConfigHash {
-		t.Fatalf("the root snapshot's enabled-state must not decide: %+v", got)
+	last := e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildAgentDisabled, http.StatusUnprocessableEntity)
+	if last.Agent != "kid" || last.InstallHash != root.ConfigHash {
+		t.Fatalf("child_refused %+v, want agent kid under the root snapshot %s", last, root.ConfigHash)
+	}
+	if e.witnessCount(t) != 1 {
+		t.Fatal("a child witness was written for an agent the root snapshot disabled")
+	}
+}
+
+func TestAdmitChildEnabledAtRootAndNowIsAdmitted(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	if got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")); !got.OK {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -691,13 +706,46 @@ func TestAdmitChildPointReEnrolledUnderAnotherClassCannotContinueTheTree(t *test
 	}
 }
 
+// A user-operated point revoked and re-enrolled bound to a different invoker
+// is not the enrollment that admitted the tree: the witnessed invoker no
+// longer satisfies the one-invoker rule.
+func TestAdmitChildUserPointReEnrolledForAnotherInvokerCannotContinueTheTree(t *testing.T) {
+	e := childEnv(t)
+	req := e.req(t)
+	req.Point.Subject = "client-user"
+	req.Role, req.Workflow = "lead-role", "lead-wf"
+	root := e.h.AdmitRoot(req)
+	if !root.OK {
+		t.Fatalf("root: %+v", root)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-user"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "enroll", "--name", "p-user", "--issuer", admitIssuer, "--subject", "client-user",
+		"--class", "user-operated", "--invoker-issuer", admitIssuer, "--invoker-subject", "someone-else"); code != 0 {
+		t.Fatalf("re-enroll: %s", stderr)
+	}
+	creq := childOf(root.RunID, "kid", "kid-wf")
+	creq.Point = identity.Workload{Issuer: admitIssuer, Subject: "client-user"}
+	got := e.h.AdmitChild(creq)
+	wantChildAuthRefused(t, got, http.StatusForbidden)
+	if len(e.witness(t, "p-user", root.RunID)) != 1 || e.witnessCount(t) != 1 {
+		t.Fatal("the refused request wrote to the old tree")
+	}
+}
+
 func TestAdmitChildRefusalsAreBoundedOnTheParent(t *testing.T) {
 	e := childEnv(t)
 	root := e.root(t)
-	for range points.MaxChildRefusalsPerRun + 10 {
+	for i := range points.MaxChildRefusalsPerRun + 10 {
 		got := e.h.AdmitChild(childOf(root.RunID, "solo-role", "solo-wf"))
 		if !got.Refused || got.Reason != points.ReasonChildNotAllowed {
 			t.Fatalf("refusal: %+v", got)
+		}
+		// Only the bounded records and the one suppression record are written;
+		// a dropped refusal must not claim to be on the parent.
+		if want := i <= points.MaxChildRefusalsPerRun; got.RecordedOnParent != want {
+			t.Fatalf("refusal %d: RecordedOnParent=%v, want %v", i, got.RecordedOnParent, want)
 		}
 	}
 	evs := e.witness(t, "p-org", root.RunID)

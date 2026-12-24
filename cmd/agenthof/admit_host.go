@@ -300,6 +300,14 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 	}
 	parent := adm.Binding
 	invoker := parent.Invoker // from the witnessed admission, never the request
+	// The one-invoker rule is applied again, to the WITNESSED invoker: a user
+	// point revoked and re-enrolled under another bound invoker, in the same
+	// class, does not continue the old tree.
+	// NOTE: revoke+re-enroll under the same identity within the child window is
+	// not yet detected (needs an enrollment-epoch binding) — deferred.
+	if classVerdict(pt, invoker) != classOK {
+		return childAuthRefused(http.StatusForbidden, "execution point enrollment changed since the run was admitted")
+	}
 
 	// One exclusive section per point covers everything from the tree count to
 	// the witness write, so two concurrent admissions cannot both see a free
@@ -318,7 +326,8 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 
 	// appendRefusal records the refusal on the parent through pw and closes it.
 	appendRefusal := func(pw *points.WitnessLog, status int, reason, installHash, agent string) serve.AdmitChildResult {
-		if err := pw.AppendChildRefused(req.ChildRole, req.ChildWorkflow, reason, installHash, agent); err != nil {
+		written, err := pw.AppendChildRefused(req.ChildRole, req.ChildWorkflow, reason, installHash, agent)
+		if err != nil {
 			_ = pw.Close()
 			h.host.logger.Error("child refusal could not be recorded", "parent", req.ParentRunID, "err", err)
 			return childAuthRefused(http.StatusInternalServerError, "child refusal could not be recorded")
@@ -326,7 +335,7 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 		if err := pw.Close(); err != nil {
 			h.host.logger.Warn("parent witness close failed; the refusal is durable", "parent", req.ParentRunID, "err", err)
 		}
-		return serve.AdmitChildResult{Refused: true, Status: status, Reason: reason, RecordedOnParent: true}
+		return serve.AdmitChildResult{Refused: true, Status: status, Reason: reason, RecordedOnParent: written}
 	}
 	openParent := func() (*points.WitnessLog, *serve.AdmitChildResult) {
 		pw, err := points.OpenWitnessExisting(root, pt.Name, req.ParentRunID)
@@ -399,14 +408,23 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 		return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildSnapshotGone, currentHash, "")
 	}
 
-	// Structure gate. AdmitKind ends with the disabled check against the ROOT
-	// snapshot's enabled-state, which is stale by design here: that refusal
-	// kind means authorization passed, and the live check below decides. Its
-	// reason text names the request, so no AdmitKind reason is recorded.
-	// RefuseSpawnOnlyRoot is a root-only guard and does not apply: a child may
-	// legitimately be a spawn-only agent.
-	if _, kind, ok := engine.AdmitKind(rootReg, req.ChildRole, req.ChildWorkflow, invoker); !ok && kind != engine.RefuseConfigState {
-		return recordRefusal(http.StatusForbidden, points.ReasonChildNotAllowed, currentHash, "")
+	// Structure gate against the ROOT snapshot. A refusal that is not a
+	// configuration-state one is a structure refusal. A configuration-state
+	// refusal is an agent the ROOT snapshot disabled: the tree runs under that
+	// snapshot's enabled-state as well as the current install's, so a later
+	// re-enable admits nothing the root's snapshot refuses. Its reason text
+	// names the request, so no AdmitKind reason is recorded. RefuseSpawnOnlyRoot
+	// is a root-only guard and does not apply: a child may legitimately be a
+	// spawn-only agent.
+	if _, kind, ok := engine.AdmitKind(rootReg, req.ChildRole, req.ChildWorkflow, invoker); !ok {
+		if kind != engine.RefuseConfigState {
+			return recordRefusal(http.StatusForbidden, points.ReasonChildNotAllowed, currentHash, "")
+		}
+		agent := ""
+		if dis := rootReg.WorkflowDisabledAgents(req.ChildWorkflow); len(dis) > 0 {
+			agent = dis[0]
+		}
+		return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildAgentDisabled, rootHash, agent)
 	}
 	// The pre-run gate every spawned child passes in process: an on-behalf-of
 	// workflow needs the invoker's verified token, which an asserted invoker
@@ -438,7 +456,7 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 		return recordRefusal(http.StatusForbidden, points.ReasonChildTotalSpawns, currentHash, "")
 	}
 
-	// Enabled-state, live: every agent a step of the child's workflow names (by
+	// Enabled-state, live (the root snapshot's was checked above): every agent a step of the child's workflow names (by
 	// the root snapshot's step list) must be present and enabled now.
 	wf, ok := rootReg.Workflow(req.ChildWorkflow)
 	if !ok { // AdmitKind passed, so unreachable; refuse rather than skip the check

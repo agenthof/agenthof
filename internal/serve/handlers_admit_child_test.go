@@ -89,6 +89,7 @@ func TestAdmitChildBadShapeIs400AndHostNotCalled(t *testing.T) {
 		"no role":          apiclient.AdmitChildRequest{ParentRunID: "r-ab", Workflow: "kid-wf"},
 		"control in wf":    apiclient.AdmitChildRequest{ParentRunID: "r-ab", Role: "kid", Workflow: "a\x1bb"},
 		"not json":         "{",
+		"overlong parent":  apiclient.AdmitChildRequest{ParentRunID: "r-" + strings.Repeat("a", 200), Role: "kid", Workflow: "kid-wf"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newAdmitFixture(t, "aud", nil)

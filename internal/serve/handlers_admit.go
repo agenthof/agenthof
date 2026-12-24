@@ -123,6 +123,10 @@ func (s *Server) authPointOrAnswer(w http.ResponseWriter, r *http.Request) (iden
 	return identity.Workload{}, false
 }
 
+// maxRunIDLen bounds a parent run id before it is logged: the id pattern alone
+// has no upper bound.
+const maxRunIDLen = 128
+
 // admitChild is POST /v1/admit/child, authenticated by the point's own token
 // alone: the invoker is the one the parent run was admitted for, so the
 // request names none. Order: the drain gate, the point's token, the shape of
@@ -151,7 +155,7 @@ func (s *Server) admitChild(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "malformed request body", http.StatusBadRequest)
 		return
 	}
-	if !runIDPattern.MatchString(req.ParentRunID) || !validName(req.Role) || !validName(req.Workflow) {
+	if len(req.ParentRunID) > maxRunIDLen || !runIDPattern.MatchString(req.ParentRunID) || !validName(req.Role) || !validName(req.Workflow) {
 		http.Error(w, "parent_run_id must be a run id, and role and workflow non-empty printable names", http.StatusBadRequest)
 		return
 	}
