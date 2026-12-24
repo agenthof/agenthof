@@ -101,7 +101,7 @@ func Render(events []engine.Event, head ledger.Head, verr error, comp completene
 		case "workflow_finished":
 			fmt.Fprintf(&sb, "  %s  workflow finished: %s\n", t, e.Status)
 		case "run_refused":
-			fmt.Fprintf(&sb, "  %s  run refused — %s\n", t, e.Reason)
+			fmt.Fprintf(&sb, "  %s  run refused — %s%s\n", t, e.Reason, pointSuffix(e))
 		case "exec":
 			cmd := strings.Join(e.Command, " ")
 			switch {
@@ -226,7 +226,7 @@ func refusalHeadline(events []engine.Event) string {
 func refusalDesc(e engine.Event) (string, bool) {
 	switch e.Type {
 	case "run_refused":
-		return "run refused — " + e.Reason, true
+		return "run refused — " + e.Reason + pointSuffix(e), true
 	case "exec":
 		if e.Status == "refused" {
 			return fmt.Sprintf("exec %s refused — %s", strings.Join(e.Command, " "), e.Reason), true
@@ -253,6 +253,15 @@ func refusalDesc(e engine.Event) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// pointSuffix names the execution point a run_refused was recorded for, or
+// nothing when the event carries none. %q: the value is ledger data.
+func pointSuffix(e engine.Event) string {
+	if e.Point == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (execution point %q)", e.Point)
 }
 
 // runtimeAttested renders a trusted runtime's attestation on a tool_call or

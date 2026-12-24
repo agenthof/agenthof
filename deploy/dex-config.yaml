@@ -29,6 +29,13 @@ staticClients:
       - http://localhost:8000/callback
     name: Agenthof
     public: true
+  # A second client whose id is the audience an execution point's token is
+  # minted for, so a person's token for "agenthof" never verifies as a point.
+  - id: agenthof-point
+    redirectURIs:
+      - http://localhost:8000/callback
+    name: Agenthof execution point
+    public: true
 
 enablePasswordDB: true
 staticPasswords:

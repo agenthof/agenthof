@@ -50,6 +50,7 @@ func RecordRefused(opts Options, inv identity.Invoker, role, workflow, reason st
 		Type:    "run_refused",
 		Reason:  reason,
 		Origin:  opts.Origin.Sanitized(),
+		Point:   opts.Point,
 		Binding: bind,
 	}
 	if err := log.Append(e); err != nil {

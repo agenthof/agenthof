@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/agenthof/agenthof/internal/identity"
@@ -103,5 +105,30 @@ func TestRootEventSerializesWithoutLinkageKeys(t *testing.T) {
 		if bytes.Contains(data, []byte(`"`+key+`"`)) {
 			t.Fatalf("root event carries %q: %s", key, data)
 		}
+	}
+}
+
+func TestRecordRefusedStampsThePointOnlyWhenGiven(t *testing.T) {
+	dir := t.TempDir()
+	inv := identity.Static("dev@x")
+	withPoint, err := RecordRefused(Options{LogDir: dir, Point: "edge-1"}, inv, "fin", "simple", "nope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	without, err := RecordRefused(Options{LogDir: dir}, inv, "fin", "simple", "nope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _, err := ReadLog(dir, withPoint)
+	if err != nil || len(ev) != 1 || ev[0].Type != "run_refused" || ev[0].Point != "edge-1" {
+		t.Fatalf("with point: %+v %v", ev, err)
+	}
+	ev, _, err = ReadLog(dir, without)
+	if err != nil || len(ev) != 1 || ev[0].Point != "" {
+		t.Fatalf("without point: %+v %v", ev, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, without+".jsonl"))
+	if err != nil || strings.Contains(string(raw), `"point"`) {
+		t.Fatalf("an absent point must write no key: %s %v", raw, err)
 	}
 }

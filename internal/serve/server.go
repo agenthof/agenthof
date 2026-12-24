@@ -31,6 +31,13 @@ type Authenticator interface {
 	Authenticate(ctx context.Context, rawToken string) (identity.Invoker, error)
 }
 
+// PointAuthenticator verifies an execution point's own token — a machine
+// identity with no email — against a required audience.
+// identity.CachedOIDC is the production implementation.
+type PointAuthenticator interface {
+	VerifyWorkload(ctx context.Context, raw, audience string) (identity.Workload, error)
+}
+
 // RunHost is what serve needs from the process hosting it. Prepare
 // resolves the configuration for one run — the INSTALLED snapshot beside
 // the control ledger, loaded in full and validated — exactly as `agenthof
@@ -47,6 +54,54 @@ type RunHost interface {
 	Prepare(inv identity.Invoker, subjectToken string) (Prepared, error)
 }
 
+// AdmitHost is the control plane's admission authority: it decides whether an
+// enrolled execution point may start a root run, and on admission opens the
+// run's witness ledger.
+type AdmitHost interface {
+	AdmitRoot(req AdmitRootRequest) AdmitRootResult
+}
+
+// AdmitRootRequest is one admission request, already authenticated: Invoker
+// is the verified human, Point the verified client identity of the execution
+// point, and StatedConfigHash the configuration hash the point says it holds.
+type AdmitRootRequest struct {
+	Invoker          identity.Invoker
+	Point            identity.Workload
+	Role, Workflow   string
+	StatedConfigHash string
+	Origin           *engine.Origin
+	SubjectToken     string
+}
+
+// AdmitRootResult is a tagged outcome, read in order: OK, then AuthRefused,
+// then Refused.
+type AdmitRootResult struct {
+	// OK: admitted; the run's witness record is durable and closed.
+	// ConfigHash is the host's vouched hash, never the one the request stated.
+	OK         bool
+	RunID      string
+	ConfigHash string
+	PointName  string
+	Binding    engine.Binding
+	ExpiresAt  time.Time
+
+	// Status is the HTTP status of either refusal below.
+	Status int
+
+	// AuthRefused: the caller is not an admissible point (unknown, revoked,
+	// an invoker that is itself a point, an adopted host) or the host could
+	// not decide. Logged by the caller, never ledgered.
+	AuthRefused bool
+	LogReason   string
+
+	// Refused: a policy refusal, recorded as a run_refused naming the point
+	// under RecordedRunID.
+	Refused       bool
+	Reason        string
+	Kind          engine.RefusalKind
+	RecordedRunID string
+}
+
 // Prepared is one run's resolved config and dependencies.
 type Prepared interface {
 	// Admit is the pre-run gate: the host's own checks (an on-behalf-of
@@ -55,6 +110,9 @@ type Prepared interface {
 	// from the decision that produced the reason: RefuseConfigState (a
 	// disabled agent) answers 422, anything else 403.
 	Admit(role, workflow string, inv identity.Invoker) (reason string, kind engine.RefusalKind, ok bool)
+	// ConfigHash is the vouched hash of the installed snapshot this Prepared
+	// resolved: the same snapshot Admit runs against.
+	ConfigHash() string
 	// AdmitAsk is the ask-only gate that runs after Admit succeeds for the
 	// ask door: checks that apply to the orchestrator an ask executes but not
 	// to a plain run of the ask workflow.
@@ -203,7 +261,17 @@ var ErrConfigBusy = errors.New("installed configuration is busy; retry")
 // there is no unbounded default.
 type Config struct {
 	Auth Authenticator
-	Host RunHost
+	// PointAuth verifies an execution point's token on an admission
+	// request. Unset (or with PointAudience empty) the point/admission leg
+	// is unavailable and refuses by construction.
+	PointAuth PointAuthenticator
+	// PointAudience is the audience a point token must carry. Unset (or with
+	// PointAuth nil) the point/admission leg is unavailable.
+	PointAudience string
+	// Admit decides an execution point's admission request. Unset, the
+	// admission leg is unavailable.
+	Admit AdmitHost
+	Host  RunHost
 	// Config applies configurations; required, like Host.
 	Config     ConfigHost
 	LogDir     string
@@ -380,6 +448,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/config/revoke", s.authed(s.grantConfig("revoke")))
 	s.mux.HandleFunc("GET /v1/config", s.authed(s.getConfig))
 	s.mux.HandleFunc("GET /v1/config/hash", s.authed(s.getConfigHash))
+	if s.cfg.Admit != nil {
+		s.mux.HandleFunc("POST /v1/admit", s.authed(s.admitRoot))
+	}
 }
 
 // Handler is the server's HTTP handler.

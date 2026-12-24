@@ -67,6 +67,8 @@ func (h *fakeHost) Prepare(_ identity.Invoker, _ string) (Prepared, error) {
 	return h, nil
 }
 
+func (h *fakeHost) ConfigHash() string { return "" }
+
 func (h *fakeHost) AdmitAsk(identity.Invoker) (string, engine.RefusalKind, bool) {
 	if h.askAdmitReason != "" {
 		return h.askAdmitReason, h.askAdmitKind, false

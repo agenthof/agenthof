@@ -149,6 +149,11 @@ func cmdServe(ctx context.Context, args []string, out, stderr io.Writer) int {
 	auth := identity.NewCachedOIDC(context.Background(), identity.OIDC{IssuerURL: issuer, ClientID: clientID,
 		Audience: os.Getenv("AGENTHOF_OIDC_AUDIENCE"), HTTP: &http.Client{Timeout: 30 * time.Second}})
 
+	if msg, conflict := pointAudienceConflict(os.Getenv("AGENTHOF_POINT_AUDIENCE"), clientID, os.Getenv("AGENTHOF_OIDC_AUDIENCE")); conflict {
+		_, _ = fmt.Fprintln(out, msg)
+		return 1
+	}
+
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "serve: %v\n", err)
@@ -158,7 +163,10 @@ func cmdServe(ctx context.Context, args []string, out, stderr io.Writer) int {
 	cfgHost := &configHost{controlLog: *controlLog, allowBootstrap: *allowAPIBootstrap, logger: logger}
 	srv, err := serve.New(serve.Config{
 		Auth: auth, Host: host, Config: cfgHost, LogDir: *logDir, ArtifactDir: *artifactDir, ControlLog: *controlLog,
-		Investigate:       investigateOptions(*controlLog, ""),
+		Investigate: investigateOptions(*controlLog, ""),
+		// PointAudience is DISTINCT from AGENTHOF_OIDC_AUDIENCE on purpose: a
+		// person's invoker token must never verify as an execution point.
+		PointAuth: auth, PointAudience: os.Getenv("AGENTHOF_POINT_AUDIENCE"), Admit: &admitHost{host: host},
 		MaxConcurrentRuns: *maxRuns, ServerHost: ln.Addr().String(), Logger: logger,
 	})
 	if err != nil {
@@ -295,6 +303,10 @@ func (p preparedRun) Admit(role, workflow string, inv identity.Invoker) (string,
 	}
 	return "", engine.RefuseAuthorization, true
 }
+
+// ConfigHash is the vouched hash of the snapshot this run resolved, the one
+// Admit runs against.
+func (p preparedRun) ConfigHash() string { return p.deps.configHash }
 
 // AdmitAsk is the ask-only synchronous gate that follows Admit: the
 // orchestrator executes, and it is resolved by name rather than named by a
