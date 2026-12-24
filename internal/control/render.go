@@ -437,7 +437,8 @@ func pointLabel(rec record) string {
 	}
 	name := origin.Clean(rec.Point.Name)
 	if rec.Outcome == "success" {
-		return "execution point " + name + " " + verb
+		return "execution point " + name + " " + verb + " (declared " + origin.Clean(rec.Point.Class) +
+			"; client " + origin.Clean(rec.Point.Issuer) + " " + origin.Clean(rec.Point.Subject) + ")"
 	}
 	return "execution point " + name + " " + noun + " " + rec.Outcome
 }

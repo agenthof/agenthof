@@ -16,7 +16,7 @@ import (
 // pointAppend records the success event; a variable so a test can fail it.
 var pointAppend = control.Append
 
-const pointUsage = "point: usage: agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] | agenthof point revoke --name <name>  [--config <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]"
+const pointUsage = "point: usage: agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] | agenthof point revoke --name <name>  [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]"
 
 // cmdPoint is `point enroll` and `point revoke`: authorize the invoker against
 // the installed roles and record the enrollment or revocation of one
@@ -37,9 +37,6 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 	class := fs.String("class", "", "org-operated or user-operated (enroll)")
 	invIssuer := fs.String("invoker-issuer", "", "issuer of the single invoker of a user-operated point")
 	invSubject := fs.String("invoker-subject", "", "subject of the single invoker of a user-operated point")
-	// --config is accepted so the flag set matches the other control commands;
-	// a point enrollment reads and writes no configuration file.
-	_ = fs.String("config", "./config", "configuration directory (unused: a point enrollment installs nothing)")
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the installed configuration is read from installed/ beside it")
 	as := fs.String("as", "", "invoker identity (defaults to the OS user); ignored when --token is given")
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
@@ -60,9 +57,6 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "point revoke: names the point by --name only")
 		return 2
 	}
-	// Everything entering the ledger is cleaned and capped first.
-	pname := origin.Clean(*name)
-
 	inv, assertedAs, refused, usageErr, verifyErr := resolveInvoker(*as, *groups, *token)
 	if usageErr {
 		_, _ = fmt.Fprintf(stderr, "point %s: AGENTHOF_OIDC_ISSUER must be set in the environment to authenticate --token\n", verb)
@@ -172,16 +166,26 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 		return refuse(control.NotAuthorized(op))
 	}
 
+	// An identity field is recorded exactly as given or not at all: a value
+	// that cleaning would alter (control characters, over-long) is refused,
+	// never silently rewritten into a different identity. The recorded reason
+	// is fixed so it cannot echo the value.
+	for _, v := range []string{*name, *issuer, *subject, *invIssuer, *invSubject} {
+		if origin.Clean(v) != v {
+			return refuse(&control.Reason{Code: control.CodeValidationFailed, Message: "an identity field contains control characters or is too long"})
+		}
+	}
+
 	var payload control.EnrollPoint
 	switch verb {
 	case "enroll":
 		payload = control.EnrollPoint{
-			Name:           pname,
-			Issuer:         origin.Clean(*issuer),
-			Subject:        origin.Clean(*subject),
+			Name:           *name,
+			Issuer:         *issuer,
+			Subject:        *subject,
 			Class:          *class,
-			InvokerIssuer:  origin.Clean(*invIssuer),
-			InvokerSubject: origin.Clean(*invSubject),
+			InvokerIssuer:  *invIssuer,
+			InvokerSubject: *invSubject,
 		}
 		if err := control.ValidateEnrollPoint(&payload, op); err != nil {
 			return refuse(&control.Reason{Code: control.CodeValidationFailed, Message: roots.recordedReason(err)})
@@ -197,7 +201,7 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 	case "revoke":
 		found := false
 		for _, p := range points {
-			if p.Name == pname {
+			if p.Name == *name {
 				// A revoke names the point and carries no invoker.
 				payload = control.EnrollPoint{Name: p.Name, Issuer: p.Issuer, Subject: p.Subject, Class: p.Class}
 				found = true
@@ -205,7 +209,7 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if !found {
-			return refuse(&control.Reason{Code: control.CodeAgentNotFound, Message: "no execution point of that name is enrolled"})
+			return refuse(&control.Reason{Code: control.CodePointNotFound, Message: "no execution point of that name is enrolled"})
 		}
 		if err := control.ValidateEnrollPoint(&payload, op); err != nil {
 			return refuse(&control.Reason{Code: control.CodeValidationFailed, Message: roots.recordedReason(err)})
@@ -216,7 +220,7 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	if verb == "enroll" {
-		_, _ = fmt.Fprintf(stdout, "enrolled execution point %q (%s)\n", payload.Name, payload.Class)
+		_, _ = fmt.Fprintf(stdout, "enrolled execution point %q (declared %s)\n", payload.Name, payload.Class)
 	} else {
 		_, _ = fmt.Fprintf(stdout, "revoked execution point %q\n", payload.Name)
 	}

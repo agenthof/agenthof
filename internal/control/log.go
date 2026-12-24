@@ -945,9 +945,8 @@ func GenesisLogID(records []ledger.Record) (string, error) {
 	return genesis.LogID, nil
 }
 
-// Caps on a point-enroll or point-revoke record's payload: the name is
-// bounded to the length an enrolled agent name is, the identity strings to
-// the same bound as other record identity fields.
+// Caps on a point-enroll or point-revoke record's payload: the name is at
+// most MaxPointName bytes, each identity string at most MaxPointFieldLen bytes.
 const (
 	MaxPointName     = 64
 	MaxPointFieldLen = 256
@@ -979,7 +978,7 @@ func ValidateEnrollPoint(p *EnrollPoint, action string) error {
 		return errors.New("a point must name its issuer and subject")
 	}
 	if p.Class != "org-operated" && p.Class != "user-operated" {
-		return fmt.Errorf("point class %q is not org-operated or user-operated", p.Class)
+		return errors.New("point class is not org-operated or user-operated")
 	}
 	invokers := 0
 	if p.InvokerIssuer != "" {

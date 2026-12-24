@@ -118,6 +118,9 @@ func TestPointRenderLabels(t *testing.T) {
 	if !strings.Contains(enrolled, "execution point ci-runner enrolled") {
 		t.Fatalf("enroll label: %s", enrolled)
 	}
+	if !strings.Contains(enrolled, "(declared org-operated; client https://idp.example.com svc-1)") {
+		t.Fatalf("enroll label lacks the declared class and client: %s", enrolled)
+	}
 	if !strings.Contains(revoked, "execution point ci-runner revoked") {
 		t.Fatalf("revoke label: %s", revoked)
 	}

@@ -1042,6 +1042,8 @@ configuration](../control-plane-lifecycle.md#the-life-of-an-adopted-configuratio
 | `agenthof audit seal [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>] [--if-larger-than <size>] [--sink-timeout <dur>]` | `--control-log`, `--as`, `--groups`, `--token`, `--if-larger-than`, `--sink-timeout` |
 | `agenthof enroll <card file\|https URL> --name <name> --role <role> [--accept sha256:<hex>] [--config <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--name`, `--role`, `--accept`, `--config`, `--control-log`, `--as`, `--groups`, `--token` |
 | `agenthof enroll mcp <name> (--command <abs argv> \| --from-paste) --socket <abs path> --token-env <NAME> --tools <a,b> [--env <N,..>] [--egress <h,..>] [--grant <agent>] [--accept sha256:<hex>] [--config <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--command`, `--from-paste`, `--socket`, `--token-env`, `--tools`, `--env`, `--egress`, `--grant`, `--accept`, `--config`, `--control-log`, `--as`, `--groups`, `--token` |
+| `agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated\|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--name`, `--issuer`, `--subject`, `--class`, `--invoker-issuer`, `--invoker-subject`, `--control-log`, `--as`, `--groups`, `--token` |
+| `agenthof point revoke --name <name> [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--name`, `--control-log`, `--as`, `--groups`, `--token` |
 | `agenthof gateway provision [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>] [--admin-base <url>]` | `--control-log`, `--as`, `--groups`, `--token`, `--admin-base` |
 | `agenthof runs prune --older-than <duration> [--log-dir <dir>] [--artifact-dir <dir>] [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]` | `--older-than`, `--log-dir`, `--artifact-dir`, `--control-log`, `--as`, `--groups`, `--token` |
 | `agenthof investigate [--since <dur\|ts>] [--until <dur\|ts>] [--invoker <id>] [--agent <name>] [--outcome <value>] [--run <run-id>] [--config-hash <sha256:…>] [--json] [--log-dir <dir>] [--control-log <path>] [--anchor-key <path>]` | `--since`, `--until`, `--invoker`, `--agent`, `--outcome`, `--run`, `--config-hash`, `--json`, `--log-dir`, `--control-log`, `--anchor-key` |
@@ -1588,6 +1590,39 @@ write of a sealed segment's protected copy, the read-back of its lock. The
 default is `2m` for `audit seal` and `audit restore control` and `60s` for
 `audit verify control`; a value outside Go's duration grammar is a usage error
 (exit 2). It has no effect on a root whose posture names no sink.
+
+### `point enroll` / `point revoke`
+
+`agenthof point enroll` records an execution point — a client identity that
+may later be asked to run — in the control ledger; `agenthof point revoke`
+records that it no longer is one. The invoker needs the `point-enroll` or
+`point-revoke` control grant in the installed roles.
+
+| Flag | Meaning |
+|---|---|
+| `--name` | The point's name: 1 to 64 bytes of letters, digits, `.`, `_` or `-`, starting with a letter or digit. Both verbs. |
+| `--issuer`, `--subject` | The OIDC issuer and subject of the point's client identity. Required by `enroll`; each at most 256 bytes. |
+| `--class` | `org-operated` or `user-operated`. Required by `enroll`. The class is a declaration: nothing verifies it. |
+| `--invoker-issuer`, `--invoker-subject` | The one invoker of a `user-operated` point; both required for that class and refused for `org-operated`. |
+| `--control-log`, `--as`, `--groups`, `--token` | As for the other control commands. |
+
+A name or identity field is recorded exactly as given. A value containing
+control characters, or longer than 200 characters, is refused rather than
+altered. A name or client identity that is already enrolled is refused until
+the point is revoked. `point revoke` names the point by `--name` alone.
+
+Exit codes: `0` recorded; `1` refused or errored (a `refused` or `error`
+event is recorded where the ledger is writable); `2` usage error.
+
+A refusal records one of these reason codes: `not_authorized` (no role grants
+the operation to the invoker), `validation_failed` (a bad name, class or
+identity field, a missing or surplus invoker, or a duplicate), or
+`point_not_found` (`revoke` of a point that is not currently enrolled). The
+reasons are fixed text and never echo the offending value.
+
+`audit control` shows each success with its class marked declared and the
+client identity it names. An enrollment records standing state in the control
+ledger; no run is admitted against it yet.
 
 ### Exit codes
 

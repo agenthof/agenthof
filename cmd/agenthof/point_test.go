@@ -24,7 +24,7 @@ func pointEnv(t *testing.T) string {
 	writeTree(t, cfgDir, map[string]string{
 		"agents/orch.yaml":    "name: orch\nendpoint: http://localhost:9\n",
 		"workflows/main.yaml": "name: main\nsteps:\n  - {name: s, agent: orch}\n",
-		"roles/admin.yaml":    "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, point-enroll, point-revoke]\n",
+		"roles/admin.yaml":    "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, point-enroll, point-revoke, seal]\n",
 		"roles/viewer.yaml":   "name: viewer\nworkflows: [main]\nallowed_groups: [viewers]\ncontrol: [apply]\n",
 		"roles/enroller.yaml": "name: enroller\nworkflows: [main]\nallowed_groups: [enrollers]\ncontrol: [apply, point-enroll]\n",
 		"roles/revoker.yaml":  "name: revoker\nworkflows: [main]\nallowed_groups: [revokers]\ncontrol: [apply, point-revoke]\n",
@@ -69,9 +69,12 @@ func enrollArgs(name, sub string, extra ...string) []string {
 
 func TestPointEnrollOrgOperatedRecordsSuccess(t *testing.T) {
 	ctl := pointEnv(t)
-	code, _, stderr := runPoint(ctl, "ops", enrollArgs("p1", "s1")...)
+	code, stdout, stderr := runPoint(ctl, "ops", enrollArgs("p1", "s1")...)
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, `enrolled execution point "p1" (declared org-operated)`) {
+		t.Fatalf("stdout = %q", stdout)
 	}
 	e := lastControlEvent(t, ctl)
 	if e.Action != "point-enroll" || e.Outcome != "success" || e.Point == nil || e.Point.Name != "p1" || e.Point.Class != "org-operated" || e.Point.Subject != "s1" {
@@ -158,7 +161,7 @@ func TestPointRevokeUnknownIsRecordedRefusal(t *testing.T) {
 		t.Fatalf("code=%d", code)
 	}
 	e := lastControlEvent(t, ctl)
-	if e.Action != "point-revoke" || e.Outcome != "refused" || e.Point != nil || e.Reason == nil {
+	if e.Action != "point-revoke" || e.Outcome != "refused" || e.Point != nil || e.Reason == nil || e.Reason.Code != "point_not_found" {
 		t.Fatalf("recorded %+v", e)
 	}
 }
@@ -187,19 +190,37 @@ func TestPointEnrollRefusesDuplicates(t *testing.T) {
 	}
 }
 
-func TestPointEnrollCleansAndCapsFields(t *testing.T) {
+func TestPointEnrollRefusesNonCanonicalIdentityFields(t *testing.T) {
 	ctl := pointEnv(t)
-	long := strings.Repeat("x", 500)
-	code, _, stderr := runPoint(ctl, "ops", enrollArgs("p\x001", "s\x1b[31m"+long)...)
-	if code != 0 {
-		t.Fatalf("code=%d stderr=%s", code, stderr)
+	cases := map[string][]string{
+		"control char in name":         enrollArgs("p\x001", "s1"),
+		"control char in subject":      enrollArgs("p1", "s\x1b[31m1"),
+		"over 200 runes":               enrollArgs("p1", strings.Repeat("x", 250)),
+		"over 256 bytes":               enrollArgs("p1", strings.Repeat("x", 500)),
+		"control char in invoker iss":  append(enrollArgs("p1", "s1"), "--invoker-issuer", "i\x00x", "--invoker-subject", "u"),
+		"control char in issuer":       {"enroll", "--name", "p1", "--issuer", "https://idp\x07.example.test", "--subject", "s1", "--class", "org-operated"},
+		"control char in invoker subj": append(enrollArgs("p1", "s1"), "--invoker-issuer", "https://idp.example.test", "--invoker-subject", "u\x1b"),
 	}
-	got := enrolledNow(t, ctl)
-	if len(got) != 1 || got[0].Name != "p1" {
+	for name, args := range cases {
+		before := ledgerLen(t, ctl)
+		code, _, stderr := runPoint(ctl, "ops", args...)
+		if code != 1 {
+			t.Fatalf("%s: code=%d stderr=%s", name, code, stderr)
+		}
+		e := lastControlEvent(t, ctl)
+		if e.Outcome != "refused" || e.Point != nil || e.Reason == nil || e.Reason.Code != control.CodeValidationFailed || ledgerLen(t, ctl) != before+1 {
+			t.Fatalf("%s: recorded %+v", name, e)
+		}
+		if len(enrolledNow(t, ctl)) != 0 {
+			t.Fatalf("%s: a non-canonical field enrolled a point", name)
+		}
+	}
+	// A clean legal value still enrolls, unchanged.
+	if code, _, stderr := runPoint(ctl, "ops", enrollArgs("p1", "s1")...); code != 0 {
+		t.Fatalf("clean enroll: code=%d stderr=%s", code, stderr)
+	}
+	if got := enrolledNow(t, ctl); len(got) != 1 || got[0].Name != "p1" || got[0].Subject != "s1" {
 		t.Fatalf("enrolled = %+v", got)
-	}
-	if strings.ContainsAny(got[0].Subject, "\x1b\x00") || len(got[0].Subject) > control.MaxPointFieldLen {
-		t.Fatalf("subject not cleaned and capped: %q", got[0].Subject)
 	}
 }
 
@@ -212,6 +233,9 @@ func TestPointEnrollBadInputRecordsRefusalWithoutPayload(t *testing.T) {
 	e := lastControlEvent(t, ctl)
 	if e.Outcome != "refused" || e.Point != nil || e.Reason == nil {
 		t.Fatalf("recorded %+v", e)
+	}
+	if e.Reason.Message != "point class is not org-operated or user-operated" {
+		t.Fatalf("reason = %q", e.Reason.Message)
 	}
 	if strings.Contains(e.Reason.Message, ctl) || strings.Contains(e.Reason.Message, filepath.Dir(ctl)) {
 		t.Fatalf("reason leaks a host path: %q", e.Reason.Message)
@@ -391,5 +415,42 @@ func TestPointTokenVerificationFailureIsRecordedFixed(t *testing.T) {
 	if e.Action != "point-enroll" || e.Outcome != "refused" || e.Point != nil || e.Reason == nil ||
 		e.Reason.Code != control.CodeTokenVerificationFailed || e.Reason.Message != "token verification failed" {
 		t.Fatalf("recorded %+v", e)
+	}
+}
+
+// TestPointEnrolledSetSurvivesSeal: sealing the control ledger moves the
+// enrollment into a sealed segment; the set read the way the command reads it
+// still holds the point, so a duplicate is refused and a revoke still works.
+func TestPointEnrolledSetSurvivesSeal(t *testing.T) {
+	ctl := pointEnv(t)
+	if code, _, e := runPoint(ctl, "ops", enrollArgs("p1", "s1")...); code != 0 {
+		t.Fatalf("enroll: %s", e)
+	}
+	var out bytes.Buffer
+	if code := cmdAudit([]string{"seal", "--control-log", ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("seal: %d\n%s", code, out.String())
+	}
+	v, err := control.Read(ctl, ledger.Locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Sealed) == 0 {
+		t.Fatal("the ledger did not seal")
+	}
+	if got := control.EnrolledPoints(v.Records); len(got) != 1 || got[0].Name != "p1" {
+		t.Fatalf("after seal enrolled = %+v", got)
+	}
+	if code, _, _ := runPoint(ctl, "ops", enrollArgs("p1", "s9")...); code != 1 {
+		t.Fatalf("duplicate after seal: code=%d", code)
+	}
+	if code, _, e := runPoint(ctl, "ops", "revoke", "--name", "p1"); code != 0 {
+		t.Fatalf("revoke after seal: %s", e)
+	}
+	v, err = control.Read(ctl, ledger.Locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := control.EnrolledPoints(v.Records); len(got) != 0 {
+		t.Fatalf("still enrolled: %+v", got)
 	}
 }

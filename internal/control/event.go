@@ -19,6 +19,7 @@ const (
 	CodeTokenVerificationFailed = "token_verification_failed"
 	CodeLedgerDamaged           = "ledger_damaged"
 	CodeAgentNotFound           = "agent_not_found"
+	CodePointNotFound           = "point_not_found"
 	CodeIOError                 = "io_error"
 	CodeNotAuthorized           = "not_authorized"
 	// CodeNotOnRecord is the reason the control ledger does not vouch for the
