@@ -10,6 +10,9 @@ import (
 	"github.com/agenthof/agenthof/internal/identity"
 )
 
+// The production verifier satisfies the interface serve depends on.
+var _ PointAuthenticator = (*identity.CachedOIDC)(nil)
+
 type stubPoint struct {
 	gotRaw, gotAud string
 	calls          int
@@ -78,7 +81,11 @@ func TestAuthPointNotConfigured(t *testing.T) {
 func TestAuthPointVerifyError(t *testing.T) {
 	boom := errors.New("bad signature")
 	s := &Server{cfg: Config{PointAuth: &stubPoint{err: boom}, PointAudience: "a"}}
-	if _, err := s.authPoint(pointReq("Bearer tok")); !errors.Is(err, boom) {
-		t.Fatalf("err = %v, want verify error", err)
+	w, err := s.authPoint(pointReq("Bearer tok"))
+	if err != boom { //nolint:errorlint // the exact error must come back unwrapped
+		t.Fatalf("err = %v, want the verifier's error returned as is", err)
+	}
+	if w != (identity.Workload{}) {
+		t.Fatalf("workload = %+v on error, want zero", w)
 	}
 }
