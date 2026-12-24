@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -639,16 +640,19 @@ func (c *Client) Admit(ctx context.Context, req AdmitRequest, pointToken string)
 	if err != nil {
 		return AdmitResponse{}, err
 	}
-	var want string
+	// 403 carries both an authorization refusal and a policy refusal.
+	var allowed []string
 	switch resp.StatusCode {
 	case http.StatusAccepted:
-		want = AdmitOutcomeAdmitted
-	case http.StatusUnauthorized, http.StatusForbidden:
-		want = AdmitOutcomeUnauthorized
+		allowed = []string{AdmitOutcomeAdmitted}
+	case http.StatusUnauthorized:
+		allowed = []string{AdmitOutcomeUnauthorized}
+	case http.StatusForbidden:
+		allowed = []string{AdmitOutcomeUnauthorized, AdmitOutcomeRefused}
 	case http.StatusConflict, http.StatusUnprocessableEntity:
-		want = AdmitOutcomeRefused
+		allowed = []string{AdmitOutcomeRefused}
 	case http.StatusServiceUnavailable, http.StatusInternalServerError:
-		want = AdmitOutcomeUnavailable
+		allowed = []string{AdmitOutcomeUnavailable}
 	default:
 		return AdmitResponse{}, statusError(resp, body)
 	}
@@ -660,7 +664,8 @@ func (c *Client) Admit(ctx context.Context, req AdmitRequest, pointToken string)
 		}
 		return AdmitResponse{}, fmt.Errorf("server: malformed admission answer (status %d): %w", resp.StatusCode, err)
 	}
-	if out.Outcome != want || (out.Outcome == AdmitOutcomeAdmitted && out.RunID == "") {
+	if !slices.Contains(allowed, out.Outcome) ||
+		(out.Outcome == AdmitOutcomeAdmitted && (out.RunID == "" || out.ConfigHash == "")) {
 		return AdmitResponse{}, fmt.Errorf("server: admission answer %q does not fit status %d", out.Outcome, resp.StatusCode)
 	}
 	return out, nil

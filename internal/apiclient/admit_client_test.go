@@ -58,6 +58,9 @@ func TestClientAdmitSurfacesRefusalsDistinctly(t *testing.T) {
 	}{
 		{http.StatusConflict, `{"outcome":"refused","reason":"nope","recorded_run_id":"rec-1"}`, "refused"},
 		{http.StatusForbidden, `{"outcome":"unauthorized","reason":"denied"}`, "unauthorized"},
+		{http.StatusForbidden, `{"outcome":"refused","reason":"policy","recorded_run_id":"rec-2"}`, "refused"},
+		{http.StatusUnprocessableEntity, `{"outcome":"refused","reason":"policy"}`, "refused"},
+		{http.StatusInternalServerError, `{"outcome":"unavailable","reason":"fault"}`, "unavailable"},
 		{http.StatusUnauthorized, `{"outcome":"unauthorized","reason":"denied"}`, "unauthorized"},
 		{http.StatusServiceUnavailable, `{"outcome":"unavailable","reason":"later"}`, "unavailable"},
 	}
@@ -85,9 +88,13 @@ func TestClientAdmitFailsClosedOnUnparseableAnswers(t *testing.T) {
 		{"empty 202", http.StatusAccepted, ""},
 		{"no outcome", http.StatusAccepted, `{"run_id":"r"}`},
 		{"unknown outcome", http.StatusAccepted, `{"outcome":"maybe"}`},
-		{"admitted on refusal status", http.StatusConflict, `{"outcome":"admitted","run_id":"r"}`},
+		{"admitted on refusal status", http.StatusConflict, `{"outcome":"admitted","run_id":"r","config_hash":"abc"}`},
 		{"refused on 202", http.StatusAccepted, `{"outcome":"refused"}`},
-		{"admitted without run id", http.StatusAccepted, `{"outcome":"admitted"}`},
+		{"admitted without run id", http.StatusAccepted, `{"outcome":"admitted","config_hash":"abc"}`},
+		{"admitted without config hash", http.StatusAccepted, `{"outcome":"admitted","run_id":"r"}`},
+		{"unauthorized on 409", http.StatusConflict, `{"outcome":"unauthorized"}`},
+		{"refused on 401", http.StatusUnauthorized, `{"outcome":"refused"}`},
+		{"refused on 503", http.StatusServiceUnavailable, `{"outcome":"refused"}`},
 		{"500 plain text", http.StatusInternalServerError, "admission failed"},
 		{"400 plain text", http.StatusBadRequest, "malformed"},
 	} {

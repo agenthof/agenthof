@@ -289,6 +289,7 @@ func TestAdmitEveryOutcomeIsAJSONEnvelope(t *testing.T) {
 			Binding: engine.Binding{RunID: "run-1", Role: "analyst", Workflow: "report"}}, http.StatusAccepted, "admitted"},
 		{"unauthorized", AdmitRootResult{AuthRefused: true, Status: http.StatusUnauthorized, LogReason: "SECRET-log-reason /etc/x"}, http.StatusUnauthorized, "unauthorized"},
 		{"forbidden", AdmitRootResult{AuthRefused: true, Status: http.StatusForbidden, LogReason: "SECRET-log-reason /etc/x"}, http.StatusForbidden, "unauthorized"},
+		{"fault500", AdmitRootResult{AuthRefused: true, Status: http.StatusInternalServerError, LogReason: "SECRET-log-reason /etc/x"}, http.StatusInternalServerError, "unavailable"},
 		{"unavailable", AdmitRootResult{AuthRefused: true, Status: http.StatusServiceUnavailable, LogReason: "SECRET-log-reason /etc/x"}, http.StatusServiceUnavailable, "unavailable"},
 		{"refused", AdmitRootResult{Refused: true, Reason: "role may not run workflow", Kind: engine.RefuseConfigState, Status: http.StatusConflict, RecordedRunID: "rec-9"}, http.StatusConflict, "refused"},
 		{"untagged", AdmitRootResult{}, http.StatusInternalServerError, "unavailable"},

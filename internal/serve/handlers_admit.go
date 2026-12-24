@@ -85,9 +85,12 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 		s.logger.Warn("admission refused", "reason", res.LogReason, "path", r.URL.Path,
 			"point_subject", wl.Subject, "point_issuer", wl.Issuer, "invoker", inv.Subject)
 		outcome := apiclient.AdmitOutcomeUnauthorized
+		if res.Status >= http.StatusInternalServerError {
+			// A server fault or outage is not the caller's authorization.
+			outcome = apiclient.AdmitOutcomeUnavailable
+		}
 		if res.Status == http.StatusServiceUnavailable {
 			w.Header().Set("Retry-After", "1")
-			outcome = apiclient.AdmitOutcomeUnavailable
 		}
 		admitAnswer(w, res.Status, outcome, strings.ToLower(http.StatusText(res.Status)))
 	case res.Refused:
