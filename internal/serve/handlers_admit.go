@@ -67,7 +67,7 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 	}
 
 	res := s.cfg.Admit.AdmitRoot(AdmitRootRequest{
-		Invoker: inv, Point: wl, Role: req.Role, Workflow: req.Workflow,
+		Invoker: inv, Point: wl, Role: req.Role, Workflow: req.Workflow, IsAsk: req.IsAsk,
 		StatedConfigHash: req.ConfigHash, Origin: originFrom(r, s.cfg.ServerHost), SubjectToken: token,
 	})
 	switch {

@@ -491,6 +491,9 @@ type AdmitRequest struct {
 	Role       string `json:"role"`
 	Workflow   string `json:"workflow"`
 	ConfigHash string `json:"config_hash"`
+	// IsAsk admits an ask root: the host ignores Role and Workflow and applies
+	// the orchestrator gate under its own fixed ask role and workflow.
+	IsAsk bool `json:"is_ask,omitempty"`
 }
 
 // AdmitResult is the 202 body of POST /v1/admit: the admitted run, the

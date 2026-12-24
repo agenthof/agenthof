@@ -104,8 +104,14 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 	if control.IsEnrolledPointClient(records, req.Invoker.Issuer, req.Invoker.Subject) {
 		return authRefused(http.StatusForbidden, "an execution point's own identity may not be the invoker")
 	}
+	// An ask root is gated and bound under the server-fixed orchestrator role
+	// and ask workflow, whatever the request named.
+	role, workflow := req.Role, req.Workflow
+	if req.IsAsk {
+		role, workflow = serve.OrchestratorRole, serve.AskWorkflow
+	}
 	refuse := func(status int, kind engine.RefusalKind, reason string) serve.AdmitRootResult {
-		id, err := engine.RecordRefused(engine.Options{LogDir: h.host.logDir, Origin: req.Origin, Point: pt.Name}, req.Invoker, req.Role, req.Workflow, reason)
+		id, err := engine.RecordRefused(engine.Options{LogDir: h.host.logDir, Origin: req.Origin, Point: pt.Name}, req.Invoker, role, workflow, reason)
 		if err != nil {
 			h.host.logger.Error("admission refusal could not be recorded", "err", err)
 			return authRefused(http.StatusInternalServerError, "refusal could not be recorded")
@@ -141,12 +147,13 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 	if vouched == "" || req.StatedConfigHash != vouched {
 		return refuse(http.StatusConflict, engine.RefuseAuthorization, reasonStatedHash)
 	}
-	if reason, kind, ok := prep.Admit(req.Role, req.Workflow, req.Invoker); !ok {
-		status := http.StatusForbidden
-		if kind == engine.RefuseConfigState {
-			status = http.StatusUnprocessableEntity
+	if reason, kind, ok := prep.Admit(role, workflow, req.Invoker); !ok {
+		return refuse(refusalStatus(kind), kind, reason)
+	}
+	if req.IsAsk {
+		if reason, kind, ok := prep.AdmitAsk(req.Invoker); !ok {
+			return refuse(refusalStatus(kind), kind, reason)
 		}
-		return refuse(status, kind, reason)
 	}
 
 	root := filepath.Dir(h.host.controlLog)
@@ -164,7 +171,7 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 		if _, err := os.Stat(filepath.Join(h.host.logDir, id+".jsonl")); err == nil {
 			continue
 		}
-		b = engine.Binding{Invoker: req.Invoker, Role: req.Role, Workflow: req.Workflow, RunID: id}
+		b = engine.Binding{Invoker: req.Invoker, Role: role, Workflow: workflow, RunID: id}
 		w, err = points.OpenWitness(root, pt.Name, b)
 		if errors.Is(err, points.ErrWitnessExists) {
 			continue
@@ -177,7 +184,7 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 	}
 	now := h.clock()
 	expiresAt := now.Add(admissionWindow)
-	if err := w.AppendAdmitted(vouched, pt.Class, vouched, expiresAt, now.Add(childWindow), false); err != nil {
+	if err := w.AppendAdmitted(vouched, pt.Class, vouched, expiresAt, now.Add(childWindow), req.IsAsk); err != nil {
 		_ = w.Close()
 		// Leave no half-made witness behind; an empty one would fail closed anyway.
 		_ = os.Remove(points.WitnessPath(root, pt.Name, b.RunID))
@@ -211,4 +218,13 @@ func pointAudienceConflict(pointAud, clientID, oidcAud string) (string, bool) {
 		return "serve: AGENTHOF_POINT_AUDIENCE must differ from AGENTHOF_OIDC_AUDIENCE: a shared audience lets an invoker token verify as a point", true
 	}
 	return "", false
+}
+
+// refusalStatus maps a gate refusal to its HTTP status: a configuration-state
+// refusal is 422, any other 403.
+func refusalStatus(kind engine.RefusalKind) int {
+	if kind == engine.RefuseConfigState {
+		return http.StatusUnprocessableEntity
+	}
+	return http.StatusForbidden
 }

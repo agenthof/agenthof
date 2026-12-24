@@ -68,6 +68,7 @@ type AdmitRootRequest struct {
 	Invoker          identity.Invoker
 	Point            identity.Workload
 	Role, Workflow   string
+	IsAsk            bool // an ask root: Role and Workflow are ignored for the fixed ask pair
 	StatedConfigHash string
 	Origin           *engine.Origin
 	SubjectToken     string
