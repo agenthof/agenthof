@@ -1,0 +1,94 @@
+# agenthof point enroll / revoke end to end, hermetic: an execution point is
+# enrolled from the control host, recorded on the control ledger, rendered by
+# `audit control`, refused per verb against the INSTALLED roles, revoked, and
+# re-enrolled. No recorded reason carries a host path.
+
+exec agenthof apply --config cfg --control-log ctl/control.jsonl --as dana@example.com --groups ops
+stdout 'registry ok'
+
+# enroll p1 as the combined admin
+exec agenthof point enroll --name p1 --issuer https://issuer.example --subject point-p1 --class org-operated --control-log ctl/control.jsonl --as dana@example.com --groups ops
+stdout 'enrolled execution point "p1"'
+grep '"action":"point-enroll"' ctl/control.jsonl
+grep '"outcome":"success"' ctl/control.jsonl
+
+exec agenthof audit control --control-log ctl/control.jsonl
+stdout 'execution point p1 enrolled'
+stdout 'control ledger integrity: verified'
+exec agenthof audit verify control --control-log ctl/control.jsonl
+stdout 'control head: seq='
+
+# per-verb authz: a point-enroll-only invoker may not revoke
+! exec agenthof point revoke --name p1 --control-log ctl/control.jsonl --as erin@example.com --groups enrollers
+stderr 'not authorized: no role grants point-revoke to the invoker'
+grep '"action":"point-revoke","outcome":"refused","reason":\{"code":"not_authorized"' ctl/control.jsonl
+
+# and a point-revoke-only invoker may not enroll
+! exec agenthof point enroll --name p2 --issuer https://issuer.example --subject point-p2 --class org-operated --control-log ctl/control.jsonl --as rob@example.com --groups revokers
+stderr 'not authorized: no role grants point-enroll to the invoker'
+
+# the refusals changed nothing: p1 is still enrolled, so a duplicate is refused
+! exec agenthof point enroll --name p1 --issuer https://issuer.example --subject point-p1b --class org-operated --control-log ctl/control.jsonl --as dana@example.com --groups ops
+stderr 'already enrolled'
+grep '"action":"point-enroll","outcome":"refused","reason":\{"code":"validation_failed"' ctl/control.jsonl
+
+# a user-operated point names exactly one invoker: without one it is refused and recorded
+! exec agenthof point enroll --name u1 --issuer https://issuer.example --subject point-u1 --class user-operated --control-log ctl/control.jsonl --as dana@example.com --groups ops
+stderr 'exactly one invoker'
+grep '"action":"point-enroll","outcome":"refused","reason":\{"code":"validation_failed","message":"a user-operated point names exactly one invoker' ctl/control.jsonl
+
+# with its invoker it is enrolled, and shown as a declared class
+exec agenthof point enroll --name u1 --issuer https://issuer.example --subject point-u1 --class user-operated --invoker-issuer https://issuer.example --invoker-subject erin@example.com --control-log ctl/control.jsonl --as dana@example.com --groups ops
+stdout 'enrolled execution point "u1" \(declared user-operated\)'
+exec agenthof audit control --control-log ctl/control.jsonl
+stdout 'execution point u1 enrolled \(declared user-operated; client https://issuer.example point-u1\)'
+
+# revoking a point that is not enrolled is refused with its own reason
+! exec agenthof point revoke --name ghost --control-log ctl/control.jsonl --as dana@example.com --groups ops
+grep '"action":"point-revoke","outcome":"refused","reason":\{"code":"point_not_found"' ctl/control.jsonl
+
+# revoke p1 as the revoke-only invoker
+exec agenthof point revoke --name p1 --control-log ctl/control.jsonl --as rob@example.com --groups revokers
+stdout 'revoked execution point "p1"'
+grep '"action":"point-revoke"' ctl/control.jsonl
+exec agenthof audit control --control-log ctl/control.jsonl
+stdout 'execution point p1 revoked'
+
+# revoke-then-re-enroll works
+exec agenthof point enroll --name p1 --issuer https://issuer.example --subject point-p1 --class org-operated --control-log ctl/control.jsonl --as erin@example.com --groups enrollers
+stdout 'enrolled execution point "p1"'
+
+exec agenthof audit verify control --control-log ctl/control.jsonl
+stdout 'control head: seq='
+
+# no recorded reason leaks the host path
+! grep $WORK ctl/control.jsonl
+
+-- cfg/gateway.yaml --
+models:
+  fast: {endpoint: http://localhost:4000, model: fast, api_key_env: K}
+-- cfg/agents/orch.yaml --
+name: orch
+model: fast
+instruction: coordinate
+output: out
+execution: fronted
+-- cfg/workflows/main.yaml --
+name: main
+steps:
+  - {name: s, agent: orch}
+-- cfg/roles/admin.yaml --
+name: admin
+workflows: [main]
+allowed_groups: [ops]
+control: [apply, point-enroll, point-revoke]
+-- cfg/roles/enroller.yaml --
+name: enroller
+workflows: [main]
+allowed_groups: [enrollers]
+control: [point-enroll]
+-- cfg/roles/revoker.yaml --
+name: revoker
+workflows: [main]
+allowed_groups: [revokers]
+control: [point-revoke]

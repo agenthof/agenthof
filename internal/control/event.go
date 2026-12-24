@@ -19,6 +19,7 @@ const (
 	CodeTokenVerificationFailed = "token_verification_failed"
 	CodeLedgerDamaged           = "ledger_damaged"
 	CodeAgentNotFound           = "agent_not_found"
+	CodePointNotFound           = "point_not_found"
 	CodeIOError                 = "io_error"
 	CodeNotAuthorized           = "not_authorized"
 	// CodeNotOnRecord is the reason the control ledger does not vouch for the
@@ -144,6 +145,11 @@ type Event struct {
 	// adopted record installs: it carries the adopted snapshot's config_hash
 	// and Installing accepts it. Additive and omitempty (Article VI).
 	Adopted *Adopted `json:"adopted,omitempty"`
+	// Point is the payload of a successful action "point-enroll" or
+	// "point-revoke" record: which execution point it names (and, on an
+	// enrollment of a user-operated point, its one invoker). Neither action
+	// installs anything (no config_hash). Additive and omitempty (Article VI).
+	Point *EnrollPoint `json:"point,omitempty"`
 }
 
 // GrantChange is what a "grant" or "revoke" record says about the change it
@@ -177,6 +183,19 @@ type GrantChange struct {
 	// {role, workflow} child run the agent may start.
 	SpawnRole     string `json:"spawn_role,omitempty"`
 	SpawnWorkflow string `json:"spawn_workflow,omitempty"`
+}
+
+// EnrollPoint is what a "point-enroll" or "point-revoke" record says about
+// the execution point it names. Class is "org-operated" or "user-operated";
+// the invoker fields identify the single enrolled invoker of a user-operated
+// point and are empty otherwise, and always on a revoke.
+type EnrollPoint struct {
+	Name           string `json:"name"`
+	Issuer         string `json:"issuer"`
+	Subject        string `json:"subject"`
+	Class          string `json:"class"`
+	InvokerIssuer  string `json:"invoker_issuer,omitempty"`
+	InvokerSubject string `json:"invoker_subject,omitempty"`
 }
 
 // EnrollMCP is what an "enroll_mcp" record says about a governed MCP

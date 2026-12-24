@@ -61,8 +61,11 @@ type record struct {
 	Grant *GrantChange `json:"grant,omitempty"`
 	// Adopted is the payload of an action "adopted" record (control.Adopted).
 	Adopted *Adopted `json:"adopted,omitempty"`
-	Prev    string   `json:"prev"`
-	LogID   string   `json:"log_id,omitempty"`
+	// Point is the payload of an action "point-enroll" or "point-revoke"
+	// record: which execution point it names.
+	Point *EnrollPoint `json:"point,omitempty"`
+	Prev  string       `json:"prev"`
+	LogID string       `json:"log_id,omitempty"`
 }
 
 // MaxAnchorProofLen bounds Anchor.Proof on a record: 8192 bytes of standard
@@ -454,7 +457,7 @@ func checkAnchorCoverage(a *Anchor, count int) error {
 func checkShape(e Event) error {
 	for _, check := range []func(Event) error{
 		checkAnchorShape, checkSealShape, checkRestoreShape, checkEnrollShape,
-		checkEnrollMCPShape, checkGrantShape, checkAdoptedShape,
+		checkEnrollMCPShape, checkGrantShape, checkAdoptedShape, checkEnrollPointShape,
 	} {
 		if err := check(e); err != nil {
 			return err
@@ -550,6 +553,7 @@ func appendOn(c *ledger.Chain, view View, e Event) (ledger.Head, []byte, error) 
 		EnrollMCP:   e.EnrollMCP,
 		Grant:       e.Grant,
 		Adopted:     e.Adopted,
+		Point:       e.Point,
 		Prev:        c.Prev(),
 	}
 	if c.Base() == 0 && c.Count() == 0 {
@@ -939,4 +943,84 @@ func GenesisLogID(records []ledger.Record) (string, error) {
 		return "", errors.New("control ledger genesis has no log_id")
 	}
 	return genesis.LogID, nil
+}
+
+// Caps on a point-enroll or point-revoke record's payload: the name is at
+// most MaxPointName bytes, each identity string at most MaxPointFieldLen bytes.
+const (
+	MaxPointName     = 64
+	MaxPointFieldLen = 256
+)
+
+var pointNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// ValidateEnrollPoint applies Append's bounds for a point-enroll or
+// point-revoke payload, so a caller can refuse a bad one before it writes
+// anything. A point-enroll of a user-operated point names exactly one
+// invoker; an org-operated point names none; a point-revoke names the point
+// and carries no invoker whatever its class.
+func ValidateEnrollPoint(p *EnrollPoint, action string) error {
+	if p == nil {
+		return errors.New("no point payload")
+	}
+	if action != "point-enroll" && action != "point-revoke" {
+		return fmt.Errorf("action %q is not point-enroll or point-revoke", action)
+	}
+	if len(p.Name) > MaxPointName || !pointNameRE.MatchString(p.Name) {
+		return fmt.Errorf("point name must be 1 to %d bytes of letters, digits, '.', '_' or '-', starting with a letter or digit", MaxPointName)
+	}
+	for _, f := range []struct{ name, val string }{{"issuer", p.Issuer}, {"subject", p.Subject}, {"invoker_issuer", p.InvokerIssuer}, {"invoker_subject", p.InvokerSubject}} {
+		if len(f.val) > MaxPointFieldLen {
+			return fmt.Errorf("point %s is %d bytes; the cap is %d", f.name, len(f.val), MaxPointFieldLen)
+		}
+	}
+	if p.Issuer == "" || p.Subject == "" {
+		return errors.New("a point must name its issuer and subject")
+	}
+	if p.Class != "org-operated" && p.Class != "user-operated" {
+		return errors.New("point class is not org-operated or user-operated")
+	}
+	invokers := 0
+	if p.InvokerIssuer != "" {
+		invokers++
+	}
+	if p.InvokerSubject != "" {
+		invokers++
+	}
+	switch {
+	case action == "point-revoke" || p.Class == "org-operated":
+		if invokers != 0 {
+			return fmt.Errorf("a %s of a %s point carries no invoker", action, p.Class)
+		}
+	case invokers != 2:
+		return errors.New("a user-operated point names exactly one invoker (issuer and subject)")
+	}
+	return nil
+}
+
+// checkEnrollPointShape is Append's structural permit for a point-enroll or
+// point-revoke record. The payload is valid only on those actions; a success
+// must carry it, a refusal may, and if it does it is held to the same
+// bounds. Neither action installs anything, so neither carries a config_hash.
+func checkEnrollPointShape(e Event) error {
+	isPoint := e.Action == "point-enroll" || e.Action == "point-revoke"
+	if e.Point != nil && !isPoint {
+		return fmt.Errorf("control: point payload on a %q record", e.Action)
+	}
+	if !isPoint {
+		return nil
+	}
+	if e.ConfigHash != "" {
+		return fmt.Errorf("control: a %s installs nothing and carries no config_hash", e.Action)
+	}
+	if e.Point == nil {
+		if e.Outcome == "success" {
+			return fmt.Errorf("control: a successful %s must say which point", e.Action)
+		}
+		return nil
+	}
+	if err := ValidateEnrollPoint(e.Point, e.Action); err != nil {
+		return fmt.Errorf("control: %s: %w", e.Action, err)
+	}
+	return nil
 }

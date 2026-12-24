@@ -923,7 +923,7 @@ func TestValidateControlGrants(t *testing.T) {
 // from the gate; a role that grants the two new operations validates.
 func TestValidateControlMessagesDeriveFromControlOps(t *testing.T) {
 	want := "(" + strings.Join(authz.ControlOps, ", ") + ")"
-	if want != "(apply, enable, disable, repair, provision, prune, pull, anchor, seal, enroll, grant, revoke)" {
+	if want != "(apply, enable, disable, repair, provision, prune, pull, anchor, seal, enroll, grant, revoke, point-enroll, point-revoke)" {
 		t.Fatalf("ControlOps = %v", authz.ControlOps)
 	}
 	msgFor := func(role config.RoleDef, code string) string {
@@ -950,6 +950,9 @@ func TestValidateControlMessagesDeriveFromControlOps(t *testing.T) {
 	}
 	if errs := Validate(roleOnlyCfg(config.RoleDef{Name: "z", AllowedGroups: []string{"ops"}, Control: []string{"provision", "prune"}})); len(errs) != 0 {
 		t.Fatalf("a role granting provision and prune must validate: %v", errs)
+	}
+	if errs := Validate(roleOnlyCfg(config.RoleDef{Name: "p", AllowedGroups: []string{"ops"}, Control: []string{"point-enroll", "point-revoke"}})); len(errs) != 0 {
+		t.Fatalf("a role granting point-enroll and point-revoke must validate: %v", errs)
 	}
 }
 

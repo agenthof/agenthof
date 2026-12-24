@@ -37,6 +37,7 @@ type DecodedEvent struct {
 	EnrollMCP   *EnrollMCP       `json:"enroll_mcp,omitempty"`
 	Grant       *GrantChange     `json:"grant,omitempty"`
 	Adopted     *Adopted         `json:"adopted,omitempty"`
+	Point       *EnrollPoint     `json:"point,omitempty"`
 }
 
 // Decode unmarshals a single control/1 log line into a DecodedEvent.

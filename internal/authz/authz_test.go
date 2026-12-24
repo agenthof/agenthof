@@ -86,7 +86,7 @@ func TestControlAllows(t *testing.T) {
 }
 
 func TestControlOpsFixedSet(t *testing.T) {
-	for _, op := range []string{"apply", "enable", "disable", "repair", "provision", "prune", "pull", "anchor", "seal", "enroll", "grant", "revoke"} {
+	for _, op := range []string{"apply", "enable", "disable", "repair", "provision", "prune", "pull", "anchor", "seal", "enroll", "grant", "revoke", "point-enroll", "point-revoke"} {
 		if !KnownControlOp(op) {
 			t.Fatalf("%q must be a control op", op)
 		}
@@ -168,8 +168,26 @@ func TestControlAllowsSeal(t *testing.T) {
 	if ControlAllows([]config.RoleDef{{Name: "pub", AllowedGroups: []string{"*"}, Control: []string{"seal"}}}, inv, "seal") {
 		t.Fatal("a public role grants no control operation")
 	}
-	if ControlOps[len(ControlOps)-1] != "revoke" || len(ControlOps) != 12 {
-		t.Fatalf("revoke is the twelfth and last operation: %v", ControlOps)
+	if len(ControlOps) != 14 || ControlOps[12] != "point-enroll" || ControlOps[13] != "point-revoke" {
+		t.Fatalf("point-enroll and point-revoke are the thirteenth and fourteenth operations: %v", ControlOps)
+	}
+}
+
+// TestControlAllowsPointEnrollRevokeAreOpByOp: point-enroll and point-revoke
+// are each granted like any other operation, and neither implies the other.
+func TestControlAllowsPointEnrollRevokeAreOpByOp(t *testing.T) {
+	inv := identity.Invoker{Subject: "dana@example.com", Groups: []string{"platform-eng"}}
+	role := func(ops ...string) []config.RoleDef {
+		return []config.RoleDef{{Name: "ops", AllowedGroups: []string{"platform-eng"}, Control: ops}}
+	}
+	if !ControlAllows(role("point-enroll"), inv, "point-enroll") || ControlAllows(role("point-enroll"), inv, "point-revoke") {
+		t.Fatal("a point-enroll grant allows point-enroll and refuses point-revoke")
+	}
+	if !ControlAllows(role("point-revoke"), inv, "point-revoke") || ControlAllows(role("point-revoke"), inv, "point-enroll") {
+		t.Fatal("a point-revoke grant allows point-revoke and refuses point-enroll")
+	}
+	if ControlAllows(role("apply", "enroll"), inv, "point-enroll") {
+		t.Fatal("apply and enroll do not imply point-enroll")
 	}
 }
 
