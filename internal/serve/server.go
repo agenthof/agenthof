@@ -361,6 +361,8 @@ type Server struct {
 	// follow is a read and must never consume a run slot.
 	followSlots chan struct{}
 	mux         *http.ServeMux
+	// admits holds the witness handle of every admitted run until shutdown.
+	admits *admitRuns
 
 	// lifecycle orders reserve() against Shutdown: a run either starts
 	// before the drain (and is cancelled with the rest) or sees it.
@@ -426,7 +428,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, logger: obs.OrDiscard(cfg.Logger), base: base, cancel: cancel,
 		runs: newRunTable(), slots: make(chan struct{}, cfg.MaxConcurrentRuns),
-		followSlots: make(chan struct{}, cfg.MaxFollowConns), mux: http.NewServeMux(),
+		followSlots: make(chan struct{}, cfg.MaxFollowConns), mux: http.NewServeMux(), admits: newAdmitRuns(maxAdmittedRuns),
 	}
 	s.routes()
 	return s, nil
@@ -450,6 +452,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/config/revoke", s.authed(s.grantConfig("revoke")))
 	s.mux.HandleFunc("GET /v1/config", s.authed(s.getConfig))
 	s.mux.HandleFunc("GET /v1/config/hash", s.authed(s.getConfigHash))
+	if s.cfg.Admit != nil {
+		s.mux.HandleFunc("POST /v1/admit", s.authed(s.admitRoot))
+	}
 }
 
 // Handler is the server's HTTP handler.
@@ -511,6 +516,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.draining = true
 	s.lifecycle.Unlock()
 	s.cancel()
+	defer s.admits.closeAll(s.logger)
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()

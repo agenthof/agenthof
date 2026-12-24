@@ -158,7 +158,10 @@ func cmdServe(ctx context.Context, args []string, out, stderr io.Writer) int {
 	cfgHost := &configHost{controlLog: *controlLog, allowBootstrap: *allowAPIBootstrap, logger: logger}
 	srv, err := serve.New(serve.Config{
 		Auth: auth, Host: host, Config: cfgHost, LogDir: *logDir, ArtifactDir: *artifactDir, ControlLog: *controlLog,
-		Investigate:       investigateOptions(*controlLog, ""),
+		Investigate: investigateOptions(*controlLog, ""),
+		// PointAudience is DISTINCT from AGENTHOF_OIDC_AUDIENCE on purpose: a
+		// person's invoker token must never verify as an execution point.
+		PointAuth: auth, PointAudience: os.Getenv("AGENTHOF_POINT_AUDIENCE"), Admit: &admitHost{host: host},
 		MaxConcurrentRuns: *maxRuns, ServerHost: ln.Addr().String(), Logger: logger,
 	})
 	if err != nil {

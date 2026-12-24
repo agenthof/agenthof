@@ -484,3 +484,23 @@ type grantBody struct {
 	GrantRequest
 	Accept string `json:"accept,omitempty"`
 }
+
+// AdmitRequest is the body of POST /v1/admit: the role and workflow an
+// execution point asks to run, and the configuration hash it says it holds.
+type AdmitRequest struct {
+	Role       string `json:"role"`
+	Workflow   string `json:"workflow"`
+	ConfigHash string `json:"config_hash"`
+}
+
+// AdmitResult is the 202 body of POST /v1/admit: the admitted run, the
+// binding it runs under (the same shape every ledger event carries), the
+// configuration hash the host vouches for, the point admitted, and when the
+// admission expires.
+type AdmitResult struct {
+	RunID      string         `json:"run_id"`
+	Binding    engine.Binding `json:"binding"`
+	ConfigHash string         `json:"config_hash"`
+	Point      string         `json:"point"`
+	ExpiresAt  time.Time      `json:"expires_at"`
+}
