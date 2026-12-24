@@ -207,9 +207,10 @@ naming the control plane's ledger, the version and the install time the
 signature binds, and that record is the install the host's ledger vouches by.
 Adopting validates nothing beyond the signature and authors nothing: the
 adopted configuration is executed only as the pinned-key rule already allows,
-and never one below the version the host last accepted. A run may be
-admitted for execution at an enrolled execution point. Before such a run
-starts, the control plane authenticates the invoker and the point, applies
+and never one below the version the host last accepted.
+
+A run may be admitted for execution at an enrolled execution point. Before
+such a run starts, the control plane authenticates the invoker and the point, applies
 the same default-deny gate and the same disable switch it applies to a run
 of its own, against the configuration its ledger vouches for, names the run,
 and records the admission or the refusal itself. A run the admitted run
