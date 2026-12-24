@@ -165,6 +165,8 @@ func label(rec record) string {
 		return "resource " + resource + " enrollment " + rec.Outcome
 	case "grant", "revoke":
 		return grantLabel(rec)
+	case "point-enroll", "point-revoke":
+		return pointLabel(rec)
 	default:
 		// An action this binary does not know: name it, and never let a
 		// refusal or error read as a completed action.
@@ -420,4 +422,22 @@ func RenderView(v View, verr error) string {
 	}
 	sb.WriteString(integrityLine(v, verr))
 	return sb.String()
+}
+
+// pointLabel renders a point-enroll or point-revoke record: the point named
+// and whether it was done. A refusal never reads as done, and a refusal
+// recorded before a point is named names none.
+func pointLabel(rec record) string {
+	verb, noun := "enrolled", "enrollment"
+	if rec.Action == "point-revoke" {
+		verb, noun = "revoked", "revocation"
+	}
+	if rec.Point == nil {
+		return "execution point " + noun + " " + rec.Outcome
+	}
+	name := origin.Clean(rec.Point.Name)
+	if rec.Outcome == "success" {
+		return "execution point " + name + " " + verb
+	}
+	return "execution point " + name + " " + noun + " " + rec.Outcome
 }
