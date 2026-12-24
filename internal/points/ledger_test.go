@@ -45,7 +45,7 @@ func TestWitnessRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	if err := w.AppendAdmitted("cfg1", "p1", "standard", "inst1", exp, exp.Add(time.Minute), true); err != nil {
+	if err := w.AppendAdmitted("cfg1", "standard", "inst1", exp, exp.Add(time.Minute), true); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.AppendReportReceived(7, "h7", exp.Add(time.Second), true, false); err != nil {
@@ -112,7 +112,7 @@ func TestWitnessCreateExclusiveAndBadNames(t *testing.T) {
 func TestWitnessTamperFailsVerify(t *testing.T) {
 	root := t.TempDir()
 	w, _ := OpenWitness(root, "p1", testBinding())
-	_ = w.AppendAdmitted("cfg1", "p1", "standard", "cfg1", time.Now(), time.Now(), false)
+	_ = w.AppendAdmitted("cfg1", "standard", "cfg1", time.Now(), time.Now(), false)
 	_ = w.AppendReportReceived(1, "h1", time.Now(), false, false)
 	_ = w.AppendClosed(1, "h1", "done")
 	_ = w.Close()
@@ -127,15 +127,17 @@ func TestWitnessTamperFailsVerify(t *testing.T) {
 	if !errors.As(err, &be) {
 		t.Fatalf("want ChainBrokenError, got %v", err)
 	}
-	if len(evs) >= 3 {
-		t.Errorf("tampered chain returned %d events", len(evs))
+	// Record 1's own bytes are only pinned by record 2's prev, so the
+	// break is detected at record 2 and record 1 alone is the valid prefix.
+	if len(evs) != 1 || be.Line != 2 {
+		t.Errorf("tampered record 1: %d verified events, break at line %d; want 1 and 2", len(evs), be.Line)
 	}
 }
 
 func TestWitnessTornTailKeepsPrefix(t *testing.T) {
 	root := t.TempDir()
 	w, _ := OpenWitness(root, "p1", testBinding())
-	_ = w.AppendAdmitted("cfg1", "p1", "standard", "cfg1", time.Now(), time.Now(), false)
+	_ = w.AppendAdmitted("cfg1", "standard", "cfg1", time.Now(), time.Now(), false)
 	_ = w.AppendReportReceived(1, "h1", time.Now(), false, false)
 	_ = w.Close()
 	f, _ := os.OpenFile(WitnessPath(root, "p1", "run-0001"), os.O_APPEND|os.O_WRONLY, 0)

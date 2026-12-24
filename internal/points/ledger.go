@@ -74,6 +74,7 @@ type WitnessLog struct {
 	mu         sync.Mutex
 	c          *ledger.Chain
 	binding    engine.Binding
+	point      string
 	now        func() time.Time
 	refused    int
 	suppressed int
@@ -96,7 +97,7 @@ func OpenWitness(root, point string, b engine.Binding) (*WitnessLog, error) {
 		}
 		return nil, err
 	}
-	return &WitnessLog{c: c, binding: b, now: time.Now}, nil
+	return &WitnessLog{c: c, binding: b, point: point, now: time.Now}, nil
 }
 
 func (w *WitnessLog) append(e WitnessEvent) error {
@@ -119,15 +120,19 @@ func (w *WitnessLog) Append(e WitnessEvent) error {
 	return w.append(e)
 }
 
-// AppendAdmitted records run_admitted.
-func (w *WitnessLog) AppendAdmitted(configHash, point, class, installHash string, expiresAt, childDeadline time.Time, isAsk bool) error {
+// AppendAdmitted records run_admitted. The point is the one the log was opened
+// for. class (one of the two operator-class literals, validated at admission)
+// and configHash/installHash (hex hashes) are caller-validated structured
+// values, not raw point text; they are not sanitized here.
+func (w *WitnessLog) AppendAdmitted(configHash, class, installHash string, expiresAt, childDeadline time.Time, isAsk bool) error {
 	return w.Append(WitnessEvent{
-		Kind: KindRunAdmitted, ConfigHash: configHash, Point: point, Class: class,
+		Kind: KindRunAdmitted, ConfigHash: configHash, Point: w.point, Class: class,
 		ExpiresAt: expiresAt, ChildDeadline: childDeadline, IsAsk: isAsk, InstallHash: installHash,
 	})
 }
 
-// AppendReportReceived records report_received.
+// AppendReportReceived records report_received. headAfter is a caller-validated
+// hex chain value, not raw point text.
 func (w *WitnessLog) AppendReportReceived(throughIndex int, headAfter string, arrivedAt time.Time, late, afterRevocation bool) error {
 	return w.Append(WitnessEvent{
 		Kind: KindReportReceived, ThroughIndex: throughIndex, HeadAfter: headAfter,
@@ -151,8 +156,10 @@ func (w *WitnessLog) AppendChildRefused(role, workflow, reason, installHash, age
 
 // AppendReportRefused records report_refused, bounded per run: after
 // MaxReportRefusalsPerRun records, one record says refusals are being
-// suppressed (its Suppressed counts that one) and later ones are dropped
-// without a write. The number withheld is available from SuppressedReports.
+// suppressed and later ones are dropped without a write. That record's
+// Suppressed field is a BEST-EFFORT marker: the in-memory running count at the
+// moment it is written (it restarts on reopen). The authoritative suppressed
+// count is recomputed at verify time from the records actually present. The number withheld is available from SuppressedReports.
 func (w *WitnessLog) AppendReportRefused(reason string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -163,7 +170,7 @@ func (w *WitnessLog) AppendReportRefused(reason string) error {
 	w.suppressed++
 	if w.refused == MaxReportRefusalsPerRun {
 		w.refused++
-		return w.append(WitnessEvent{Kind: KindReportRefused, Reason: ReasonReportSuppressed, Suppressed: 1})
+		return w.append(WitnessEvent{Kind: KindReportRefused, Reason: ReasonReportSuppressed, Suppressed: w.suppressed})
 	}
 	return nil
 }
@@ -175,7 +182,8 @@ func (w *WitnessLog) SuppressedReports() int {
 	return w.suppressed
 }
 
-// AppendClosed records run_closed.
+// AppendClosed records run_closed. finalHead is a caller-validated hex chain
+// value; terminalStatus is point-reported text and is capped here.
 func (w *WitnessLog) AppendClosed(finalIndex int, finalHead, terminalStatus string) error {
 	return w.Append(WitnessEvent{
 		Kind: KindRunClosed, FinalIndex: finalIndex, FinalHead: finalHead,
@@ -264,6 +272,13 @@ func pointStateFor(path string) *pointState {
 // MaxPointRefusalsPerWindow in one PointRefusalWindow, one record says refusals
 // are being suppressed and the rest of the window is dropped without a write.
 // reason must be a fixed-text constant.
+//
+// The caller MUST restrict this to ENROLLED points: it creates points/<name>/
+// and a process-lifetime registry entry for any name that passes the path-safety
+// check, so the directories and the registry are bounded only by the enrolled
+// set. The Suppressed field on the suppression record is a best-effort marker
+// (in-memory count, resets on restart); the authoritative count is recomputed
+// at verify time. A name failing the check yields an error and no record.
 func AppendPointRefusal(root, point, reason string, now time.Time) error {
 	if err := checkName(point); err != nil {
 		return err
@@ -283,7 +298,7 @@ func AppendPointRefusal(root, point, reason string, now time.Time) error {
 	case st.inWindow == MaxPointRefusalsPerWindow:
 		st.inWindow++
 		st.suppressed++
-		e.Reason, e.Suppressed = ReasonPointSuppressed, 1
+		e.Reason, e.Suppressed = ReasonPointSuppressed, st.suppressed
 	default:
 		st.suppressed++
 		return nil
