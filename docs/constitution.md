@@ -21,7 +21,18 @@ runtime's job, not Agenthof's — so Agenthof-run exec stays rejected, and the
 first-hand record trusts that runtime the way the tool door trusts a declared
 bridge; no document may describe either record as tamper-proof. The
 agent runs in an operator-provided sandbox. That sandbox's network and exec
-confinement is required, and Agenthof does not verify it. No change may add
+confinement is required, and Agenthof does not verify it. A run admitted for execution at an enrolled
+execution point (Article VI) runs behind that point's doors, runtime and
+sandbox, and the party that operates the point is the operator of everything
+this article requires there: its doors enforce what that party's host lets
+them enforce, its sandbox is that party's to provide, and its runtime's
+first-hand record is first-hand to that host, not to the control plane that
+admitted the run. Where a point is enrolled as operated by its invoker, those
+doors are that person's guardrail on the agent, and Agenthof describes them
+as nothing more: they do not bind the person who runs them. Agenthof takes a
+point's operator from its enrollment, a declaration it does not verify. A
+door the control plane's operator runs is not weakened by this; a door
+another party runs is never described as one the control plane enforces. No change may add
 an unmediated network call, or a credential stored where an agent's config or
 runtime can read its value.
 
