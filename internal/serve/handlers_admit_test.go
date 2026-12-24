@@ -24,6 +24,16 @@ type stubAdmit struct {
 	release chan struct{}
 	got     AdmitRootRequest
 	res     AdmitRootResult
+
+	childCalls int
+	childGot   AdmitChildRequest
+	childRes   AdmitChildResult
+}
+
+func (s *stubAdmit) AdmitChild(req AdmitChildRequest) AdmitChildResult {
+	s.childCalls++
+	s.childGot = req
+	return s.childRes
 }
 
 func (s *stubAdmit) AdmitRoot(req AdmitRootRequest) AdmitRootResult {

@@ -59,6 +59,10 @@ type RunHost interface {
 // run's witness ledger.
 type AdmitHost interface {
 	AdmitRoot(req AdmitRootRequest) AdmitRootResult
+	// AdmitChild decides an enrolled point's request to start a child of one
+	// of its own admitted runs. The point's token is the only credential: the
+	// invoker is the one the parent run was admitted for, never the request's.
+	AdmitChild(req AdmitChildRequest) AdmitChildResult
 }
 
 // AdmitRootRequest is one admission request, already authenticated: Invoker
@@ -101,6 +105,47 @@ type AdmitRootResult struct {
 	Reason        string
 	Kind          engine.RefusalKind
 	RecordedRunID string
+}
+
+// AdmitChildRequest is one child-admission request, already authenticated by
+// the point's own token. It carries no invoker, no configuration hash and no
+// subject token: the host takes the invoker and the structure from the
+// parent's witnessed admission.
+type AdmitChildRequest struct {
+	Point                    identity.Workload
+	ParentRunID              string
+	ChildRole, ChildWorkflow string
+	Origin                   *engine.Origin
+}
+
+// AdmitChildResult is a tagged outcome, read in order: OK, then AuthRefused,
+// then Refused.
+type AdmitChildResult struct {
+	// OK: admitted; the child's witness record is durable and closed.
+	// ConfigHash is the ROOT's structure hash, propagated down the tree;
+	// InstallHash is the current install that supplied the enabled-state.
+	OK          bool
+	ChildRunID  string
+	Binding     engine.Binding
+	Depth       int
+	InstallHash string
+	ConfigHash  string
+	ExpiresAt   time.Time
+
+	// Refused: a policy refusal. RecordedOnParent: it was written to the
+	// parent's witness as a child_refused. Reason is a fixed string.
+	Refused          bool
+	Reason           string
+	RecordedOnParent bool
+
+	// AuthRefused: the caller is not an admissible point, the parent is not
+	// one of its admitted runs, or the host could not decide. Logged by the
+	// caller, never ledgered.
+	AuthRefused bool
+	LogReason   string
+
+	// Status is the HTTP status of either refusal.
+	Status int
 }
 
 // Prepared is one run's resolved config and dependencies.
@@ -451,6 +496,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/config/hash", s.authed(s.getConfigHash))
 	if s.cfg.Admit != nil {
 		s.mux.HandleFunc("POST /v1/admit", s.authed(s.admitRoot))
+		// The child door is point-only: the point's own token is the whole
+		// credential, so it is registered without the invoker bearer gate.
+		s.mux.HandleFunc("POST /v1/admit/child", s.admitChild)
 	}
 }
 

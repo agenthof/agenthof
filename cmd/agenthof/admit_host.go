@@ -2,15 +2,20 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
+	"github.com/agenthof/agenthof/internal/ledger"
 	"github.com/agenthof/agenthof/internal/points"
+	"github.com/agenthof/agenthof/internal/registry"
 	"github.com/agenthof/agenthof/internal/serve"
 )
 
@@ -227,4 +232,240 @@ func refusalStatus(kind engine.RefusalKind) int {
 		return http.StatusUnprocessableEntity
 	}
 	return http.StatusForbidden
+}
+
+// rootHashShape is a configuration hash as a witness records it: an optional
+// "sha256:" prefix and 64 lowercase hex digits. It is checked before the hash
+// becomes a path under the install store.
+var rootHashShape = regexp.MustCompile(`^(sha256:)?[0-9a-f]{64}$`)
+
+func childAuthRefused(status int, logReason string) serve.AdmitChildResult {
+	return serve.AdmitChildResult{AuthRefused: true, Status: status, LogReason: logReason}
+}
+
+// AdmitChild decides one enrolled point's request to start a child of one of
+// its own admitted runs, failing closed: every path that cannot positively
+// admit refuses. The point's token is the only credential; the invoker, the
+// structure and the deadline all come from the parent's witnessed admission.
+//
+// Two configurations are read, each for one thing. The STRUCTURE (which roles
+// and workflows exist, who may start what, how deep a tree may go) is the
+// snapshot the ROOT was admitted under, found by the config hash the root's
+// admission recorded and carried unchanged down the tree, so a tree runs under
+// one spawn graph whatever is installed after it. The ENABLED-STATE of the
+// agents the child would run is the CURRENT vouched install, so disabling an
+// agent stops new children at once.
+func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResult {
+	records, _, refusal := vouchInstalled(h.host.controlLog, "")
+	if refusal != nil && refusal.Kind != verifyNotOnRecord {
+		if refusal.Transient() {
+			return childAuthRefused(http.StatusServiceUnavailable, "control ledger busy")
+		}
+		return childAuthRefused(http.StatusInternalServerError, "control ledger unreadable: "+refusal.Error())
+	}
+	if control.InAdoptedLineage(records) {
+		return childAuthRefused(http.StatusForbidden, reasonAdmitAdopted)
+	}
+	// Revocation is re-checked on every child: a revoked point is removed by
+	// the fold, so it is refused exactly as one never enrolled is.
+	pt, ok := control.LookupPointByClient(records, req.Point.Issuer, req.Point.Subject)
+	if !ok {
+		return childAuthRefused(http.StatusUnauthorized, "caller is not an enrolled execution point")
+	}
+
+	// The parent must be one of THIS point's admitted runs: the witness is
+	// looked up under the point's own directory, so another point's run is
+	// simply absent. A ledger that does not verify end to end decides nothing.
+	root := filepath.Dir(h.host.controlLog)
+	evs, _, err := points.ReadWitness(root, pt.Name, req.ParentRunID)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, points.ErrBadName) {
+			return childAuthRefused(http.StatusForbidden, "parent run is not an admitted run of this point")
+		}
+		h.host.logger.Error("parent witness unreadable", "parent", req.ParentRunID, "point", pt.Name, "err", err)
+		return childAuthRefused(http.StatusInternalServerError, "parent witness unreadable")
+	}
+	if len(evs) == 0 || evs[0].Kind != points.KindRunAdmitted {
+		return childAuthRefused(http.StatusForbidden, "parent run is not an admitted run of this point")
+	}
+	adm := evs[0]
+	if adm.Point != pt.Name || adm.Binding.RunID != req.ParentRunID {
+		return childAuthRefused(http.StatusForbidden, "parent run is not an admitted run of this point")
+	}
+	parent := adm.Binding
+	invoker := parent.Invoker // from the witnessed admission, never the request
+
+	recordRefusal := func(status int, reason, installHash, agent string) serve.AdmitChildResult {
+		pw, err := points.OpenWitnessExisting(root, pt.Name, req.ParentRunID)
+		if err != nil {
+			if errors.Is(err, ledger.ErrLockHeld) {
+				// Another admission holds the parent: the point can retry. Do
+				// not pretend the refusal was recorded.
+				return childAuthRefused(http.StatusServiceUnavailable, "parent witness busy")
+			}
+			h.host.logger.Error("child refusal could not be recorded", "parent", req.ParentRunID, "err", err)
+			return childAuthRefused(http.StatusInternalServerError, "child refusal could not be recorded")
+		}
+		if err := pw.AppendChildRefused(req.ChildRole, req.ChildWorkflow, reason, installHash, agent); err != nil {
+			_ = pw.Close()
+			h.host.logger.Error("child refusal could not be recorded", "parent", req.ParentRunID, "err", err)
+			return childAuthRefused(http.StatusInternalServerError, "child refusal could not be recorded")
+		}
+		if err := pw.Close(); err != nil {
+			h.host.logger.Warn("parent witness close failed; the refusal is durable", "parent", req.ParentRunID, "err", err)
+		}
+		return serve.AdmitChildResult{Refused: true, Status: status, Reason: reason, RecordedOnParent: true}
+	}
+
+	for _, e := range evs[1:] {
+		if e.Kind == points.KindRunClosed {
+			return recordRefusal(http.StatusConflict, points.ReasonChildParentClosed, "", "")
+		}
+	}
+	now := h.clock()
+	if adm.ChildDeadline.IsZero() || now.After(adm.ChildDeadline) {
+		return recordRefusal(http.StatusConflict, points.ReasonChildDeadline, "", "")
+	}
+
+	// The current vouched install supplies the enabled-state and the install
+	// hash. A host that cannot resolve one decides nothing.
+	_, currentReg, currentHash, installed, errs, unverified := resolveRunConfig(h.host.controlLog, "", verifyAndAdvance)
+	switch {
+	case unverified != nil && unverified.Transient():
+		return childAuthRefused(http.StatusServiceUnavailable, "configuration busy")
+	case unverified != nil:
+		return childAuthRefused(http.StatusInternalServerError, "installed configuration not verified: "+unverified.Error())
+	case len(errs) > 0:
+		return childAuthRefused(http.StatusInternalServerError, "installed configuration invalid: "+errs[0].Error())
+	case !installed || currentReg == nil || currentHash == "":
+		return childAuthRefused(http.StatusInternalServerError, "no configuration installed")
+	}
+
+	// The structure comes from the root's snapshot. Its load error can name a
+	// host path, so it goes to the operator log scrubbed and the record gets a
+	// fixed reason.
+	rootHash := adm.ConfigHash
+	var (
+		rootCfg config.Config
+		rootReg *registry.Registry
+	)
+	if !rootHashShape.MatchString(rootHash) {
+		h.host.logger.Warn("root snapshot hash malformed", "parent", req.ParentRunID)
+		return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildSnapshotGone, currentHash, "")
+	}
+	roots := runRoots(h.host.controlLog, "", h.host.logDir, h.host.artifactDir, "")
+	rootCfg, err = config.LoadSnapshotByHash(installedStore(h.host.controlLog), rootHash)
+	if err != nil {
+		h.host.logger.Warn("root snapshot unavailable", "parent", req.ParentRunID, "err", roots.recordedReason(err))
+		return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildSnapshotGone, currentHash, "")
+	}
+	var verrs []registry.ValidationError
+	if rootReg, verrs = registry.Build(rootCfg); len(verrs) > 0 {
+		h.host.logger.Warn("root snapshot does not build", "parent", req.ParentRunID, "problems", len(verrs))
+		return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildSnapshotGone, currentHash, "")
+	}
+
+	// Structure gate. AdmitKind ends with the disabled check against the ROOT
+	// snapshot's enabled-state, which is stale by design here: that refusal
+	// kind means authorization passed, and the live check below decides. Its
+	// reason text names the request, so no AdmitKind reason is recorded.
+	// RefuseSpawnOnlyRoot is a root-only guard and does not apply: a child may
+	// legitimately be a spawn-only agent.
+	if _, kind, ok := engine.AdmitKind(rootReg, req.ChildRole, req.ChildWorkflow, invoker); !ok && kind != engine.RefuseConfigState {
+		return recordRefusal(http.StatusForbidden, points.ReasonChildNotAllowed, currentHash, "")
+	}
+	// The pre-run gate every spawned child passes in process: an on-behalf-of
+	// workflow needs the invoker's verified token, which an asserted invoker
+	// does not have.
+	if _, refused := preRunRefusal(rootCfg, rootReg, req.ChildWorkflow, invoker); refused {
+		return recordRefusal(http.StatusForbidden, points.ReasonChildNotAllowed, currentHash, "")
+	}
+	if !spawnReachable(rootReg, adm.IsAsk, parent, req.ChildRole, req.ChildWorkflow) {
+		return recordRefusal(http.StatusForbidden, points.ReasonChildNotAllowed, currentHash, "")
+	}
+	if parent.Depth+1 > rootCfg.Gateway.Spawn.MaxDepth {
+		return recordRefusal(http.StatusForbidden, points.ReasonChildDepth, currentHash, "")
+	}
+	// TODO(next task): tree-total spawn cap (max_total_spawns across the whole
+	// tree) slots in here, counted from the tree's witnesses under one
+	// exclusive section with the append below.
+
+	// Enabled-state, live: every agent a step of the child's workflow names (by
+	// the root snapshot's step list) must be present and enabled now.
+	wf, ok := rootReg.Workflow(req.ChildWorkflow)
+	if !ok { // AdmitKind passed, so unreachable; refuse rather than skip the check
+		return recordRefusal(http.StatusForbidden, points.ReasonChildNotAllowed, currentHash, "")
+	}
+	for _, st := range wf.Steps {
+		if a, ok := currentReg.Agent(st.Agent); !ok || !a.IsEnabled() {
+			return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildAgentDisabled, currentHash, st.Agent)
+		}
+	}
+
+	var (
+		w *points.WitnessLog
+		b engine.Binding
+	)
+	for range 3 {
+		id := engine.NewRunID()
+		if _, err := os.Stat(points.WitnessPath(root, pt.Name, id)); err == nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(h.host.logDir, id+".jsonl")); err == nil {
+			continue
+		}
+		// Linked under the parent exactly as the engine links a spawned child
+		// (engine.Binding.linkedTo is unexported): the parent's run id, and its
+		// depth plus one.
+		b = engine.Binding{
+			Invoker: invoker, Role: req.ChildRole, Workflow: req.ChildWorkflow, RunID: id,
+			ParentRunID: parent.RunID, Depth: parent.Depth + 1,
+		}
+		w, err = points.OpenWitness(root, pt.Name, b)
+		if errors.Is(err, points.ErrWitnessExists) {
+			continue
+		}
+		break
+	}
+	if w == nil {
+		h.host.logger.Error("child admission witness could not be opened", "err", err)
+		return childAuthRefused(http.StatusInternalServerError, "witness ledger could not be opened")
+	}
+	expiresAt := now.Add(admissionWindow)
+	// The child's configuration hash is the ROOT's, propagated; its install
+	// hash is the current install that supplied the enabled-state. It inherits
+	// the root's child deadline, and is never itself an ask root.
+	if err := w.AppendAdmitted(rootHash, pt.Class, currentHash, expiresAt, adm.ChildDeadline, false); err != nil {
+		_ = w.Close()
+		_ = os.Remove(points.WitnessPath(root, pt.Name, b.RunID))
+		h.host.logger.Error("child admission could not be witnessed", "err", err)
+		return childAuthRefused(http.StatusInternalServerError, "admission could not be witnessed")
+	}
+	if err := w.Close(); err != nil {
+		h.host.logger.Warn("child admission witness close failed; the record is durable", "run", b.RunID, "err", err)
+	}
+	return serve.AdmitChildResult{
+		OK: true, ChildRunID: b.RunID, Binding: b, Depth: b.Depth, InstallHash: currentHash, ConfigHash: rootHash, ExpiresAt: expiresAt,
+	}
+}
+
+// spawnReachable reports whether (role, workflow) is a child the parent may
+// start under reg, the root's registry. An ask root's authority is the
+// orchestrator agent's may_spawn; any other parent's is the may_spawn of the
+// agents named by the steps of the workflow it runs.
+func spawnReachable(reg *registry.Registry, parentIsAsk bool, parent engine.Binding, role, workflow string) bool {
+	if parentIsAsk {
+		orch, ok := reg.Agent(orchestratorAgent)
+		return ok && orch.MaySpawnTarget(role, workflow)
+	}
+	wf, ok := reg.Workflow(parent.Workflow)
+	if !ok {
+		return false
+	}
+	for _, st := range wf.Steps {
+		if a, ok := reg.Agent(st.Agent); ok && a.MaySpawnTarget(role, workflow) {
+			return true
+		}
+	}
+	return false
 }

@@ -516,8 +516,8 @@ const (
 	AdmitOutcomeUnavailable  = "unavailable"
 )
 
-// AdmitResponse is the JSON body of every POST /v1/admit answer that reaches
-// the admission handler. Outcome says which of four things happened: admitted
+// AdmitResponse is the JSON body of every POST /v1/admit and POST
+// /v1/admit/child answer that reaches an admission handler. Outcome says which of four things happened: admitted
 // (the run fields are set), refused (policy said no; Reason and, when the
 // refusal was recorded, RecordedRunID), unauthorized (the caller or point is
 // not allowed), or unavailable (try again later). Reason is a fixed string,
@@ -531,4 +531,19 @@ type AdmitResponse struct {
 	ExpiresAt     time.Time      `json:"expires_at,omitzero"`
 	Reason        string         `json:"reason,omitempty"`
 	RecordedRunID string         `json:"recorded_run_id,omitempty"`
+	// Depth and InstallHash are set on an admitted child only: its depth in
+	// the delegation tree, and the hash of the install that supplied the
+	// enabled-state for the decision.
+	Depth       int    `json:"depth,omitempty"`
+	InstallHash string `json:"install_hash,omitempty"`
+}
+
+// AdmitChildRequest is the JSON body of POST /v1/admit/child: the parent run
+// (one of the calling point's own admitted runs) and the child asked for.
+// There is no invoker or configuration hash; the host takes both from the
+// parent's admission.
+type AdmitChildRequest struct {
+	ParentRunID string `json:"parent_run_id"`
+	Role        string `json:"role"`
+	Workflow    string `json:"workflow"`
 }

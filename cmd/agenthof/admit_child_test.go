@@ -1,0 +1,566 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/agenthof/agenthof/internal/config"
+	"github.com/agenthof/agenthof/internal/identity"
+	"github.com/agenthof/agenthof/internal/points"
+	"github.com/agenthof/agenthof/internal/serve"
+)
+
+// childExtra turns the admit fixture into one with a spawn policy, a lead
+// agent (root-able) that may start kid and gated children, a kid that may
+// start more kids (so depth alone can refuse), a solo agent nobody may spawn,
+// and an ask orchestrator that may start kid.
+func childExtra() map[string]string {
+	ep := "endpoint: http://localhost:9\n"
+	return map[string]string{
+		"gateway.yaml":             mcpGateway + "spawn:\n  max_depth: 1\n  max_parallel: 2\n  max_total_spawns: 4\nspawn_supervisor: unix:///run/agenthof-spawn/spawn.sock\n",
+		"agents/lead.yaml":         "name: lead\n" + ep + "may_spawn:\n  - role: kid\n    workflow: kid-wf\n  - role: gated\n    workflow: gated-wf\n",
+		"agents/kid.yaml":          "name: kid\n" + ep + "may_spawn:\n  - role: kid\n    workflow: kid-wf\n",
+		"agents/solo.yaml":         "name: solo\n" + ep,
+		"agents/gatedagent.yaml":   "name: gatedagent\n" + ep,
+		"agents/orchestrator.yaml": "name: orchestrator\n" + ep + "may_spawn:\n  - role: kid\n    workflow: kid-wf\n",
+		"agents/front.yaml":        "name: front\n" + ep,
+		"workflows/lead-wf.yaml":   "name: lead-wf\nsteps:\n  - {name: s, agent: lead}\n",
+		"workflows/kid-wf.yaml":    "name: kid-wf\nsteps:\n  - {name: s, agent: kid}\n",
+		"workflows/solo-wf.yaml":   "name: solo-wf\nsteps:\n  - {name: s, agent: solo}\n",
+		"workflows/gated-wf.yaml":  "name: gated-wf\nsteps:\n  - {name: s, agent: gatedagent}\n",
+		"workflows/ask.yaml":       "name: ask\nsteps:\n  - {name: s, agent: front}\n",
+		"roles/lead-role.yaml":     "name: lead-role\nworkflows: [lead-wf]\nallowed_groups: [eng]\n",
+		"roles/kid.yaml":           "name: kid\nworkflows: [kid-wf]\nallowed_groups: [eng]\n",
+		"roles/solo-role.yaml":     "name: solo-role\nworkflows: [solo-wf]\nallowed_groups: [eng]\n",
+		"roles/gated.yaml":         "name: gated\nworkflows: [gated-wf]\nallowed_groups: [ops]\n",
+		"roles/orchestrator.yaml":  "name: orchestrator\nworkflows: [ask]\nallowed_groups: [eng]\n",
+	}
+}
+
+func childEnv(t *testing.T) *admitEnv { return admitSetupWith(t, childExtra()) }
+
+var orgPoint = identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+
+// root admits a lead-wf root run for p-org.
+func (e *admitEnv) root(t *testing.T) serve.AdmitRootResult {
+	t.Helper()
+	req := e.req(t)
+	req.Role, req.Workflow = "lead-role", "lead-wf"
+	got := e.h.AdmitRoot(req)
+	if !got.OK {
+		t.Fatalf("root admission: %+v", got)
+	}
+	return got
+}
+
+func (e *admitEnv) askRoot(t *testing.T) serve.AdmitRootResult {
+	t.Helper()
+	req := e.req(t)
+	req.IsAsk = true
+	got := e.h.AdmitRoot(req)
+	if !got.OK {
+		t.Fatalf("ask root admission: %+v", got)
+	}
+	return got
+}
+
+func childOf(parent, role, wf string) serve.AdmitChildRequest {
+	return serve.AdmitChildRequest{Point: orgPoint, ParentRunID: parent, ChildRole: role, ChildWorkflow: wf}
+}
+
+func (e *admitEnv) witness(t *testing.T, point, run string) []points.WitnessEvent {
+	t.Helper()
+	evs, _, err := points.ReadWitness(filepath.Dir(e.ctl), point, run)
+	if err != nil {
+		t.Fatalf("witness %s: %v", run, err)
+	}
+	return evs
+}
+
+func (e *admitEnv) witnessCount(t *testing.T) int {
+	t.Helper()
+	m, _ := filepath.Glob(filepath.Join(filepath.Dir(e.ctl), "points", "*", "witness", "*"))
+	return len(m)
+}
+
+func wantChildAuthRefused(t *testing.T, got serve.AdmitChildResult, status int) {
+	t.Helper()
+	if got.OK || got.Refused || !got.AuthRefused || got.Status != status || got.LogReason == "" {
+		t.Fatalf("want auth-level %d, got %+v", status, got)
+	}
+}
+
+// wantChildRefused asserts a policy refusal recorded as the parent witness's
+// last record, with the given fixed reason, and returns that record.
+func (e *admitEnv) wantChildRefused(t *testing.T, got serve.AdmitChildResult, parent, point, reason string, status int) points.WitnessEvent {
+	t.Helper()
+	if got.OK || got.AuthRefused || !got.Refused || !got.RecordedOnParent || got.Reason != reason || got.Status != status {
+		t.Fatalf("want recorded refusal %q (%d), got %+v", reason, status, got)
+	}
+	evs := e.witness(t, point, parent)
+	last := evs[len(evs)-1]
+	if last.Kind != points.KindChildRefused || last.Reason != reason {
+		t.Fatalf("parent witness tail %+v, want child_refused %q", last, reason)
+	}
+	return last
+}
+
+func TestAdmitChildHappyAdmitsUnderTheParentAndLeavesItUntouched(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if !got.OK {
+		t.Fatalf("want admitted, got %+v", got)
+	}
+	if got.Depth != 1 || got.ConfigHash != root.ConfigHash || got.InstallHash != e.hash(t) || !got.ExpiresAt.Equal(e.now.Add(admissionWindow)) {
+		t.Fatalf("result %+v", got)
+	}
+	b := got.Binding
+	if b.RunID != got.ChildRunID || b.ParentRunID != root.RunID || b.Depth != 1 || b.Role != "kid" || b.Workflow != "kid-wf" ||
+		b.Invoker.Subject != userInvoker || b.Invoker.Issuer != admitIssuer {
+		t.Fatalf("binding %+v", b)
+	}
+	if got.ChildRunID == root.RunID {
+		t.Fatal("the child reused the parent's run id")
+	}
+	evs := e.witness(t, "p-org", got.ChildRunID)
+	if len(evs) != 1 || evs[0].Kind != points.KindRunAdmitted {
+		t.Fatalf("child witness %+v", evs)
+	}
+	a := evs[0]
+	parent := e.witness(t, "p-org", root.RunID)
+	if !reflect.DeepEqual(a.Binding, b) || a.ConfigHash != root.ConfigHash || a.InstallHash != e.hash(t) || a.Point != "p-org" || a.Class != "org-operated" ||
+		a.IsAsk || !a.ChildDeadline.Equal(parent[0].ChildDeadline) || !a.ExpiresAt.Equal(got.ExpiresAt) {
+		t.Fatalf("run_admitted %+v", a)
+	}
+	if len(parent) != 1 {
+		t.Fatalf("the parent witness was touched: %+v", parent)
+	}
+	// No run ledger: admission only witnesses.
+	if _, err := os.Stat(filepath.Join(e.logDir, got.ChildRunID+".jsonl")); err == nil {
+		t.Fatal("a run ledger was written")
+	}
+}
+
+func TestAdmitChildOfAnAskRootUsesTheOrchestratorsMaySpawn(t *testing.T) {
+	e := childEnv(t)
+	root := e.askRoot(t)
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if !got.OK || got.Binding.Depth != 1 {
+		t.Fatalf("want the orchestrator's pick admitted, got %+v", got)
+	}
+	if !e.witness(t, "p-org", root.RunID)[0].IsAsk || e.witness(t, "p-org", got.ChildRunID)[0].IsAsk {
+		t.Fatal("ask flag: the root is an ask, the spawned child never is")
+	}
+	// lead's may_spawn does not apply to an ask root: gated is on lead's list,
+	// not the orchestrator's, and solo is on neither.
+	for _, c := range [][2]string{{"gated", "gated-wf"}, {"solo-role", "solo-wf"}} {
+		r := e.h.AdmitChild(childOf(root.RunID, c[0], c[1]))
+		e.wantChildRefused(t, r, root.RunID, "p-org", points.ReasonChildNotAllowed, http.StatusForbidden)
+	}
+}
+
+func TestAdmitChildRevokedPointIsAuthRefusedAndNothingIsWritten(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	before := e.witnessCount(t)
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	wantChildAuthRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), http.StatusUnauthorized)
+	if e.witnessCount(t) != before || len(e.witness(t, "p-org", root.RunID)) != 1 {
+		t.Fatal("a revoked point's request wrote a record")
+	}
+}
+
+func TestAdmitChildUnknownPointIsAuthRefused(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	req := childOf(root.RunID, "kid", "kid-wf")
+	req.Point = identity.Workload{Issuer: admitIssuer, Subject: "nobody"}
+	wantChildAuthRefused(t, e.h.AdmitChild(req), http.StatusUnauthorized)
+}
+
+func TestAdmitChildAdoptedLineageIsAuthRefused(t *testing.T) {
+	h := adoptedRoot(t)
+	host := newAdmitHost(h.Ctl, filepath.Join(t.TempDir(), "runs"), time.Now())
+	got := host.AdmitChild(childOf("r-abc", "kid", "kid-wf"))
+	wantChildAuthRefused(t, got, http.StatusForbidden)
+	if !strings.Contains(got.LogReason, "adopted") {
+		t.Fatalf("reason %q", got.LogReason)
+	}
+}
+
+func TestAdmitChildParentThatIsNotThisPointsAdmittedRunIsAuthRefused(t *testing.T) {
+	e := childEnv(t)
+	// A root admitted for the OTHER point.
+	req := e.req(t)
+	req.Point = identity.Workload{Issuer: admitIssuer, Subject: "client-user"}
+	req.Role, req.Workflow = "lead-role", "lead-wf"
+	other := e.h.AdmitRoot(req)
+	if !other.OK {
+		t.Fatalf("other root: %+v", other)
+	}
+	_ = e.root(t)
+	before := e.witnessCount(t)
+	for name, parent := range map[string]string{
+		"another point's run": other.RunID,
+		"unknown run":         "r-deadbeef00",
+		"unsafe run id":       "a/b",
+		"dotdot":              "..",
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantChildAuthRefused(t, e.h.AdmitChild(childOf(parent, "kid", "kid-wf")), http.StatusForbidden)
+		})
+	}
+	if e.witnessCount(t) != before || len(e.witness(t, "p-user", other.RunID)) != 1 {
+		t.Fatal("a refusal was written to a witness the caller does not own")
+	}
+}
+
+func TestAdmitChildRefusesAParentWhoseWitnessDoesNotOpenWithItsAdmission(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	// Truncate the parent to a torn tail: the chain no longer verifies, so
+	// nothing may be decided from the prefix.
+	p := points.WitnessPath(filepath.Dir(e.ctl), "p-org", root.RunID)
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("{\"prev\":\"x\""); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if got.OK || got.Refused || !got.AuthRefused {
+		t.Fatalf("want fail-closed auth-level refusal, got %+v", got)
+	}
+}
+
+func TestAdmitChildClosedParentIsRecordedAsAChildRefusal(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	w, err := points.OpenWitnessExisting(filepath.Dir(e.ctl), "p-org", root.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendClosed(3, "abc", "succeeded"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildParentClosed, http.StatusConflict)
+	if e.witnessCount(t) != 1 {
+		t.Fatal("a child witness was created for a closed parent")
+	}
+}
+
+func TestAdmitChildAfterTheDeadlineIsRecorded(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	e.h.now = func() time.Time { return e.now.Add(childWindow + time.Second) }
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildDeadline, http.StatusConflict)
+	// Non-vacuous: the same request inside the window is admitted.
+	e.h.now = func() time.Time { return e.now.Add(childWindow - time.Second) }
+	if got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")); !got.OK {
+		t.Fatalf("inside the window: %+v", got)
+	}
+}
+
+func TestAdmitChildStructureRefusalsAreRecordedWithAFixedReason(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	for name, c := range map[string][2]string{
+		"not on may_spawn":          {"solo-role", "solo-wf"},
+		"unknown role":              {"no-such-role-\x01zz", "kid-wf"},
+		"role does not own wf":      {"kid", "solo-wf"},
+		"invoker lacks role groups": {"gated", "gated-wf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := e.witnessCount(t)
+			got := e.h.AdmitChild(childOf(root.RunID, c[0], c[1]))
+			last := e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildNotAllowed, http.StatusForbidden)
+			if strings.Contains(last.Reason, "solo") || strings.Contains(last.Reason, "no-such-role") {
+				t.Fatalf("the reason echoes the request: %q", last.Reason)
+			}
+			if last.InstallHash != e.hash(t) {
+				t.Fatalf("the refusal does not carry the current install hash: %q", last.InstallHash)
+			}
+			if e.witnessCount(t) != before {
+				t.Fatal("a refused child created a witness")
+			}
+		})
+	}
+}
+
+func TestAdmitChildAgainstTheRootSnapshotNotTheCurrentStructure(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	// A later install drops lead's may_spawn: the spawn graph in force for
+	// this tree is the root's snapshot, so the child is still reachable.
+	writeTree(t, e.cfgDir, map[string]string{"agents/lead.yaml": "name: lead\nendpoint: http://localhost:9\n"})
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	if e.hash(t) == root.ConfigHash {
+		t.Fatal("the later install did not change the hash")
+	}
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if !got.OK {
+		t.Fatalf("a structural edit in a later install must not refuse: %+v", got)
+	}
+	if got.ConfigHash != root.ConfigHash || got.InstallHash != e.hash(t) || got.InstallHash == got.ConfigHash {
+		t.Fatalf("hashes: config=%s install=%s root=%s", got.ConfigHash, got.InstallHash, root.ConfigHash)
+	}
+	// Non-vacuity: a root admitted under the NEW install cannot spawn kid.
+	root2 := e.root(t)
+	r := e.h.AdmitChild(childOf(root2.RunID, "kid", "kid-wf"))
+	e.wantChildRefused(t, r, root2.RunID, "p-org", points.ReasonChildNotAllowed, http.StatusForbidden)
+}
+
+func disableKid(t *testing.T, e *admitEnv, verb string) {
+	t.Helper()
+	var out bytes.Buffer
+	if code := cmdRegistry([]string{verb, "kid", "--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("%s: %d\n%s", verb, code, out.String())
+	}
+}
+
+func TestAdmitChildAgentDisabledInTheCurrentInstallIsRecordedWithThatInstall(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	disableKid(t, e, "disable")
+	if e.hash(t) == root.ConfigHash {
+		t.Fatal("disable did not install")
+	}
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	last := e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildAgentDisabled, http.StatusUnprocessableEntity)
+	if last.Agent != "kid" || last.InstallHash != e.hash(t) || last.InstallHash == root.ConfigHash || last.AskedRole != "kid" || last.AskedWorkflow != "kid-wf" {
+		t.Fatalf("child_refused %+v", last)
+	}
+	if e.witnessCount(t) != 1 {
+		t.Fatal("a child witness was created for a disabled agent")
+	}
+	// Re-enabling admits again: the state read is live.
+	disableKid(t, e, "enable")
+	if got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")); !got.OK {
+		t.Fatalf("after enable: %+v", got)
+	}
+}
+
+func TestAdmitChildDisabledAtRootTimeButEnabledNowIsAdmitted(t *testing.T) {
+	e := childEnv(t)
+	disableKid(t, e, "disable")
+	root := e.root(t)
+	disableKid(t, e, "enable")
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if !got.OK || got.InstallHash != e.hash(t) || got.InstallHash == root.ConfigHash {
+		t.Fatalf("the root snapshot's enabled-state must not decide: %+v", got)
+	}
+}
+
+func TestAdmitChildAgentAbsentFromTheCurrentInstallIsRefusedAsDisabled(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	// A later install without kid at all.
+	for _, rel := range []string{"agents/kid.yaml", "workflows/kid-wf.yaml", "roles/kid.yaml"} {
+		if err := os.Remove(filepath.Join(e.cfgDir, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTree(t, e.cfgDir, map[string]string{
+		"agents/lead.yaml":         "name: lead\nendpoint: http://localhost:9\nmay_spawn:\n  - role: gated\n    workflow: gated-wf\n",
+		"agents/orchestrator.yaml": "name: orchestrator\nendpoint: http://localhost:9\n",
+	})
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	last := e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildAgentDisabled, http.StatusUnprocessableEntity)
+	if last.Agent != "kid" || last.InstallHash != e.hash(t) {
+		t.Fatalf("child_refused %+v", last)
+	}
+}
+
+func TestAdmitChildRootSnapshotGoneIsRecordedWithoutAHostPath(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	var out bytes.Buffer
+	writeTree(t, e.cfgDir, map[string]string{"agents/solo.yaml": "name: solo\nendpoint: http://localhost:9/changed\n"})
+	if code := cmdApply([]string{"--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	snap := config.SnapshotDir(installedStore(e.ctl), root.ConfigHash)
+	if err := os.RemoveAll(snap); err != nil {
+		t.Fatal(err)
+	}
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	last := e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildSnapshotGone, http.StatusUnprocessableEntity)
+	raw, err := os.ReadFile(points.WitnessPath(filepath.Dir(e.ctl), "p-org", root.RunID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{filepath.Dir(e.ctl), os.TempDir(), "/var/", "/private/"} {
+		if strings.Contains(string(raw), leak) || strings.Contains(got.Reason, leak) || strings.Contains(last.Reason, leak) {
+			t.Fatalf("a host path %q reached the recorded refusal:\n%s", leak, raw)
+		}
+	}
+}
+
+func TestAdmitChildTamperedRootSnapshotIsRecordedAsUnavailable(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	// A second install, so the tampered snapshot is the ROOT's and not the
+	// current install (whose own verification would fail first).
+	writeTree(t, e.cfgDir, map[string]string{"agents/solo.yaml": "name: solo\nendpoint: http://localhost:9/changed\n"})
+	var out bytes.Buffer
+	if code := cmdApply([]string{"--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+		t.Fatalf("apply: %d\n%s", code, out.String())
+	}
+	if err := os.WriteFile(filepath.Join(config.SnapshotDir(installedStore(e.ctl), root.ConfigHash), "agents", "lead.yaml"),
+		[]byte("name: lead\nendpoint: http://localhost:9\nmay_spawn:\n  - role: solo-role\n    workflow: solo-wf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := e.h.AdmitChild(childOf(root.RunID, "solo-role", "solo-wf"))
+	e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildSnapshotGone, http.StatusUnprocessableEntity)
+}
+
+func TestAdmitChildOnBehalfOfWorkflowNeedsAVerifiedInvoker(t *testing.T) {
+	extra := childExtra()
+	extra["gateway.yaml"] = mcpGateway + "  crm:\n    kind: mcp\n    url: https://mcp.example.com/\n    credential_source: static_env\n    grant_type: token_exchange\n" +
+		"    client_auth: client_secret_basic\n    token_endpoint: https://idp.example.com/token\n    audience: https://mcp.example.com\n" +
+		"    client_id_env: TE_ID\n    client_secret_env: TE_SECRET\n" +
+		"spawn:\n  max_depth: 1\n  max_parallel: 2\n  max_total_spawns: 4\nspawn_supervisor: unix:///run/agenthof-spawn/spawn.sock\n"
+	extra["agents/lead.yaml"] = "name: lead\nendpoint: http://localhost:9\nmay_spawn:\n  - role: obo\n    workflow: crm\n"
+	extra["agents/planner.yaml"] = "name: planner\nendpoint: http://localhost:9\ntools:\n  - resource: crm\n    tools: [\"*\"]\n    mode: read-write\n"
+	extra["workflows/crm.yaml"] = "name: crm\nsteps:\n  - name: plan\n    agent: planner\n"
+	extra["roles/obo.yaml"] = "name: obo\nworkflows: [crm]\nallowed_groups: [eng]\n"
+	e := admitSetupWith(t, extra)
+	// A verified (oidc) invoker's tree may start it.
+	good := e.root(t)
+	if got := e.h.AdmitChild(childOf(good.RunID, "obo", "crm")); !got.OK {
+		t.Fatalf("oidc invoker: %+v", got)
+	}
+	// An asserted invoker's tree may not: the same gate a spawned child passes in process.
+	req := e.req(t)
+	req.Role, req.Workflow = "lead-role", "lead-wf"
+	req.Invoker = identity.Static(userInvoker)
+	req.Invoker.Groups = []string{"eng"}
+	weak := e.h.AdmitRoot(req)
+	if !weak.OK {
+		t.Fatalf("asserted root: %+v", weak)
+	}
+	got := e.h.AdmitChild(childOf(weak.RunID, "obo", "crm"))
+	e.wantChildRefused(t, got, weak.RunID, "p-org", points.ReasonChildNotAllowed, http.StatusForbidden)
+}
+
+func TestAdmitChildDepthCapRefusesTheGrandchild(t *testing.T) {
+	e := childEnv(t) // max_depth: 1
+	root := e.root(t)
+	child := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if !child.OK {
+		t.Fatalf("child: %+v", child)
+	}
+	// kid may spawn kid, so reachability passes: only the depth refuses.
+	got := e.h.AdmitChild(childOf(child.ChildRunID, "kid", "kid-wf"))
+	e.wantChildRefused(t, got, child.ChildRunID, "p-org", points.ReasonChildDepth, http.StatusForbidden)
+	if len(e.witness(t, "p-org", root.RunID)) != 1 {
+		t.Fatal("the refusal landed on the root rather than the asking parent")
+	}
+}
+
+func TestAdmitChildGrandchildWithinDepthIsLinkedToItsParent(t *testing.T) {
+	extra := childExtra()
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_depth: 1", "max_depth: 2", 1)
+	e := admitSetupWith(t, extra)
+	root := e.root(t)
+	child := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	grand := e.h.AdmitChild(childOf(child.ChildRunID, "kid", "kid-wf"))
+	if !child.OK || !grand.OK || grand.Depth != 2 || grand.Binding.ParentRunID != child.ChildRunID || grand.ConfigHash != root.ConfigHash {
+		t.Fatalf("child %+v grandchild %+v", child, grand)
+	}
+}
+
+func TestAdmitChildContendedParentIsTransientNotAFakeRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out the witness lock timeout")
+	}
+	e := childEnv(t)
+	root := e.root(t)
+	held, err := points.OpenWitnessExisting(filepath.Dir(e.ctl), "p-org", root.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	got := e.h.AdmitChild(childOf(root.RunID, "solo-role", "solo-wf"))
+	wantChildAuthRefused(t, got, http.StatusServiceUnavailable)
+	_ = held.Close()
+	if n := len(e.witness(t, "p-org", root.RunID)); n != 1 {
+		t.Fatalf("a refusal was recorded though the parent could not be opened: %d records", n)
+	}
+}
+
+func TestAdmitChildConcurrentRefusalsKeepTheParentChainWhole(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	const n = 5
+	var wg sync.WaitGroup
+	res := make([]serve.AdmitChildResult, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res[i] = e.h.AdmitChild(childOf(root.RunID, "solo-role", "solo-wf"))
+		}()
+	}
+	wg.Wait()
+	for _, r := range res {
+		if !r.Refused || !r.RecordedOnParent {
+			t.Fatalf("concurrent refusal: %+v", r)
+		}
+	}
+	evs := e.witness(t, "p-org", root.RunID) // chain-verifies end to end
+	if len(evs) != 1+n {
+		t.Fatalf("parent witness has %d records, want %d", len(evs), 1+n)
+	}
+}
+
+func TestAdmitChildConcurrentAdmissionsKeepEveryWitnessWhole(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	const n = 6
+	var wg sync.WaitGroup
+	res := make([]serve.AdmitChildResult, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res[i] = e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+		}()
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for _, r := range res {
+		if !r.OK || seen[r.ChildRunID] {
+			t.Fatalf("concurrent admit: %+v (dup=%v)", r, seen[r.ChildRunID])
+		}
+		seen[r.ChildRunID] = true
+		if evs := e.witness(t, "p-org", r.ChildRunID); len(evs) != 1 {
+			t.Fatalf("child witness %+v", evs)
+		}
+	}
+	if len(e.witness(t, "p-org", root.RunID)) != 1 {
+		t.Fatal("the parent witness changed")
+	}
+}

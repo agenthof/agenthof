@@ -47,22 +47,8 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 		return
 	}
 
-	wl, err := s.authPoint(r)
-	if err != nil {
-		if errors.Is(err, errPointNotConfigured) {
-			s.logger.Warn("admission unavailable", "reason", "point authentication not configured", "path", r.URL.Path)
-			admitAnswer(w, http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "admission is not available")
-			return
-		}
-		if errors.Is(err, identity.ErrProviderUnavailable) {
-			// An outage is not the token's fault.
-			s.logger.Warn("admission unavailable", "reason", "identity provider unavailable", "path", r.URL.Path)
-			w.Header().Set("Retry-After", "1")
-			admitAnswer(w, http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "identity provider unavailable")
-			return
-		}
-		s.logger.Warn("request rejected", "reason", "point authorization failed", "path", r.URL.Path)
-		admitAnswer(w, http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "unauthorized")
+	wl, ok := s.authPointOrAnswer(w, r)
+	if !ok {
 		return
 	}
 
@@ -110,4 +96,98 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 // prose.
 func admitAnswer(w http.ResponseWriter, status int, outcome, reason string) {
 	writeJSON(w, status, apiclient.AdmitResponse{Outcome: outcome, Reason: reason})
+}
+
+// authPointOrAnswer verifies the point's own token and, when it cannot, writes
+// the fixed answer: 503 when the leg is unconfigured or the identity provider
+// is down, else a fixed 401. The token is never echoed or ledgered.
+func (s *Server) authPointOrAnswer(w http.ResponseWriter, r *http.Request) (identity.Workload, bool) {
+	wl, err := s.authPoint(r)
+	if err == nil {
+		return wl, true
+	}
+	if errors.Is(err, errPointNotConfigured) {
+		s.logger.Warn("admission unavailable", "reason", "point authentication not configured", "path", r.URL.Path)
+		admitAnswer(w, http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "admission is not available")
+		return identity.Workload{}, false
+	}
+	if errors.Is(err, identity.ErrProviderUnavailable) {
+		// An outage is not the token's fault.
+		s.logger.Warn("admission unavailable", "reason", "identity provider unavailable", "path", r.URL.Path)
+		w.Header().Set("Retry-After", "1")
+		admitAnswer(w, http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "identity provider unavailable")
+		return identity.Workload{}, false
+	}
+	s.logger.Warn("request rejected", "reason", "point authorization failed", "path", r.URL.Path)
+	admitAnswer(w, http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "unauthorized")
+	return identity.Workload{}, false
+}
+
+// admitChild is POST /v1/admit/child, authenticated by the point's own token
+// alone: the invoker is the one the parent run was admitted for, so the
+// request names none. Order: the drain gate, the point's token, the shape of
+// the body (the parent run id is checked before any path is built from it),
+// then the host decides. Nothing is ledgered here: the host records its own
+// refusals.
+func (s *Server) admitChild(w http.ResponseWriter, r *http.Request) {
+	release, ok := s.admit()
+	if !ok {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
+
+	wl, ok := s.authPointOrAnswer(w, r)
+	if !ok {
+		return
+	}
+	var req apiclient.AdmitChildRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRunBody)).Decode(&req); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+		return
+	}
+	if !runIDPattern.MatchString(req.ParentRunID) || !validName(req.Role) || !validName(req.Workflow) {
+		http.Error(w, "parent_run_id must be a run id, and role and workflow non-empty printable names", http.StatusBadRequest)
+		return
+	}
+
+	res := s.cfg.Admit.AdmitChild(AdmitChildRequest{
+		Point: wl, ParentRunID: req.ParentRunID, ChildRole: req.Role, ChildWorkflow: req.Workflow,
+		Origin: originFrom(r, s.cfg.ServerHost),
+	})
+	switch {
+	case res.OK:
+		s.logger.Info("child run admitted", "run", res.ChildRunID, "parent", req.ParentRunID, "depth", res.Depth, "point_subject", wl.Subject)
+		writeJSON(w, http.StatusAccepted, apiclient.AdmitResponse{
+			Outcome: apiclient.AdmitOutcomeAdmitted, RunID: res.ChildRunID, Binding: res.Binding, ConfigHash: res.ConfigHash,
+			ExpiresAt: res.ExpiresAt, Depth: res.Depth, InstallHash: res.InstallHash,
+		})
+	case res.AuthRefused:
+		s.logger.Warn("child admission refused", "reason", res.LogReason, "path", r.URL.Path, "parent", req.ParentRunID,
+			"point_subject", wl.Subject, "point_issuer", wl.Issuer)
+		outcome := apiclient.AdmitOutcomeUnauthorized
+		if res.Status >= http.StatusInternalServerError {
+			outcome = apiclient.AdmitOutcomeUnavailable
+		}
+		if res.Status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "1")
+		}
+		admitAnswer(w, res.Status, outcome, strings.ToLower(http.StatusText(res.Status)))
+	case res.Refused:
+		s.logger.Warn("child admission refused and recorded", "parent", req.ParentRunID, "recorded", res.RecordedOnParent,
+			"status", res.Status, "point_subject", wl.Subject, "point_issuer", wl.Issuer)
+		resp := apiclient.AdmitResponse{Outcome: apiclient.AdmitOutcomeRefused, Reason: res.Reason}
+		if res.RecordedOnParent {
+			resp.RecordedRunID = req.ParentRunID
+		}
+		writeJSON(w, res.Status, resp)
+	default:
+		s.logger.Error("admission host returned no outcome", "path", r.URL.Path)
+		admitAnswer(w, http.StatusInternalServerError, apiclient.AdmitOutcomeUnavailable, "admission failed")
+	}
 }
