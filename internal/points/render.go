@@ -64,9 +64,6 @@ func (r Result) Render(w io.Writer) {
 		p("  silent: the control plane has not heard from this point for the run")
 	case StateIncomplete:
 		p("  incomplete (reported): %d lines accepted, no terminal event yet", len(rp.Events))
-		if rp.Integrity == IntegrityTorn {
-			p("  the held ledger ends mid-line")
-		}
 	case StateFinished:
 		p("  finished (reported): %d lines accepted through workflow_finished", len(rp.Events))
 	case StateRefusedRun:
@@ -78,6 +75,9 @@ func (r Result) Render(w io.Writer) {
 		p("  fork: %s", rp.Reason)
 	case StateBroken:
 		p("  broken: %s (line %d)", rp.Reason, rp.Line)
+	}
+	if rp.Present && rp.Integrity == IntegrityTorn {
+		p("  torn: the held ledger ends mid-line; bytes after the accepted lines did not verify")
 	}
 	if rp.Present && rp.Completeness != "" {
 		line := "  completeness (reported): " + rp.Completeness

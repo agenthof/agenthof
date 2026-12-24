@@ -16,7 +16,7 @@ import (
 // print the two evidence classes, witnessed and reported, separately. It reads
 // local ledgers only; the same points.VerifyReport core is what a serve
 // handler would call. Exit: 0 shown without contradiction (including silent
-// and incomplete), 1 a refused line, fork or broken chain, 2 usage or no
+// and incomplete), 1 a refused line, fork or broken chain, 2 usage, bad name or no
 // witnessed admission.
 func cmdAuditReport(args []string, out io.Writer) int {
 	fs := flag.NewFlagSet("audit report", flag.ContinueOnError)
@@ -35,7 +35,7 @@ func cmdAuditReport(args []string, out io.Writer) int {
 	res, err := points.VerifyReport(*root, *point, *runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "audit report: %v\n", err)
-		if errors.Is(err, points.ErrNotVerifiable) {
+		if errors.Is(err, points.ErrNotVerifiable) || errors.Is(err, points.ErrBadName) {
 			return 2
 		}
 		return 1

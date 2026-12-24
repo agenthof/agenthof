@@ -48,6 +48,9 @@ func TestAuditReportCommand(t *testing.T) {
 	if code := cmdAudit([]string{"report", "--point", "p1", "--run", "run-9999", "--control-root", root}, &out); code != 2 {
 		t.Errorf("no witness: code %d", code)
 	}
+	if code := cmdAudit([]string{"report", "--point", "../x", "--run", "run-0001", "--control-root", root}, &out); code != 2 {
+		t.Errorf("bad name: code %d", code)
+	}
 	if code := cmdAudit([]string{"report", "--point", "p1"}, &out); code != 2 {
 		t.Errorf("usage: code %d", code)
 	}

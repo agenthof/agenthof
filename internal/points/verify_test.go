@@ -200,10 +200,7 @@ func TestVerifyReportNonCanonicalNestedKeyRefused(t *testing.T) {
 	line := `{"prev":"` + l + `","time":"2026-12-24T10:00:00Z","type":"step_started","binding":{"invoker":{"Subject":"dana@example.com"},"role":"analyst","workflow":"report","run_id":"run-0001"}}`
 	appendRaw(t, p, line)
 	r := verify(t, root)
-	if r.Reported.State != StateRefused && r.Reported.State != StateBroken {
-		t.Fatalf("%+v", r.Reported)
-	}
-	if r.Reported.State == StateRefused && r.Reported.Reason != WhyMalformed {
+	if r.Reported.State != StateRefused || r.Reported.Reason != WhyMalformed || r.Reported.Line != 2 {
 		t.Fatalf("%+v", r.Reported)
 	}
 	if len(r.Reported.Events) != 1 {
@@ -342,4 +339,56 @@ func appendRaw(t *testing.T, p, line string) {
 func ledgerRead(p string) (int, string, error) {
 	recs, head, err := ledger.ReadVerify(p, ledger.Unlocked)
 	return len(recs), head.Hash, err
+}
+
+func TestVerifyReportChildUsesRootConfigHash(t *testing.T) {
+	child := testBinding()
+	child.ParentRunID, child.Depth = "run-0000", 1
+	admitChild := func(root string) {
+		w, err := OpenWitness(root, vPoint, child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A child's admission carries the ROOT's config hash; the install
+		// that supplied the enabled-state is a different hash.
+		if err := w.AppendAdmitted(vCfg, "standard", "install-xyz", time.Time{}, time.Time{}, false); err != nil {
+			t.Fatal(err)
+		}
+		_ = w.Close()
+	}
+	root := t.TempDir()
+	admitChild(root)
+	report(t, root, child, started())
+	if r := verify(t, root); r.Reported.State != StateIncomplete {
+		t.Fatalf("root hash refused: %+v", r.Reported)
+	}
+	root = t.TempDir()
+	admitChild(root)
+	report(t, root, child, engine.Event{Type: "workflow_started", ConfigHash: "install-xyz"})
+	if r := verify(t, root); r.Reported.State != StateRefused || r.Reported.Reason != WhyConfigHash {
+		t.Fatalf("install hash accepted: %+v", r.Reported)
+	}
+}
+
+func TestVerifyReportTornTailAfterTerminalShown(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	report(t, root, b, started(), finished())
+	admit(t, root, b, nil)
+	p := ReportedPath(root, vPoint, vRun)
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"prev":"abc","type":"step_sta`)
+	_ = f.Close()
+	r := verify(t, root)
+	if r.Reported.State != StateFinished || r.Reported.Integrity != IntegrityTorn {
+		t.Fatalf("%+v", r.Reported)
+	}
+	var buf bytes.Buffer
+	r.Render(&buf)
+	if !strings.Contains(buf.String(), "finished (reported)") || !strings.Contains(buf.String(), "torn:") {
+		t.Error(buf.String())
+	}
 }
