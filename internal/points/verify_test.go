@@ -2,6 +2,7 @@ package points
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -390,5 +391,122 @@ func TestVerifyReportTornTailAfterTerminalShown(t *testing.T) {
 	r.Render(&buf)
 	if !strings.Contains(buf.String(), "finished (reported)") || !strings.Contains(buf.String(), "torn:") {
 		t.Error(buf.String())
+	}
+}
+
+func renderOf(r Result) string {
+	var buf bytes.Buffer
+	r.Render(&buf)
+	return buf.String()
+}
+
+func TestVerifyReportMissingFileAfterReceiptIsNotSilent(t *testing.T) {
+	b := testBinding()
+	for name, extra := range map[string]func(*WitnessLog){
+		"receipt": func(w *WitnessLog) {
+			_ = w.AppendReportReceived(2, strings.Repeat("a", 64), time.Now(), false, false)
+		},
+		"closed": func(w *WitnessLog) { _ = w.AppendClosed(2, strings.Repeat("a", 64), "succeeded") },
+	} {
+		root := t.TempDir()
+		admit(t, root, b, extra)
+		r := verify(t, root)
+		if r.Reported.State != StateMissing || !r.Failed() {
+			t.Fatalf("%s: %+v", name, r.Reported)
+		}
+		out := renderOf(r)
+		if strings.Contains(out, "silent") || !strings.Contains(out, "recorded receiving through line 2 but holds no reported ledger") {
+			t.Errorf("%s: %s", name, out)
+		}
+	}
+}
+
+func TestVerifyReportHeldShorterThanReceiptIsHonest(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	report(t, root, b, started(), stepped())
+	admit(t, root, b, func(w *WitnessLog) {
+		_ = w.AppendReportReceived(3, strings.Repeat("a", 64), time.Now(), false, false)
+	})
+	r := verify(t, root)
+	if r.Reported.State != StateIncomplete || r.Failed() {
+		t.Fatalf("%+v", r.Reported)
+	}
+	out := renderOf(r)
+	if strings.Contains(out, "no terminal event yet") || !strings.Contains(out, "recorded receiving through line 3 but the held ledger has only 2") {
+		t.Error(out)
+	}
+}
+
+func TestVerifyReportHeldBeyondReceiptIsNoted(t *testing.T) {
+	b := testBinding()
+	root := t.TempDir()
+	heads := report(t, root, b, started(), stepped(), finished())
+	admit(t, root, b, func(w *WitnessLog) {
+		_ = w.AppendReportReceived(1, heads[0], time.Now(), false, false)
+	})
+	r := verify(t, root)
+	if r.Failed() || !strings.Contains(renderOf(r), "lines 2..3 are held but no receipt covers them") {
+		t.Errorf("%s", renderOf(r))
+	}
+	root = t.TempDir()
+	report(t, root, b, started(), stepped())
+	admit(t, root, b, nil)
+	r = verify(t, root)
+	if r.Failed() || !strings.Contains(renderOf(r), "lines 1..2 are held but no receipt covers them") {
+		t.Errorf("%s", renderOf(r))
+	}
+}
+
+func TestVerifyReportUnreadableReportedFileIsAnError(t *testing.T) {
+	root := t.TempDir()
+	admit(t, root, testBinding(), nil)
+	if err := os.MkdirAll(ReportedPath(root, vPoint, vRun), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyReport(root, vPoint, vRun); err == nil {
+		t.Fatal("unreadable reported file must be an error, not a verdict")
+	}
+}
+
+func TestRenderBrokenWitnessSaysReportedNotJudged(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	report(t, root, b, started())
+	admit(t, root, b, func(w *WitnessLog) {
+		_ = w.AppendReportReceived(1, strings.Repeat("a", 64), time.Now(), false, false)
+	})
+	p := WitnessPath(root, vPoint, vRun)
+	data, _ := os.ReadFile(p)
+	data = bytes.Replace(data, []byte(vCfg), []byte("cfg-xyz"), 1)
+	_ = os.WriteFile(p, data, 0o644)
+	r := verify(t, root)
+	if !r.Failed() || !strings.Contains(renderOf(r), "not judged: the witness ledger did not verify") {
+		t.Errorf("%s", renderOf(r))
+	}
+}
+
+func TestResultJSONKeysAreSnakeCase(t *testing.T) {
+	root := t.TempDir()
+	admit(t, root, testBinding(), nil)
+	b, err := json.Marshal(verify(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"run_id"`, `"witnessed"`, `"reported"`, `"state"`, `"integrity"`, `"suppression_recorded"`, `"completeness_detail"`} {
+		if !bytes.Contains(b, []byte(k)) {
+			t.Errorf("missing %s in %s", k, b)
+		}
+	}
+	if bytes.Contains(b, []byte(`"State"`)) || bytes.Contains(b, []byte(`"Hash"`)) {
+		t.Errorf("exported-name key leaked: %s", b)
+	}
+}
+
+func TestSetCompletenessStripsControlCharacters(t *testing.T) {
+	var r Result
+	r.SetCompleteness("gap", "step s1\n\x1b[31mwitnessed: closed\x00")
+	if strings.ContainsAny(r.Reported.CompletenessDetail, "\n\x1b\x00") {
+		t.Errorf("%q", r.Reported.CompletenessDetail)
 	}
 }

@@ -9,9 +9,10 @@ import (
 
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/ledger"
+	"github.com/agenthof/agenthof/internal/origin"
 )
 
-// ErrNotVerifiable: there is no witnessed admission for the run, so there is
+// ErrNotVerifiable means there is no witnessed admission for the run, so there is
 // nothing to verify a report against.
 var ErrNotVerifiable = errors.New("points: run has no witnessed admission")
 
@@ -26,6 +27,9 @@ const (
 const (
 	// StateSilent: the control plane admitted the run and has heard nothing.
 	StateSilent = "silent"
+	// StateMissing: the control plane recorded receiving (or closing) a
+	// ledger but holds no reported ledger for the run: evidence was lost.
+	StateMissing = "missing"
 	// StateIncomplete: what was reported is well-formed so far and has not
 	// ended. A short or cut-off ledger reads this way, never as tampering.
 	StateIncomplete = "incomplete"
@@ -56,68 +60,87 @@ const (
 // Receipt is one report_received record: the control plane accepted the
 // point's ledger through ThroughIndex lines, whose chain head was HeadAfter.
 type Receipt struct {
-	ThroughIndex    int
-	HeadAfter       string
-	Late            bool
-	AfterRevocation bool
+	ThroughIndex    int    `json:"through_index"`
+	HeadAfter       string `json:"head_after"`
+	Late            bool   `json:"late"`
+	AfterRevocation bool   `json:"after_revocation"`
 }
 
 // Witnessed is the control plane's own account: what it admitted, received
 // and refused. It is first-hand; the reported class below is not.
 type Witnessed struct {
-	Integrity string
-	Admission WitnessEvent
-	Receipts  []Receipt
+	Integrity string       `json:"integrity"`
+	Admission WitnessEvent `json:"admission"`
+	Receipts  []Receipt    `json:"receipts"`
 	// Refusals counts the report_refused records actually present, excluding
 	// the one marker record that says further refusals were withheld. It is
 	// recounted from the records; the marker's own Suppressed field is a
 	// best-effort figure and is not used.
-	Refusals int
+	Refusals int `json:"refusals"`
 	// SuppressionRecorded: the witness ledger says refusals past its bound
 	// were withheld (how many is not recoverable from the records).
-	SuppressionRecorded bool
-	ChildRefusals       int
-	Closed              bool
-	FinalIndex          int
-	FinalHead           string
-	TerminalStatus      string
+	SuppressionRecorded bool   `json:"suppression_recorded"`
+	ChildRefusals       int    `json:"child_refusals"`
+	Closed              bool   `json:"closed"`
+	FinalIndex          int    `json:"final_index"`
+	FinalHead           string `json:"final_head"`
+	TerminalStatus      string `json:"terminal_status"`
+	// Verdict and VerdictDetail are the completeness verdict over the witness
+	// ledger, filled by SetWitnessVerdict (points cannot import completeness).
+	Verdict       string `json:"verdict,omitempty"`
+	VerdictDetail string `json:"verdict_detail,omitempty"`
 }
 
 // Reported is the point's own ledger for the run: what it said, never what
 // is true. State is the verdict on its shape against the admission.
 type Reported struct {
-	Present   bool
-	Integrity string
-	State     string
+	Present   bool   `json:"present"`
+	Integrity string `json:"integrity"`
+	State     string `json:"state"`
 	// Line (1-based) and Reason locate the first rule violation, when State
 	// is StateRefused (or the strict-parse/chain failure for StateBroken).
-	Line   int
-	Reason string
+	Line   int    `json:"line"`
+	Reason string `json:"reason"`
 	// Events is the verified, accepted prefix (up to the first refused line).
-	Events []engine.Event
-	Head   ledger.Head
+	Events []engine.Event `json:"events"`
+	// Head is the held ledger's chain head; HeadHash and HeldLines are its
+	// serialized form.
+	Head      ledger.Head `json:"-"`
+	HeadHash  string      `json:"head"`
+	HeldLines int         `json:"held_lines"`
+	// ReceivedThrough is the highest line the witness records receiving or
+	// closing through (0 when none).
+	ReceivedThrough int `json:"received_through"`
 	// Notes carries reconciliation remarks that do not change the state.
-	Notes []string
+	Notes []string `json:"notes"`
 	// Completeness is the run-ledger completeness verdict over Events; the
 	// caller that may import the completeness package fills it with
 	// SetCompleteness (points cannot import completeness: it imports points).
-	Completeness       string
-	CompletenessDetail string
+	Completeness       string `json:"completeness"`
+	CompletenessDetail string `json:"completeness_detail"`
 }
 
 // Result carries the two evidence classes separately. Neither is ever
 // collapsed into an unqualified "ok".
 type Result struct {
-	Point     string
-	RunID     string
-	Witnessed Witnessed
-	Reported  Reported
+	Point     string    `json:"point"`
+	RunID     string    `json:"run_id"`
+	Witnessed Witnessed `json:"witnessed"`
+	Reported  Reported  `json:"reported"`
 }
 
 // SetCompleteness records the completeness verdict of the accepted reported
-// events, computed by the caller.
+// events, computed by the caller. The detail derives from the point's own
+// words (step and event names), so it is cleaned to printable, bounded text
+// here: it can never carry a line break or escape into a render.
 func (r *Result) SetCompleteness(verdict, detail string) {
-	r.Reported.Completeness, r.Reported.CompletenessDetail = verdict, detail
+	r.Reported.Completeness, r.Reported.CompletenessDetail = origin.Clean(verdict), origin.Clean(detail)
+}
+
+// SetWitnessVerdict records the completeness verdict of the witness ledger,
+// computed by the caller.
+func (r *Result) SetWitnessVerdict(verdict, detail string) {
+	r.Witnessed.Verdict, r.Witnessed.VerdictDetail = origin.Clean(verdict), origin.Clean(detail)
 }
 
 // VerifyReport judges the point's reported ledger for runID against the
@@ -128,14 +151,13 @@ func (r *Result) SetCompleteness(verdict, detail string) {
 // (no witnessed admission); every other outcome is a Result.
 func VerifyReport(root, point, runID string) (Result, error) {
 	res := Result{Point: point, RunID: runID}
-	wevs, whead, werr := ReadWitness(root, point, runID)
+	wevs, _, werr := ReadWitness(root, point, runID)
 	if werr != nil && !isChainErr(werr) {
 		if errors.Is(werr, fs.ErrNotExist) {
 			return res, fmt.Errorf("run %s at point %s: %w", runID, point, ErrNotVerifiable)
 		}
 		return res, werr
 	}
-	_ = whead
 	res.Witnessed.Integrity = integrityWord(werr)
 	if len(wevs) == 0 || wevs[0].Kind != KindRunAdmitted {
 		if res.Witnessed.Integrity == IntegrityBroken {
@@ -168,7 +190,9 @@ func VerifyReport(root, point, runID string) (Result, error) {
 	if res.Witnessed.Integrity == IntegrityBroken {
 		return res, nil
 	}
-	verifyReported(&res, adm, ReportedPath(root, point, runID))
+	if err := verifyReported(&res, adm, ReportedPath(root, point, runID)); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
@@ -189,21 +213,41 @@ func integrityWord(err error) string {
 	return IntegrityBroken
 }
 
-func verifyReported(res *Result, adm WitnessEvent, path string) {
+// receivedThrough is the highest line the witness records receiving or
+// closing through.
+func receivedThrough(w Witnessed) int {
+	k := 0
+	for _, rc := range w.Receipts {
+		k = max(k, rc.ThroughIndex)
+	}
+	if w.Closed {
+		k = max(k, w.FinalIndex)
+	}
+	return k
+}
+
+func verifyReported(res *Result, adm WitnessEvent, path string) error {
 	rep := &res.Reported
+	rep.ReceivedThrough = receivedThrough(res.Witnessed)
 	recs, head, verr := ledger.ReadVerify(path, ledger.Unlocked)
 	if recs == nil && verr != nil && !isChainErr(verr) {
 		if errors.Is(verr, fs.ErrNotExist) {
-			rep.State = StateSilent
-			return
+			// Only a witness with no receipt and no close reads silent; if the
+			// control plane recorded receiving or closing, the ledger is lost.
+			if len(res.Witnessed.Receipts) == 0 && !res.Witnessed.Closed {
+				rep.State = StateSilent
+			} else {
+				rep.State = StateMissing
+				rep.Reason = fmt.Sprintf("the control plane recorded receiving through line %d but holds no reported ledger", rep.ReceivedThrough)
+			}
+			return nil
 		}
-		rep.Present, rep.State, rep.Reason = true, StateBroken, "reported ledger unreadable"
-		rep.Integrity = IntegrityBroken
-		return
+		return fmt.Errorf("reading the reported ledger: %w", verr)
 	}
 	rep.Present = true
 	rep.Integrity = integrityWord(verr)
 	rep.Head = head
+	rep.HeadHash, rep.HeldLines = head.Hash, len(recs)
 
 	// Judge the verified prefix line by line, strict parse first. The first
 	// violation ends the accepted prefix.
@@ -227,7 +271,7 @@ func verifyReported(res *Result, adm WitnessEvent, path string) {
 	}
 	rep.Events = events
 	if rep.State == StateRefused {
-		return
+		return nil
 	}
 	if rep.Integrity == IntegrityBroken {
 		var be *ledger.ChainBrokenError
@@ -235,12 +279,13 @@ func verifyReported(res *Result, adm WitnessEvent, path string) {
 			rep.Line = be.Line
 		}
 		rep.State, rep.Reason = StateBroken, "hash chain does not verify"
-		return
+		return nil
 	}
 	if fork := reconcile(res, recs, head); fork != "" {
 		rep.State, rep.Reason = StateFork, fork
-		return
+		return nil
 	}
+	noteCoverage(rep)
 	switch {
 	case len(events) == 1 && events[0].Type == "run_refused":
 		rep.State = StateRefusedRun
@@ -249,6 +294,7 @@ func verifyReported(res *Result, adm WitnessEvent, path string) {
 	default:
 		rep.State = StateIncomplete
 	}
+	return nil
 }
 
 func refuse(rep *Reported, line int, why string) {
@@ -258,6 +304,9 @@ func refuse(rep *Reported, line int, why string) {
 // judgeLine applies the admission rules to e, given the accepted events
 // before it. "" means accepted.
 func judgeLine(adm WitnessEvent, prior []engine.Event, e engine.Event) string {
+	// DeepEqual fails closed: any difference is a refusal. It relies on the
+	// omitempty groups (invoker groups, parent fields) being consistent on both
+	// sides, which holds because both are the same engine.Binding encoding.
 	if !reflect.DeepEqual(e.Binding, adm.Binding) {
 		return WhyBinding
 	}
@@ -284,10 +333,9 @@ func judgeLine(adm WitnessEvent, prior []engine.Event, e engine.Event) string {
 
 // reconcile checks the held ledger against each receipt: the ledger must
 // reproduce the head the control plane recorded at every through-index it
-// holds. A held ledger shorter than a receipt is a note, not a fork. Returns
+// holds. A held ledger shorter than a receipt is not a fork (see noteCoverage). Returns
 // a fork description, "" when consistent.
 func reconcile(res *Result, recs []ledger.Record, head ledger.Head) string {
-	rep := &res.Reported
 	heads := map[int]string{}
 	for _, rc := range res.Witnessed.Receipts {
 		if prev, ok := heads[rc.ThroughIndex]; ok && prev != rc.HeadAfter {
@@ -296,7 +344,6 @@ func reconcile(res *Result, recs []ledger.Record, head ledger.Head) string {
 		heads[rc.ThroughIndex] = rc.HeadAfter
 		k := rc.ThroughIndex
 		if k > len(recs) {
-			rep.Notes = append(rep.Notes, fmt.Sprintf("receipt through line %d but %d held", k, len(recs)))
 			continue
 		}
 		var got string
@@ -317,4 +364,17 @@ func reconcile(res *Result, recs []ledger.Record, head ledger.Head) string {
 		}
 	}
 	return ""
+}
+
+// noteCoverage adds the notes that keep the render honest when the held
+// ledger and the receipts do not line up. Neither is tampering: a crash
+// between an append and its receipt is legitimate.
+func noteCoverage(rep *Reported) {
+	n, k := rep.HeldLines, rep.ReceivedThrough
+	switch {
+	case n < k:
+		rep.Notes = append(rep.Notes, fmt.Sprintf("the control plane recorded receiving through line %d but the held ledger has only %d", k, n))
+	case n > k:
+		rep.Notes = append(rep.Notes, fmt.Sprintf("lines %d..%d are held but no receipt covers them", k+1, n))
+	}
 }

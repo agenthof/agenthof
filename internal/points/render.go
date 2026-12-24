@@ -22,10 +22,7 @@ func (r Result) Render(w io.Writer) {
 		p("  witness ledger: %s", wt.Integrity)
 	}
 	if a.Kind == KindRunAdmitted {
-		inv := a.Binding.Invoker.Subject
-		if a.Binding.Invoker.Email != "" {
-			inv = a.Binding.Invoker.Email
-		}
+		inv := a.Binding.Invoker.Display()
 		p("  admitted: invoker %s, role %s, workflow %s, point %s, config %s", inv, a.Binding.Role, a.Binding.Workflow, a.Point, a.ConfigHash)
 		if a.Binding.ParentRunID != "" {
 			p("  child of %s at depth %d", a.Binding.ParentRunID, a.Binding.Depth)
@@ -50,6 +47,13 @@ func (r Result) Render(w io.Writer) {
 		if wt.ChildRefusals > 0 {
 			p("  refused child requests: %d", wt.ChildRefusals)
 		}
+		if wt.Verdict != "" {
+			line := "  witness verdict: " + wt.Verdict
+			if wt.VerdictDetail != "" {
+				line += " - " + wt.VerdictDetail
+			}
+			p("%s", line)
+		}
 		if wt.Closed {
 			p("  closed: through line %d, head %s, point-reported status %q (not verified)", wt.FinalIndex, wt.FinalHead, wt.TerminalStatus)
 		} else {
@@ -62,8 +66,14 @@ func (r Result) Render(w io.Writer) {
 	switch rp.State {
 	case StateSilent:
 		p("  silent: the control plane has not heard from this point for the run")
+	case StateMissing:
+		p("  missing: %s", rp.Reason)
 	case StateIncomplete:
-		p("  incomplete (reported): %d lines accepted, no terminal event yet", len(rp.Events))
+		if rp.HeldLines < rp.ReceivedThrough {
+			p("  incomplete (reported): %d lines accepted", len(rp.Events))
+		} else {
+			p("  incomplete (reported): %d lines accepted, no terminal event yet", len(rp.Events))
+		}
 	case StateFinished:
 		p("  finished (reported): %d lines accepted through workflow_finished", len(rp.Events))
 	case StateRefusedRun:
@@ -75,6 +85,8 @@ func (r Result) Render(w io.Writer) {
 		p("  fork: %s", rp.Reason)
 	case StateBroken:
 		p("  broken: %s (line %d)", rp.Reason, rp.Line)
+	default:
+		p("  not judged: the witness ledger did not verify")
 	}
 	if rp.Present && rp.Integrity == IntegrityTorn {
 		p("  torn: the held ledger ends mid-line; bytes after the accepted lines did not verify")
@@ -96,7 +108,7 @@ func (r Result) Render(w io.Writer) {
 // absent or partial: a refused line, a fork, or a broken chain on either side.
 func (r Result) Failed() bool {
 	switch r.Reported.State {
-	case StateRefused, StateFork, StateBroken:
+	case StateRefused, StateFork, StateBroken, StateMissing:
 		return true
 	}
 	return r.Witnessed.Integrity == IntegrityBroken

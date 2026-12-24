@@ -40,6 +40,12 @@ func cmdAuditReport(args []string, out io.Writer) int {
 		}
 		return 1
 	}
+	if res.Witnessed.Integrity != points.IntegrityBroken {
+		if wevs, _, werr := points.ReadWitness(*root, *point, *runID); werr == nil || wevs != nil {
+			rep := completeness.CheckWitness(wevs)
+			res.SetWitnessVerdict(rep.Verdict, rep.Detail)
+		}
+	}
 	if res.Reported.Present && res.Reported.State != points.StateBroken {
 		rep := completeness.Check(res.Reported.Events)
 		res.SetCompleteness(rep.Verdict, rep.Detail)

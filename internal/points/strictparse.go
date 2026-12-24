@@ -57,6 +57,11 @@ func canonicalKey(k string) bool {
 //     keyed by (hyphenated) agent name, so only the duplicate rule applies.
 //
 // A line that is not exactly one JSON object returns ErrMalformed.
+//
+// This enforces canonical form only inside the identity objects. A top-level
+// key that differs only by case is caught by the ledger's own top-level
+// canonical-key guard, which runs inside ledger.ReadVerify; any reuse of this
+// function for ingest must run both.
 func StrictParseReportedLine(line []byte) error {
 	if !json.Valid(line) {
 		return fmt.Errorf("%w: invalid JSON", ErrMalformed)

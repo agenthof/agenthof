@@ -157,9 +157,10 @@ func (w *WitnessLog) AppendChildRefused(role, workflow, reason, installHash, age
 // AppendReportRefused records report_refused, bounded per run: after
 // MaxReportRefusalsPerRun records, one record says refusals are being
 // suppressed and later ones are dropped without a write. That record's
-// Suppressed field is a BEST-EFFORT marker: the in-memory running count at the
-// moment it is written (it restarts on reopen). The authoritative suppressed
-// count is recomputed at verify time from the records actually present. The number withheld is available from SuppressedReports.
+// Suppressed field is a best-effort, in-process count at the moment it is
+// written; it is not authoritative and the withheld total is not recoverable
+// from the ledger. The running number withheld is available from
+// SuppressedReports.
 func (w *WitnessLog) AppendReportRefused(reason string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -277,8 +278,7 @@ func pointStateFor(path string) *pointState {
 // and a process-lifetime registry entry for any name that passes the path-safety
 // check, so the directories and the registry are bounded only by the enrolled
 // set. The Suppressed field on the suppression record is a best-effort marker
-// (in-memory count, resets on restart); the authoritative count is recomputed
-// at verify time. A name failing the check yields an error and no record.
+// (an in-process count that resets on restart, not authoritative). A name failing the check yields an error and no record.
 func AppendPointRefusal(root, point, reason string, now time.Time) error {
 	if err := checkName(point); err != nil {
 		return err
