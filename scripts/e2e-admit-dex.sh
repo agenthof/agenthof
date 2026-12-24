@@ -14,7 +14,13 @@
 #       holds run_admitted naming the point and the vouched hash;
 #   (c) a stale config_hash answers 409 and records run_refused naming the
 #       point, opening no witness;
-#   (d) with AGENTHOF_POINT_AUDIENCE unset the door answers 503.
+#   (d) with AGENTHOF_POINT_AUDIENCE unset the door answers 503;
+#   (e) child admission (POST /v1/admit/child): a root that may spawn is
+#       admitted, then a child of it is admitted 202 carrying ONLY the point
+#       token (no invoker bearer, none needed), and the child's own witness
+#       holds run_admitted linked to the parent at depth 1 under the root's
+#       config hash; a child of an unknown parent run answers 403 with the
+#       JSON refusal envelope and writes no witness.
 # Issuers exercised: ONE real issuer (dex) for BOTH legs. Deferred: nothing
 # here covers a user-operated point's invoker binding, revocation, or a point
 # token carrying an email — those run against an in-process issuer in the
@@ -123,6 +129,13 @@ go build -o "$AH" ./cmd/agenthof
 mkdir -p "$WORK/cfg/agents" "$WORK/cfg/workflows" "$WORK/cfg/roles"
 printf 'name: orch\nendpoint: http://localhost:9\n' >"$WORK/cfg/agents/orch.yaml"
 printf 'name: main\nsteps:\n  - {name: s, agent: orch}\n' >"$WORK/cfg/workflows/main.yaml"
+printf 'models:\n  fast: {endpoint: https://example.test/v1, model: m, api_key_env: K}\nspawn:\n  max_depth: 1\n  max_parallel: 2\n  max_total_spawns: 4\nspawn_supervisor: unix:///run/agenthof-spawn/spawn.sock\n' >"$WORK/cfg/gateway.yaml"
+printf 'name: lead\nendpoint: http://localhost:9\nmay_spawn:\n  - role: kid\n    workflow: kid-wf\n' >"$WORK/cfg/agents/lead.yaml"
+printf 'name: kid\nendpoint: http://localhost:9\n' >"$WORK/cfg/agents/kid.yaml"
+printf 'name: lead-wf\nsteps:\n  - {name: s, agent: lead}\n' >"$WORK/cfg/workflows/lead-wf.yaml"
+printf 'name: kid-wf\nsteps:\n  - {name: s, agent: kid}\n' >"$WORK/cfg/workflows/kid-wf.yaml"
+printf 'name: lead-role\nworkflows: [lead-wf]\nallowed_groups: [authors]\n' >"$WORK/cfg/roles/lead-role.yaml"
+printf 'name: kid\nworkflows: [kid-wf]\nallowed_groups: [authors]\n' >"$WORK/cfg/roles/kid.yaml"
 printf 'name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, point-enroll]\n' >"$WORK/cfg/roles/admin.yaml"
 printf 'name: worker\nworkflows: [main]\nallowed_groups: [authors]\ncontrol: [pull]\n' >"$WORK/cfg/roles/worker.yaml"
 "$AH" apply --config "$WORK/cfg" --control-log "$CTL" --as ci --groups ops >"$WORK/apply.out" 2>&1 || { cat "$WORK/apply.out"; fail "apply failed"; }
@@ -155,12 +168,21 @@ stop_serve() {
 	kill "$LAST_PID" >/dev/null 2>&1 || true
 	wait "$LAST_PID" >/dev/null 2>&1 || true
 }
-# admit INVOKER_TOKEN POINT_TOKEN HASH: prints the HTTP status, body in $WORK/admit.body.
+# admit INVOKER_TOKEN POINT_TOKEN HASH [ROLE WORKFLOW]: prints the HTTP status,
+# body in $WORK/admit.body.
 admit() {
 	local args=(-sS -o "$WORK/admit.body" -w '%{http_code}' -X POST "$URL/v1/admit" -H "Content-Type: application/json")
 	[ -n "$1" ] && args+=(-H "Authorization: Bearer $1")
 	[ -n "$2" ] && args+=(-H "X-Agenthof-Point-Authorization: Bearer $2")
-	curl "${args[@]}" -d "{\"role\":\"worker\",\"workflow\":\"main\",\"config_hash\":\"$3\"}"
+	curl "${args[@]}" -d "{\"role\":\"${4:-worker}\",\"workflow\":\"${5:-main}\",\"config_hash\":\"$3\"}"
+}
+# admit_child POINT_TOKEN PARENT_RUN_ID ROLE WORKFLOW: the child door takes the
+# point token only, never an invoker bearer. Prints the HTTP status, body in
+# $WORK/admit.body.
+admit_child() {
+	local args=(-sS -o "$WORK/admit.body" -w '%{http_code}' -X POST "$URL/v1/admit/child" -H "Content-Type: application/json")
+	[ -n "$1" ] && args+=(-H "X-Agenthof-Point-Authorization: Bearer $1")
+	curl "${args[@]}" -d "{\"parent_run_id\":\"$2\",\"role\":\"$3\",\"workflow\":\"$4\"}"
 }
 witnesses() { find "$WORK/cp/points" -path '*/witness/*' -type f 2>/dev/null | wc -l | tr -d ' '; }
 runlogs() { find "$WORK/cp/runs" -type f 2>/dev/null | wc -l | tr -d ' '; }
@@ -195,6 +217,27 @@ RUN="$(jq -r '.run_id' "$WORK/admit.body")"
 W="$WORK/cp/points/p-org/witness/$RUN.jsonl"
 [ -f "$W" ] || fail "no witness ledger for the admitted run at $W"
 jq -e --arg h "$HASH" 'select(.kind=="run_admitted" and .config_hash==$h and .point=="p-org" and .class=="org-operated")' "$W" >/dev/null || fail "the witness holds no matching run_admitted: $(head -c 300 "$W")"
+
+# (e) child admission: a root that may spawn, then a point-token-only child.
+HASH="$(curl -fsS "$URL/v1/config/hash" -H "Authorization: Bearer $INVOKER" | jq -r '.hash')"
+expect_status "lead root admission" 202 "$(admit "$INVOKER" "$POINT" "$HASH" lead-role lead-wf)"
+PARENT="$(jq -r '.run_id' "$WORK/admit.body")"
+[ -n "$PARENT" ] && [ "$PARENT" != null ] || fail "no run id for the lead root: $(cat "$WORK/admit.body")"
+WITNESSES_BEFORE="$(witnesses)"
+expect_status "child admission" 202 "$(admit_child "$POINT" "$PARENT" kid kid-wf)"
+CHILD="$(jq -r '.run_id' "$WORK/admit.body")"
+jq -e --arg h "$HASH" '.outcome=="admitted" and .depth==1 and .config_hash==$h' "$WORK/admit.body" >/dev/null || fail "unexpected child admission body: $(cat "$WORK/admit.body")"
+CW="$WORK/cp/points/p-org/witness/$CHILD.jsonl"
+[ -f "$CW" ] || fail "no witness ledger for the admitted child at $CW"
+jq -e --arg h "$HASH" --arg p "$PARENT" 'select(.kind=="run_admitted" and .config_hash==$h and .binding.parent_run_id==$p and .binding.depth==1)' "$CW" >/dev/null || fail "the child witness holds no matching run_admitted: $(head -c 300 "$CW")"
+# No point token: the child door answers 401 and records nothing.
+expect_status "child without a point token" 401 "$(admit_child "" "$PARENT" kid kid-wf)"
+# An unknown parent: the JSON refusal envelope, no witness written.
+WITNESSES_AFTER="$(witnesses)"
+expect_status "child of an unknown parent" 403 "$(admit_child "$POINT" "r-$(printf '0%.0s' $(seq 1 16))" kid kid-wf)"
+jq -e '.outcome=="unauthorized" and (.run_id // "") == ""' "$WORK/admit.body" >/dev/null || fail "the refusal is not the JSON envelope: $(cat "$WORK/admit.body")"
+[ "$(witnesses)" = "$WITNESSES_AFTER" ] && [ "$WITNESSES_AFTER" = "$((WITNESSES_BEFORE + 1))" ] || fail "witness count changed unexpectedly (before $WITNESSES_BEFORE, after $WITNESSES_AFTER, now $(witnesses))"
+if grep -q "$WORK" "$WORK/admit.body"; then fail "a host path leaked into the refusal body"; fi
 stop_serve
 
 # (d) no configured point audience: the door is not available.
