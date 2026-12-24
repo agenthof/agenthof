@@ -50,6 +50,17 @@ func (c *CachedOIDC) Authenticate(ctx context.Context, rawToken string) (Invoker
 	return c.o.verify(oidc.ClientContext(ctx, c.o.httpClient()), provider, rawToken)
 }
 
+// VerifyWorkload verifies rawToken as a machine token for audience against the
+// cached provider for the configured issuer. It is the workload counterpart of
+// Authenticate: no email is required, and the audience is required.
+func (c *CachedOIDC) VerifyWorkload(ctx context.Context, raw, audience string) (Workload, error) {
+	provider, err := c.providerFor()
+	if err != nil {
+		return Workload{}, fmt.Errorf("%w: discovery for the configured issuer failed", ErrProviderUnavailable)
+	}
+	return c.o.verifyWorkload(oidc.ClientContext(ctx, c.o.httpClient()), provider, raw, audience)
+}
+
 func (c *CachedOIDC) providerFor() (*oidc.Provider, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -135,3 +135,38 @@ func (f *flexVerified) UnmarshalJSON(b []byte) error {
 	}
 	return nil
 }
+
+// Workload is a machine identity — an execution point — that the configured
+// issuer vouches for: the issuer-scoped sub of a verified token. It carries
+// no person fields and no expiry; how long an admission lasts is the control
+// plane's decision, never read from a token.
+type Workload struct {
+	Issuer  string
+	Subject string
+}
+
+// ErrNoConfiguredAudience marks a workload verification attempted with no
+// audience configured. A machine token is accepted only for an audience the
+// operator named, so the absence is refused rather than defaulted.
+var ErrNoConfiguredAudience = errors.New("oidc: no workload audience is configured")
+
+// verifyWorkload checks rawToken against provider's keys and requires its aud
+// to contain audience, then reads the subject. Unlike verify it never reads
+// the email claims: a workload is not a person. Messages are fixed; the
+// token's own aud values are unverified input and are never echoed.
+func (o OIDC) verifyWorkload(clientCtx context.Context, provider *oidc.Provider, raw, audience string) (Workload, error) {
+	if audience == "" {
+		return Workload{}, ErrNoConfiguredAudience
+	}
+	idToken, err := provider.Verifier(&oidc.Config{SkipClientIDCheck: true}).Verify(clientCtx, raw)
+	if err != nil {
+		return Workload{}, fmt.Errorf("oidc verify: %w", err)
+	}
+	if !slices.Contains(idToken.Audience, audience) {
+		return Workload{}, errors.New("oidc verify: token audience does not include the configured audience")
+	}
+	if idToken.Subject == "" {
+		return Workload{}, errors.New("oidc: token has no subject")
+	}
+	return Workload{Issuer: o.IssuerURL, Subject: idToken.Subject}, nil
+}
