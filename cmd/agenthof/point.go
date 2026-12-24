@@ -110,7 +110,7 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 
 	roots := rootsFor(*controlLog, "", "", "")
 	store := installedStore(*controlLog)
-	unlock, lockErr := ledger.LockFileShared(installedLock(*controlLog))
+	unlock, lockErr := ledger.LockFile(installedLock(*controlLog))
 	if lockErr != nil {
 		if errors.Is(lockErr, ledger.ErrLockHeld) {
 			_, _ = fmt.Fprintf(stderr, "point %s: %s\n", verb, msgLockBusy)
@@ -119,12 +119,14 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, lockErr)
 		return record("error", &control.Reason{Code: control.CodeIOError, Message: roots.recordedReason(lockErr)}, nil, 1)
 	}
+	// The exclusive lock is held from the load through the append, so two
+	// concurrent enrollments cannot both pass the duplicate checks.
+	defer unlock()
 	var (
 		points  []control.EnrollPoint
 		current func(string, string) (control.EnrollPoint, bool)
 	)
 	instCfg, installed, instErrs, vrefusal, adopted := func() (config.Config, bool, []error, *verifyRefusal, *control.Reason) {
-		defer unlock()
 		cfg, h, ok, errs := config.LoadInstalled(store)
 		if len(errs) > 0 || !ok {
 			return cfg, ok, errs, nil, nil
@@ -204,6 +206,9 @@ func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 		}
 		if !found {
 			return refuse(&control.Reason{Code: control.CodeAgentNotFound, Message: "no execution point of that name is enrolled"})
+		}
+		if err := control.ValidateEnrollPoint(&payload, op); err != nil {
+			return refuse(&control.Reason{Code: control.CodeValidationFailed, Message: roots.recordedReason(err)})
 		}
 	}
 

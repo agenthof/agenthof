@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/ledger"
 )
@@ -25,6 +26,8 @@ func pointEnv(t *testing.T) string {
 		"workflows/main.yaml": "name: main\nsteps:\n  - {name: s, agent: orch}\n",
 		"roles/admin.yaml":    "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, point-enroll, point-revoke]\n",
 		"roles/viewer.yaml":   "name: viewer\nworkflows: [main]\nallowed_groups: [viewers]\ncontrol: [apply]\n",
+		"roles/enroller.yaml": "name: enroller\nworkflows: [main]\nallowed_groups: [enrollers]\ncontrol: [apply, point-enroll]\n",
+		"roles/revoker.yaml":  "name: revoker\nworkflows: [main]\nallowed_groups: [revokers]\ncontrol: [apply, point-revoke]\n",
 		"gateway.yaml":        mcpGateway,
 	})
 	ctl := filepath.Join(t.TempDir(), "control.jsonl")
@@ -254,14 +257,19 @@ func TestPointUnwritableLedgerAndUnresolvedInvoker(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, _ := runPoint(filepath.Join(blocker, "control.jsonl"), "ops", enrollArgs("p1", "s1")...); code != 1 {
-		t.Fatalf("unwritable ledger: code=%d", code)
+	bad := filepath.Join(blocker, "control.jsonl")
+	code, stdout, stderr := runPoint(bad, "ops", enrollArgs("p1", "s1")...)
+	if code != 1 || stdout != "" || strings.TrimSpace(stderr) == "" {
+		t.Fatalf("unwritable ledger: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(bad); err == nil {
+		t.Fatal("a record was written to an unwritable ledger")
 	}
 	// A token with no configured issuer is a usage error and records nothing.
 	ctl := pointEnv(t)
 	before := ledgerLen(t, ctl)
 	var out, errb bytes.Buffer
-	code := cmdPoint(append(enrollArgs("p1", "s1"), "--control-log", ctl, "--token", "not-a-jwt"), &out, &errb)
+	code = cmdPoint(append(enrollArgs("p1", "s1"), "--control-log", ctl, "--token", "not-a-jwt"), &out, &errb)
 	if code != 2 || ledgerLen(t, ctl) != before {
 		t.Fatalf("unresolved invoker: code=%d recorded=%v", code, ledgerLen(t, ctl) != before)
 	}
@@ -269,9 +277,119 @@ func TestPointUnwritableLedgerAndUnresolvedInvoker(t *testing.T) {
 
 func TestPointUsage(t *testing.T) {
 	var out, errb bytes.Buffer
-	for _, argv := range [][]string{nil, {"bogus"}, {"enroll"}, {"enroll", "--name", "p1"}, {"revoke"}, {"revoke", "--name", "p1", "--class", "org-operated"}} {
+	for _, argv := range [][]string{nil, {"bogus"}, {"enroll"}, {"enroll", "--name", "p1"}, {"revoke"}, {"revoke", "--name", "p1", "--class", "org-operated"},
+		{"revoke", "--name", "p1", "--issuer", "i"}, {"revoke", "--name", "p1", "--subject", "s"},
+		{"revoke", "--name", "p1", "--invoker-issuer", "i"}, {"revoke", "--name", "p1", "--invoker-subject", "s"}} {
 		if code := cmdPoint(argv, &out, &errb); code != 2 {
 			t.Fatalf("%v: code=%d", argv, code)
 		}
+	}
+}
+
+func TestPointAuthorizationIsPerVerb(t *testing.T) {
+	ctl := pointEnv(t)
+	// The revoke-only role cannot enroll.
+	if code, _, _ := runPoint(ctl, "revokers", enrollArgs("p1", "s1")...); code != 1 {
+		t.Fatalf("revoke-only role enrolled: code=%d", code)
+	}
+	if e := lastControlEvent(t, ctl); e.Action != "point-enroll" || e.Outcome != "refused" || e.Reason == nil || e.Reason.Code != control.CodeNotAuthorized {
+		t.Fatalf("recorded %+v", e)
+	}
+	if len(enrolledNow(t, ctl)) != 0 {
+		t.Fatal("a refused enroll enrolled a point")
+	}
+	// The enroll-only role enrolls but cannot revoke.
+	if code, _, e := runPoint(ctl, "enrollers", enrollArgs("p1", "s1")...); code != 0 {
+		t.Fatalf("enroll-only role could not enroll: %s", e)
+	}
+	if code, _, _ := runPoint(ctl, "enrollers", "revoke", "--name", "p1"); code != 1 {
+		t.Fatalf("enroll-only role revoked: code=%d", code)
+	}
+	if e := lastControlEvent(t, ctl); e.Action != "point-revoke" || e.Outcome != "refused" || e.Reason == nil || e.Reason.Code != control.CodeNotAuthorized {
+		t.Fatalf("recorded %+v", e)
+	}
+	if len(enrolledNow(t, ctl)) != 1 {
+		t.Fatal("a refused revoke removed the point")
+	}
+	// The revoke-only role revokes.
+	if code, _, e := runPoint(ctl, "revokers", "revoke", "--name", "p1"); code != 0 {
+		t.Fatalf("revoke-only role could not revoke: %s", e)
+	}
+}
+
+func TestPointRefusesWhileInstalledLockHeld(t *testing.T) {
+	ctl := pointEnv(t)
+	unlock, err := ledger.LockFile(installedLock(ctl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := ledgerLen(t, ctl)
+	code, _, stderr := runPoint(ctl, "ops", enrollArgs("p1", "s1")...)
+	unlock()
+	if code != 1 || !strings.Contains(stderr, msgLockBusy) {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+	if ledgerLen(t, ctl) != before {
+		t.Fatal("a lock-busy refusal wrote the ledger")
+	}
+	// Released: the same command now succeeds, so the lock is not leaked.
+	if code, _, e := runPoint(ctl, "ops", enrollArgs("p1", "s1")...); code != 0 {
+		t.Fatalf("after release: %s", e)
+	}
+}
+
+// A real IO error that names the control directory is recorded with the
+// directory scrubbed out of the reason.
+func TestPointRecordedIOErrorReasonHasNoHostPath(t *testing.T) {
+	ctl := pointEnv(t)
+	store := installedStore(ctl)
+	_, hash, _, _ := config.LoadInstalled(store)
+	if err := os.RemoveAll(config.SnapshotDir(store, hash)); err != nil {
+		t.Fatal(err)
+	}
+	// Non-vacuity: the raw error does name the control directory.
+	_, _, _, errs := config.LoadInstalled(store)
+	dirs := []string{filepath.Dir(ctl)}
+	if r, err := filepath.EvalSymlinks(filepath.Dir(ctl)); err == nil && r != dirs[0] {
+		dirs = append(dirs, r)
+	}
+	if len(errs) == 0 {
+		t.Fatal("expected a load error for the missing snapshot")
+	}
+	raw := errs[0].Error()
+	leaks := false
+	for _, d := range dirs {
+		leaks = leaks || strings.Contains(raw, d)
+	}
+	if !leaks {
+		t.Fatalf("the raw error does not name the control directory, so this test proves nothing: %q", raw)
+	}
+	if code, _, _ := runPoint(ctl, "ops", enrollArgs("p1", "s1")...); code != 1 {
+		t.Fatalf("code=%d", code)
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "point-enroll" || e.Outcome != "error" || e.Reason == nil || e.Reason.Code != control.CodeIOError {
+		t.Fatalf("recorded %+v", e)
+	}
+	for _, d := range dirs {
+		if strings.Contains(e.Reason.Message, d) {
+			t.Fatalf("recorded reason leaks %q: %q", d, e.Reason.Message)
+		}
+	}
+}
+
+// A token that cannot be verified is a recorded refusal with a fixed reason.
+func TestPointTokenVerificationFailureIsRecordedFixed(t *testing.T) {
+	ctl := pointEnv(t)
+	t.Setenv("AGENTHOF_OIDC_ISSUER", "http://127.0.0.1:1")
+	var out, errb bytes.Buffer
+	code := cmdPoint(append(enrollArgs("p1", "s1"), "--control-log", ctl, "--token", "not-a-jwt"), &out, &errb)
+	if code != 1 {
+		t.Fatalf("code=%d stderr=%s", code, errb.String())
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Action != "point-enroll" || e.Outcome != "refused" || e.Point != nil || e.Reason == nil ||
+		e.Reason.Code != control.CodeTokenVerificationFailed || e.Reason.Message != "token verification failed" {
+		t.Fatalf("recorded %+v", e)
 	}
 }
