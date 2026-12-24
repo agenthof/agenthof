@@ -793,3 +793,16 @@ func TestRenderConsentApproverPrefersEmail(t *testing.T) {
 		t.Fatalf("approver render:\n%s", out)
 	}
 }
+
+func TestRenderRefusedNamesTheExecutionPoint(t *testing.T) {
+	bind := engine.Binding{Invoker: identity.Static("dev@x"), Role: "se", Workflow: "fix-bug", RunID: "r-ffffffff"}
+	events := []engine.Event{{Time: ts(5), Type: "run_refused", Reason: "not allowed", Point: "edge-1", Binding: bind}}
+	out := Render(events, ledger.Head{Count: 1}, nil, completeness.Check(events), "")
+	if strings.Count(out, `execution point "edge-1"`) != 2 {
+		t.Fatalf("the point must be named in the headline and the event line:\n%s", out)
+	}
+	events[0].Point = ""
+	if out := Render(events, ledger.Head{Count: 1}, nil, completeness.Check(events), ""); strings.Contains(out, "execution point") {
+		t.Fatalf("no point, no mention:\n%s", out)
+	}
+}

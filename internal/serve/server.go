@@ -23,6 +23,7 @@ import (
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/investigate"
 	"github.com/agenthof/agenthof/internal/obs"
+	"github.com/agenthof/agenthof/internal/points"
 )
 
 // Authenticator verifies one bearer per call. identity.CachedOIDC is the
@@ -54,6 +55,55 @@ type RunHost interface {
 	Prepare(inv identity.Invoker, subjectToken string) (Prepared, error)
 }
 
+// AdmitHost is the control plane's admission authority: it decides whether an
+// enrolled execution point may start a root run, and on admission opens the
+// run's witness ledger.
+type AdmitHost interface {
+	AdmitRoot(req AdmitRootRequest) AdmitRootResult
+}
+
+// AdmitRootRequest is one admission request, already authenticated: Invoker
+// is the verified human, Point the verified client identity of the execution
+// point, and StatedConfigHash the configuration hash the point says it holds.
+type AdmitRootRequest struct {
+	Invoker          identity.Invoker
+	Point            identity.Workload
+	Role, Workflow   string
+	StatedConfigHash string
+	Origin           *engine.Origin
+	SubjectToken     string
+}
+
+// AdmitRootResult is a tagged outcome, read in order: OK, then AuthRefused,
+// then Refused.
+type AdmitRootResult struct {
+	// OK: admitted. Witness is the open witness ledger for the run;
+	// ConfigHash is the host's vouched hash, never the one the request stated.
+	OK         bool
+	Witness    *points.WitnessLog
+	RunID      string
+	ConfigHash string
+	PointName  string
+	Binding    engine.Binding
+	ExpiresAt  time.Time
+
+	// Status is the HTTP status of either refusal below.
+	Status int
+
+	// AuthRefused: the caller is not an admissible point (unknown, revoked,
+	// an invoker that is itself a point, an adopted host) or the host could
+	// not decide. Logged by the caller, never ledgered.
+	AuthRefused bool
+	LogReason   string
+
+	// Refused: a policy refusal, recorded as a run_refused naming the point
+	// under RecordedRunID.
+	Refused       bool
+	Reason        string
+	Kind          engine.RefusalKind
+	RecordedRunID string
+}
+
 // Prepared is one run's resolved config and dependencies.
 type Prepared interface {
 	// Admit is the pre-run gate: the host's own checks (an on-behalf-of
@@ -62,6 +112,9 @@ type Prepared interface {
 	// from the decision that produced the reason: RefuseConfigState (a
 	// disabled agent) answers 422, anything else 403.
 	Admit(role, workflow string, inv identity.Invoker) (reason string, kind engine.RefusalKind, ok bool)
+	// ConfigHash is the vouched hash of the installed snapshot this Prepared
+	// resolved: the same snapshot Admit runs against.
+	ConfigHash() string
 	// AdmitAsk is the ask-only gate that runs after Admit succeeds for the
 	// ask door: checks that apply to the orchestrator an ask executes but not
 	// to a plain run of the ask workflow.
@@ -217,7 +270,10 @@ type Config struct {
 	// PointAudience is the audience a point token must carry. Unset (or with
 	// PointAuth nil) the point/admission leg is unavailable.
 	PointAudience string
-	Host          RunHost
+	// Admit decides an execution point's admission request. Unset, the
+	// admission leg is unavailable.
+	Admit AdmitHost
+	Host  RunHost
 	// Config applies configurations; required, like Host.
 	Config     ConfigHost
 	LogDir     string

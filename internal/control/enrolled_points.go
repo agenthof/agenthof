@@ -46,6 +46,13 @@ func LookupPointByClient(records []ledger.Record, issuer, subject string) (Enrol
 	return EnrollPoint{}, false
 }
 
+// IsEnrolledPointClient reports whether (issuer, subject) is the client
+// identity of any currently enrolled point. A revoked point is not enrolled.
+func IsEnrolledPointClient(records []ledger.Record, issuer, subject string) bool {
+	_, ok := LookupPointByClient(records, issuer, subject)
+	return ok
+}
+
 func indexPoint(set []EnrollPoint, name string) int {
 	for i, p := range set {
 		if p.Name == name {

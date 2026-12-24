@@ -72,6 +72,10 @@ type Options struct {
 	// as before. A spawned child inherits its root's Origin through the
 	// caller's options.
 	Origin *Origin
+	// Point, when set, names the enrolled execution point whose admission
+	// request RecordRefused is recording a refusal for; it is stamped on that
+	// run_refused only. Empty — every other caller — writes no point key.
+	Point string
 }
 
 const defaultMaxBounces = 2

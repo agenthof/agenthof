@@ -296,6 +296,10 @@ func (p preparedRun) Admit(role, workflow string, inv identity.Invoker) (string,
 	return "", engine.RefuseAuthorization, true
 }
 
+// ConfigHash is the vouched hash of the snapshot this run resolved, the one
+// Admit runs against.
+func (p preparedRun) ConfigHash() string { return p.deps.configHash }
+
 // AdmitAsk is the ask-only synchronous gate that follows Admit: the
 // orchestrator executes, and it is resolved by name rather than named by a
 // step of the ask workflow, so Admit does not see it. A plain run of the ask

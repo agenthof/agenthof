@@ -96,3 +96,25 @@ func TestLookupPointByClient(t *testing.T) {
 		t.Fatal("unknown issuer found")
 	}
 }
+
+func TestIsEnrolledPointClient(t *testing.T) {
+	a := pt("a", "client-a")
+	enrolled := []ledger.Record{pointRec(t, 1, "point-enroll", "success", a)}
+	revoked := append(append([]ledger.Record{}, enrolled...), pointRec(t, 2, "point-revoke", "success", control.EnrollPoint{Name: "a"}))
+	for _, c := range []struct {
+		name     string
+		recs     []ledger.Record
+		iss, sub string
+		want     bool
+	}{
+		{"enrolled client", enrolled, a.Issuer, a.Subject, true},
+		{"same subject other issuer", enrolled, "https://other.example.com", a.Subject, false},
+		{"same issuer other subject", enrolled, a.Issuer, "someone", false},
+		{"revoked client is no longer one", revoked, a.Issuer, a.Subject, false},
+		{"empty ledger", nil, a.Issuer, a.Subject, false},
+	} {
+		if got := control.IsEnrolledPointClient(c.recs, c.iss, c.sub); got != c.want {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+}
