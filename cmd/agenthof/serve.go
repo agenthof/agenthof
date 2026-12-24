@@ -149,8 +149,8 @@ func cmdServe(ctx context.Context, args []string, out, stderr io.Writer) int {
 	auth := identity.NewCachedOIDC(context.Background(), identity.OIDC{IssuerURL: issuer, ClientID: clientID,
 		Audience: os.Getenv("AGENTHOF_OIDC_AUDIENCE"), HTTP: &http.Client{Timeout: 30 * time.Second}})
 
-	if pa := os.Getenv("AGENTHOF_POINT_AUDIENCE"); pa != "" && pa == os.Getenv("AGENTHOF_OIDC_AUDIENCE") {
-		_, _ = fmt.Fprintln(out, "serve: AGENTHOF_POINT_AUDIENCE must differ from AGENTHOF_OIDC_AUDIENCE: a shared audience lets an invoker token verify as a point")
+	if msg, conflict := pointAudienceConflict(os.Getenv("AGENTHOF_POINT_AUDIENCE"), clientID, os.Getenv("AGENTHOF_OIDC_AUDIENCE")); conflict {
+		_, _ = fmt.Fprintln(out, msg)
 		return 1
 	}
 

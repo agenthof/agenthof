@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -14,18 +15,24 @@ import (
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/investigate"
-	"github.com/agenthof/agenthof/internal/points"
 )
 
 type stubAdmit struct {
 	calls int
-	got   AdmitRootRequest
-	res   AdmitRootResult
+	// entered/release, when set, park AdmitRoot so a test can hold an admit in flight.
+	entered chan struct{}
+	release chan struct{}
+	got     AdmitRootRequest
+	res     AdmitRootResult
 }
 
 func (s *stubAdmit) AdmitRoot(req AdmitRootRequest) AdmitRootResult {
 	s.calls++
 	s.got = req
+	if s.entered != nil {
+		close(s.entered)
+		<-s.release
+	}
 	return s.res
 }
 
@@ -76,7 +83,7 @@ func okReq() apiclient.AdmitRequest {
 	return apiclient.AdmitRequest{Role: "analyst", Workflow: "report", ConfigHash: admitHash}
 }
 
-func TestAdmitOKStoresWitnessAndReturns202(t *testing.T) {
+func TestAdmitOKReturns202(t *testing.T) {
 	f := newAdmitFixture(t, "aud-pt", nil)
 	exp := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	f.admit.res = AdmitRootResult{
@@ -92,9 +99,6 @@ func TestAdmitOKStoresWitnessAndReturns202(t *testing.T) {
 		got.Binding.RunID != "run-1" || got.Binding.Role != "analyst" {
 		t.Fatalf("result = %+v", got)
 	}
-	if f.ts.srv.admits.size() != 1 {
-		t.Fatalf("table size = %d, want 1", f.ts.srv.admits.size())
-	}
 	r := f.admit.got
 	if r.Role != "analyst" || r.Workflow != "report" || r.StatedConfigHash != admitHash ||
 		r.Point.Subject != "pt-1" || r.Invoker.Subject != testInvoker.Subject || r.SubjectToken != goodToken || r.Origin == nil {
@@ -107,13 +111,13 @@ func TestAdmitOKStoresWitnessAndReturns202(t *testing.T) {
 
 func TestAdmitRefusedMapsStatusAndReleases(t *testing.T) {
 	f := newAdmitFixture(t, "aud", nil)
-	f.admit.res = AdmitRootResult{Refused: true, Reason: "role may not run workflow", Kind: engine.RefuseConfigState, Status: http.StatusForbidden}
+	f.admit.res = AdmitRootResult{Refused: true, Reason: "role may not run workflow", Kind: engine.RefuseConfigState, Status: http.StatusForbidden, RecordedRunID: "rec-9"}
 	resp, body := f.post(t, "Bearer ptok", okReq())
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "role may not run workflow") {
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "role may not run workflow") || !strings.Contains(body, "rec-9") {
 		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
 	}
-	if f.ts.srv.admits.size() != 0 || f.ts.srv.admits.reserved() != 0 {
-		t.Fatal("a refusal must store nothing and release its reservation")
+	if lg := f.ts.logs.String(); !strings.Contains(lg, "rec-9") || !strings.Contains(lg, "pt-1") {
+		t.Fatalf("recorded refusal not attributed in the log: %s", lg)
 	}
 }
 
@@ -127,11 +131,12 @@ func TestAdmitAuthRefusedMapsStatusAndHidesReason(t *testing.T) {
 	if strings.Contains(body, "revoked") {
 		t.Fatalf("log reason leaked to the client: %q", body)
 	}
-	if !strings.Contains(f.ts.logs.String(), "point pt-1 is revoked") {
-		t.Fatalf("log reason not logged: %s", f.ts.logs.String())
+	lg := f.ts.logs.String()
+	if !strings.Contains(lg, "point pt-1 is revoked") || !strings.Contains(lg, "https://iss") || !strings.Contains(lg, "pt-1") {
+		t.Fatalf("refusal not attributable in the log: %s", lg)
 	}
-	if f.ts.srv.admits.size() != 0 || f.ts.srv.admits.reserved() != 0 {
-		t.Fatal("nothing stored, reservation released")
+	if strings.Contains(lg, "ptok") {
+		t.Fatalf("the token was logged: %s", lg)
 	}
 }
 
@@ -141,8 +146,8 @@ func TestAdmitNotConfiguredIs503AndHostNotCalled(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "admission is not available") {
 		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
 	}
-	if f.admit.calls != 0 || f.ts.srv.admits.reserved() != 0 {
-		t.Fatal("host called or slot leaked")
+	if f.admit.calls != 0 {
+		t.Fatal("host called")
 	}
 }
 
@@ -152,8 +157,8 @@ func TestAdmitMissingPointTokenIs401(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized || strings.TrimSpace(body) != "unauthorized" {
 		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
 	}
-	if f.admit.calls != 0 || f.ts.srv.admits.reserved() != 0 {
-		t.Fatal("host called or slot leaked")
+	if f.admit.calls != 0 {
+		t.Fatal("host called")
 	}
 }
 
@@ -163,6 +168,18 @@ func TestAdmitPointVerifyFailureIs401FixedBody(t *testing.T) {
 	resp, body := f.post(t, "Bearer ptok", okReq())
 	if resp.StatusCode != http.StatusUnauthorized || strings.Contains(body, "EOF") || strings.Contains(body, "ptok") {
 		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
+	}
+	if f.admit.calls != 0 {
+		t.Fatal("host called")
+	}
+}
+
+func TestAdmitPointProviderOutageIs503NotToken401(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	f.point.err = fmt.Errorf("discovery: %w", identity.ErrProviderUnavailable)
+	resp, _ := f.post(t, "Bearer ptok", okReq())
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" {
+		t.Fatalf("status=%d retry-after=%q, want 503 + 1", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	if f.admit.calls != 0 {
 		t.Fatal("host called")
@@ -193,43 +210,6 @@ func TestAdmitBadShapeIs400BeforeAuthPoint(t *testing.T) {
 	}
 }
 
-func TestAdmitTableFullIs429AndHostNotCalled(t *testing.T) {
-	f := newAdmitFixture(t, "aud", nil)
-	f.ts.srv.admits = newAdmitRuns(1)
-	if !f.ts.srv.admits.reserve() {
-		t.Fatal("setup")
-	}
-	resp, body := f.post(t, "Bearer ptok", okReq())
-	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "too many admitted runs") {
-		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
-	}
-	if f.admit.calls != 0 {
-		t.Fatal("host called while the table is full")
-	}
-}
-
-func TestShutdownClosesHeldWitness(t *testing.T) {
-	f := newAdmitFixture(t, "aud", nil)
-	b := engine.Binding{Invoker: testInvoker, Role: "r", Workflow: "w", RunID: "run-77"}
-	wl, err := points.OpenWitness(t.TempDir(), "pt-b", b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !f.ts.srv.admits.reserve() {
-		t.Fatal("reserve")
-	}
-	f.ts.srv.admits.store("run-78", wl)
-	if err := wl.AppendClosed(0, strings.Repeat("a", 64), "ok"); err != nil {
-		t.Fatalf("append before shutdown: %v", err)
-	}
-	if err := f.ts.srv.Shutdown(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := wl.AppendClosed(0, strings.Repeat("a", 64), "ok"); err == nil {
-		t.Fatal("append after Shutdown succeeded: the witness handle was not closed")
-	}
-}
-
 func TestAdmitRouteAbsentWithoutHost(t *testing.T) {
 	f := newAdmitFixture(t, "aud", func(c *Config) { c.Admit = nil })
 	resp, _ := f.post(t, "Bearer ptok", okReq())
@@ -250,9 +230,6 @@ func TestAdmitDuringAndAfterShutdownIs503(t *testing.T) {
 	if f.admit.calls != 0 || f.point.calls != 0 {
 		t.Fatal("authPoint/host reached while draining")
 	}
-	if f.ts.srv.admits.size() != 0 || f.ts.srv.admits.reserved() != 0 {
-		t.Fatal("nothing may be stored or reserved while draining")
-	}
 }
 
 func TestAdmitUntaggedResultIs500AndReleases(t *testing.T) {
@@ -260,9 +237,6 @@ func TestAdmitUntaggedResultIs500AndReleases(t *testing.T) {
 	resp, _ := f.post(t, "Bearer ptok", okReq())
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", resp.StatusCode)
-	}
-	if f.ts.srv.admits.size() != 0 || f.ts.srv.admits.reserved() != 0 {
-		t.Fatal("slot leaked")
 	}
 }
 
@@ -277,4 +251,28 @@ func TestAdmitOversizedBodyIs413(t *testing.T) {
 	if f.point.calls != 0 || f.admit.calls != 0 {
 		t.Fatal("reached past the body limit")
 	}
+}
+
+func TestShutdownWaitsForAnInFlightAdmit(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	f.admit.entered, f.admit.release = make(chan struct{}), make(chan struct{})
+	f.admit.res = AdmitRootResult{OK: true, RunID: "run-1", Status: http.StatusAccepted}
+	posted := make(chan struct{})
+	go func() {
+		defer close(posted)
+		f.post(t, "Bearer ptok", okReq())
+	}()
+	<-f.admit.entered
+	shut := make(chan error, 1)
+	go func() { shut <- f.ts.srv.Shutdown(context.Background()) }()
+	select {
+	case <-shut:
+		t.Fatal("Shutdown returned while an admit was still writing its witness")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(f.admit.release)
+	if err := <-shut; err != nil {
+		t.Fatal(err)
+	}
+	<-posted
 }

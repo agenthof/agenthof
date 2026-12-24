@@ -19,12 +19,11 @@ var configHashShape = regexp.MustCompile(`^(sha256:)?[0-9a-f]{1,128}$`)
 // admitRoot is POST /v1/admit. The invoker bearer is already verified. Order:
 // shape-check the body (400), verify the point's own token (503 when the leg
 // is unconfigured, else a fixed 401 — the token is never echoed or ledgered),
-// reserve a table slot BEFORE the host opens a witness, then let the host
-// decide. Nothing is ledgered here: the host records its own refusals.
+// then let the host decide. Nothing is ledgered here: the host records its own refusals.
 func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.Invoker, token string) {
 	// The drain gate first: Shutdown waits for every admit that got past it,
-	// so a witness stored here is closed by Shutdown's closeAll, and none is
-	// opened after the drain began.
+	// so an in-flight admission finishes writing its witness, and none starts
+	// after the drain began.
 	release, ok := s.admit()
 	if !ok {
 		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
@@ -54,22 +53,17 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 			http.Error(w, "admission is not available", http.StatusServiceUnavailable)
 			return
 		}
+		if errors.Is(err, identity.ErrProviderUnavailable) {
+			// An outage is not the token's fault.
+			s.logger.Warn("admission unavailable", "reason", "identity provider unavailable", "path", r.URL.Path)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "identity provider unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		s.logger.Warn("request rejected", "reason", "point authorization failed", "path", r.URL.Path)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-
-	if !s.admits.reserve() {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "too many admitted runs", http.StatusTooManyRequests)
-		return
-	}
-	stored := false
-	defer func() {
-		if !stored {
-			s.admits.release()
-		}
-	}()
 
 	res := s.cfg.Admit.AdmitRoot(AdmitRootRequest{
 		Invoker: inv, Point: wl, Role: req.Role, Workflow: req.Workflow,
@@ -77,18 +71,24 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 	})
 	switch {
 	case res.OK:
-		s.admits.store(res.RunID, res.Witness)
-		stored = true
 		s.logger.Info("run admitted", "run", res.RunID, "point", res.PointName, "invoker", inv.Subject)
 		writeJSON(w, http.StatusAccepted, apiclient.AdmitResult{
 			RunID: res.RunID, Binding: res.Binding, ConfigHash: res.ConfigHash,
 			Point: res.PointName, ExpiresAt: res.ExpiresAt,
 		})
 	case res.AuthRefused:
-		s.logger.Warn("admission refused", "reason", res.LogReason, "path", r.URL.Path)
+		// Identities, never the token or a host path: a revoked point's
+		// attempts are not ledgered, so this line is their only trail.
+		s.logger.Warn("admission refused", "reason", res.LogReason, "path", r.URL.Path,
+			"point_subject", wl.Subject, "point_issuer", wl.Issuer, "invoker", inv.Subject)
+		if res.Status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "1")
+		}
 		http.Error(w, http.StatusText(res.Status), res.Status)
 	case res.Refused:
-		http.Error(w, res.Reason, res.Status)
+		s.logger.Warn("admission refused and recorded", "run", res.RecordedRunID, "kind", int(res.Kind), "status", res.Status,
+			"point_subject", wl.Subject, "point_issuer", wl.Issuer, "invoker", inv.Subject)
+		http.Error(w, res.Reason+" (recorded as "+res.RecordedRunID+")", res.Status)
 	default:
 		s.logger.Error("admission host returned no outcome", "path", r.URL.Path)
 		http.Error(w, "admission failed", http.StatusInternalServerError)

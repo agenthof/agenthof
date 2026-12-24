@@ -9,6 +9,7 @@ import (
 
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/points"
 	"github.com/agenthof/agenthof/internal/serve"
 )
@@ -24,6 +25,7 @@ const (
 // Fixed recorded reasons. They never echo request text: the execution point
 // travels in the run_refused point field.
 const (
+	reasonPointClass    = "unknown point class"
 	reasonPointInvoker  = "the invoker is not the one this execution point is bound to"
 	reasonStatedHash    = "the configuration the execution point holds is not the installed configuration"
 	reasonAdmitAdopted  = "this host's configuration is adopted; not an authoritative control plane for admission"
@@ -47,6 +49,31 @@ func (h *admitHost) clock() time.Time {
 
 func authRefused(status int, logReason string) serve.AdmitRootResult {
 	return serve.AdmitRootResult{AuthRefused: true, Status: status, LogReason: logReason}
+}
+
+type classResult int
+
+const (
+	classOK classResult = iota
+	classWrongInvoker
+	classUnknown
+)
+
+// classVerdict applies the point's operator class. It fails closed: a class
+// that is neither of the two known values — empty, unknown, or one a later
+// version adds — is refused, never treated as the least restrictive.
+func classVerdict(pt control.EnrollPoint, inv identity.Invoker) classResult {
+	switch pt.Class {
+	case "user-operated":
+		if inv.Issuer != pt.InvokerIssuer || inv.Subject != pt.InvokerSubject {
+			return classWrongInvoker
+		}
+		return classOK
+	case "org-operated":
+		return classOK
+	default:
+		return classUnknown
+	}
 }
 
 // AdmitRoot decides one admission request, failing closed: every path that
@@ -85,9 +112,17 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 		}
 		return serve.AdmitRootResult{Refused: true, Status: status, Reason: reason, Kind: kind, RecordedRunID: id}
 	}
-	if pt.Class == "user-operated" && (req.Invoker.Issuer != pt.InvokerIssuer || req.Invoker.Subject != pt.InvokerSubject) {
+	switch verdict := classVerdict(pt, req.Invoker); verdict {
+	case classOK:
+	case classWrongInvoker:
 		return refuse(http.StatusForbidden, engine.RefuseAuthorization, reasonPointInvoker)
+	default:
+		return refuse(http.StatusForbidden, engine.RefuseAuthorization, reasonPointClass)
 	}
+	// The two control-ledger reads (the enrollment lookup above, the install
+	// Prepare resolves below) are not one atomic snapshot: a revoke landing
+	// between them is accepted. Revocation is re-checked at child admission,
+	// and expires_at bounds the root.
 	prep, err := h.host.Prepare(req.Invoker, req.SubjectToken)
 	if err != nil {
 		var nv *serve.ConfigNotVerifiedError
@@ -121,7 +156,12 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 	)
 	for range 3 {
 		id := engine.NewRunID()
+		// Fresh in both namespaces: never an existing witness, and never an
+		// ordinary run ledger's id.
 		if _, err := os.Stat(points.WitnessPath(root, pt.Name, id)); err == nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(h.host.logDir, id+".jsonl")); err == nil {
 			continue
 		}
 		b = engine.Binding{Invoker: req.Invoker, Role: req.Role, Workflow: req.Workflow, RunID: id}
@@ -144,7 +184,31 @@ func (h *admitHost) AdmitRoot(req serve.AdmitRootRequest) serve.AdmitRootResult 
 		h.host.logger.Error("admission could not be witnessed", "err", err)
 		return authRefused(http.StatusInternalServerError, "admission could not be witnessed")
 	}
-	return serve.AdmitRootResult{
-		OK: true, Witness: w, RunID: b.RunID, ConfigHash: vouched, PointName: pt.Name, Binding: b, ExpiresAt: expiresAt,
+	// Nothing reads or appends through this handle after run_admitted in this
+	// increment (reopen and child admission open their own), so it is not
+	// held: a held handle per admit would pin a descriptor for the process
+	// lifetime. The record is durable; a close error is only logged.
+	if err := w.Close(); err != nil {
+		h.host.logger.Warn("admission witness close failed; the record is durable", "run", b.RunID, "err", err)
 	}
+	return serve.AdmitRootResult{
+		OK: true, RunID: b.RunID, ConfigHash: vouched, PointName: pt.Name, Binding: b, ExpiresAt: expiresAt,
+	}
+}
+
+// pointAudienceConflict reports whether the execution-point audience collides
+// with an audience the invoker path accepts (the effective OIDC client id, or
+// AGENTHOF_OIDC_AUDIENCE). Such a collision lets an invoker token verify as a
+// point, collapsing the person/machine separation.
+func pointAudienceConflict(pointAud, clientID, oidcAud string) (string, bool) {
+	if pointAud == "" {
+		return "", false
+	}
+	switch {
+	case pointAud == clientID:
+		return "serve: AGENTHOF_POINT_AUDIENCE must differ from the OIDC client id (" + clientID + "): a shared audience lets an invoker token verify as a point", true
+	case oidcAud != "" && pointAud == oidcAud:
+		return "serve: AGENTHOF_POINT_AUDIENCE must differ from AGENTHOF_OIDC_AUDIENCE: a shared audience lets an invoker token verify as a point", true
+	}
+	return "", false
 }

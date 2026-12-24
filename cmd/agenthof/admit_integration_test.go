@@ -296,6 +296,64 @@ func TestAdmitJourneyPointCredentialRefusals(t *testing.T) {
 	})
 }
 
+// The audience, not enrollment, is the discriminator: a validly signed token
+// for the ENROLLED point's own subject, but audienced to the invoker path,
+// does not verify on the point leg. The same subject with the point audience
+// is admitted, so the refusal is not vacuous.
+func TestAdmitJourneyEnrolledSubjectWithInvokerAudienceIsRefusedAsPoint(t *testing.T) {
+	s := newAdmitStack(t, audPoint)
+	hash := s.configHash(t)
+	asInvokerAud := s.invokerToken(subOrg) // sub enrolled, aud = invoker audience
+	code, body := s.do(t, http.MethodPost, "/v1/admit", s.invokerToken(subInvoker), asInvokerAud, admitBody(hash))
+	if code != http.StatusUnauthorized {
+		t.Fatalf("status %d %s", code, body)
+	}
+	s.nothingRecorded(t)
+	s.admitOK(t, s.invokerToken(subInvoker), s.pointToken(subOrg), "p-org", "org-operated")
+}
+
+// A token whose aud holds BOTH audiences and that carries a verified email is
+// accepted on both legs: that is the designed behaviour (machine-ness is
+// enrollment plus the point audience, never the absence of an email). It
+// gains nothing: as the invoker, an enrolled point's own identity is still
+// refused by the invoker-is-a-point check, and as the point it is just a
+// point token.
+func TestAdmitJourneyDualAudienceTokenIsGatedByEnrollment(t *testing.T) {
+	s := newAdmitStack(t, audPoint)
+	hash := s.configHash(t)
+	dual := func(sub string) string {
+		return s.mint(map[string]any{"sub": sub, "aud": []string{audInvoker, audPoint}, "groups": []string{"eng"}})
+	}
+	// As the point token (enrolled subject): verifies, admits.
+	s.admitOK(t, s.invokerToken(subInvoker), dual(subOrg), "p-org", "org-operated")
+	// As the invoker, with the enrolled subject: the invoker leg accepts the
+	// token (the same call with a non-point point token would pass), but the
+	// invoker-is-a-point check refuses it.
+	code, body := s.do(t, http.MethodPost, "/v1/admit", dual(subOrg), s.pointToken(subUser), admitBody(hash))
+	if code != http.StatusForbidden {
+		t.Fatalf("enrolled subject as invoker: status %d %s", code, body)
+	}
+	if code, _ := s.do(t, http.MethodGet, "/v1/config/hash", dual(subOrg), "", nil); code != http.StatusOK {
+		t.Fatalf("a dual-audience token authenticates as an invoker: status %d", code)
+	}
+}
+
+// The reverse direction over real HTTP: a point token (point audience, no
+// email) presented as the invoker bearer is refused everywhere.
+func TestAdmitJourneyPointTokenAsInvokerBearerIs401(t *testing.T) {
+	s := newAdmitStack(t, audPoint)
+	hash := s.configHash(t)
+	pt := s.pointToken(subOrg)
+	if code, body := s.do(t, http.MethodGet, "/v1/config/hash", pt, "", nil); code != http.StatusUnauthorized {
+		t.Fatalf("authed route: status %d %s", code, body)
+	}
+	code, body := s.do(t, http.MethodPost, "/v1/admit", pt, pt, admitBody(hash))
+	if code != http.StatusUnauthorized {
+		t.Fatalf("admit invoker leg: status %d %s", code, body)
+	}
+	s.nothingRecorded(t)
+}
+
 func TestAdmitJourneyRevokedPointIsRefused(t *testing.T) {
 	s := newAdmitStack(t, audPoint)
 	if code, _, stderr := runPoint(s.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {

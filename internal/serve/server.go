@@ -23,7 +23,6 @@ import (
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/investigate"
 	"github.com/agenthof/agenthof/internal/obs"
-	"github.com/agenthof/agenthof/internal/points"
 )
 
 // Authenticator verifies one bearer per call. identity.CachedOIDC is the
@@ -77,10 +76,9 @@ type AdmitRootRequest struct {
 // AdmitRootResult is a tagged outcome, read in order: OK, then AuthRefused,
 // then Refused.
 type AdmitRootResult struct {
-	// OK: admitted. Witness is the open witness ledger for the run;
+	// OK: admitted; the run's witness record is durable and closed.
 	// ConfigHash is the host's vouched hash, never the one the request stated.
 	OK         bool
-	Witness    *points.WitnessLog
 	RunID      string
 	ConfigHash string
 	PointName  string
@@ -361,8 +359,6 @@ type Server struct {
 	// follow is a read and must never consume a run slot.
 	followSlots chan struct{}
 	mux         *http.ServeMux
-	// admits holds the witness handle of every admitted run until shutdown.
-	admits *admitRuns
 
 	// lifecycle orders reserve() against Shutdown: a run either starts
 	// before the drain (and is cancelled with the rest) or sees it.
@@ -428,9 +424,8 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, logger: obs.OrDiscard(cfg.Logger), base: base, cancel: cancel,
 		runs: newRunTable(), slots: make(chan struct{}, cfg.MaxConcurrentRuns),
-		followSlots: make(chan struct{}, cfg.MaxFollowConns), mux: http.NewServeMux(), admits: newAdmitRuns(maxAdmittedRuns),
+		followSlots: make(chan struct{}, cfg.MaxFollowConns), mux: http.NewServeMux(),
 	}
-	s.admits.logger = s.logger
 	s.routes()
 	return s, nil
 }
@@ -517,7 +512,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.draining = true
 	s.lifecycle.Unlock()
 	s.cancel()
-	defer s.admits.closeAll(s.logger)
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()

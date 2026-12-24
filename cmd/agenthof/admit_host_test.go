@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/config"
+	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/obs"
@@ -148,10 +149,9 @@ func TestAdmitRootHappyOrgOperatedAdmitsAnyInvoker(t *testing.T) {
 	req := e.req(t)
 	req.Invoker.Subject = "someone-else" // org-operated is not bound to one invoker
 	got := e.h.AdmitRoot(req)
-	if !got.OK || got.AuthRefused || got.Refused || got.Witness == nil {
+	if !got.OK || got.AuthRefused || got.Refused {
 		t.Fatalf("want admitted, got %+v", got)
 	}
-	defer func() { _ = got.Witness.Close() }()
 	hash := e.hash(t)
 	if got.ConfigHash != hash || got.PointName != "p-org" || !strings.HasPrefix(got.RunID, "r-") {
 		t.Fatalf("result %+v", got)
@@ -191,7 +191,6 @@ func TestAdmitRootUserOperatedBoundInvokerAdmits(t *testing.T) {
 	if !got.OK || got.PointName != "p-user" {
 		t.Fatalf("%+v", got)
 	}
-	_ = got.Witness.Close()
 	evs, _, err := points.ReadWitness(filepath.Dir(e.ctl), "p-user", got.RunID)
 	if err != nil || len(evs) != 1 || evs[0].Class != "user-operated" {
 		t.Fatalf("%+v %v", evs, err)
@@ -398,5 +397,67 @@ func (e *admitEnv) nothingWitnessed(t *testing.T) {
 	t.Helper()
 	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(e.ctl), "points", "*", "witness", "*")); len(m) != 0 {
 		t.Fatalf("a witness was written: %v", m)
+	}
+}
+
+// An unknown operator class must never fall through to the least restrictive
+// treatment: only the two known classes admit.
+func TestClassVerdictFailsClosedOnUnknownClass(t *testing.T) {
+	inv := identity.Invoker{Issuer: admitIssuer, Subject: userInvoker}
+	for _, c := range []struct {
+		name string
+		pt   control.EnrollPoint
+		want classResult
+	}{
+		{"org-operated", control.EnrollPoint{Class: "org-operated"}, classOK},
+		{"user-operated bound", control.EnrollPoint{Class: "user-operated", InvokerIssuer: admitIssuer, InvokerSubject: userInvoker}, classOK},
+		{"user-operated other subject", control.EnrollPoint{Class: "user-operated", InvokerIssuer: admitIssuer, InvokerSubject: "x"}, classWrongInvoker},
+		{"user-operated other issuer", control.EnrollPoint{Class: "user-operated", InvokerIssuer: "https://o", InvokerSubject: userInvoker}, classWrongInvoker},
+		{"empty", control.EnrollPoint{}, classUnknown},
+		{"unknown", control.EnrollPoint{Class: "partner-operated"}, classUnknown},
+		{"case variant", control.EnrollPoint{Class: "Org-Operated"}, classUnknown},
+	} {
+		if got := classVerdict(c.pt, inv); got != c.want {
+			t.Errorf("%s: verdict %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The witness handle is not held after admission: the record is on disk and
+// the file is closed, so a stream of admissions pins no descriptors.
+func TestAdmitRootLeavesNoOpenWitnessHandle(t *testing.T) {
+	e := admitSetup(t)
+	for range 20 {
+		if got := e.h.AdmitRoot(e.req(t)); !got.OK {
+			t.Fatalf("%+v", got)
+		}
+	}
+	ents, err := os.ReadDir(filepath.Join(filepath.Dir(e.ctl), "points", "p-org", "witness"))
+	if err != nil || len(ents) != 20 {
+		t.Fatalf("witnesses: %d %v", len(ents), err)
+	}
+}
+
+func TestPointAudienceConflict(t *testing.T) {
+	for _, c := range []struct {
+		name                   string
+		point, client, oidcAud string
+		want                   bool
+	}{
+		{"equals client id", "agenthof", "agenthof", "", true},
+		{"equals oidc audience", "api", "agenthof", "api", true},
+		{"equals client id though oidc audience differs", "agenthof", "agenthof", "api", true},
+		{"distinct from both", "pt", "agenthof", "api", false},
+		{"distinct, no oidc audience", "pt", "agenthof", "", false},
+		{"unset point audience", "", "agenthof", "", false},
+		{"unset point audience, set others", "", "agenthof", "api", false},
+	} {
+		msg, got := pointAudienceConflict(c.point, c.client, c.oidcAud)
+		if got != c.want {
+			t.Errorf("%s: conflict=%v want %v", c.name, got, c.want)
+		}
+		if got && !strings.Contains(msg, "a shared audience lets an invoker token verify as a point") {
+			t.Errorf("%s: message %q does not name the rule", c.name, msg)
+		}
 	}
 }
