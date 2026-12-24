@@ -733,3 +733,27 @@ func TestTreeSpawnCountFailsClosedOnWhatItCannotSettle(t *testing.T) {
 		}
 	})
 }
+
+func TestAdmitChildEmptyWitnessFileDoesNotCountTowardTheCap(t *testing.T) {
+	e := childEnv(t) // max_total_spawns: 4
+	root := e.root(t)
+	for i := range 3 {
+		if got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")); !got.OK {
+			t.Fatalf("child %d: %+v", i, got)
+		}
+	}
+	// A witness that was created but not yet written (or left empty by a
+	// crash) is not an admission.
+	if err := os.WriteFile(points.WitnessPath(filepath.Dir(e.ctl), "p-org", "r-orphan"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")); !got.OK {
+		t.Fatalf("the last free slot was refused: %+v", got)
+	}
+	// A non-empty but unreadable witness still counts: it could be a torn admission.
+	torn := points.WitnessPath(filepath.Dir(e.ctl), "p-org", "r-torn")
+	if err := os.WriteFile(torn, []byte("{\"prev\":"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
+}

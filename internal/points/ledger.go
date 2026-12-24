@@ -357,7 +357,7 @@ type AdmissionLink struct {
 
 // AdmissionLinks lists every witness ledger under the point with the parent its
 // run_admitted record names. It reads only each ledger's first record and does
-// not chain-verify the rest: the control plane wrote these files, and one
+// not chain-verify the rest, and skips zero-length files: the control plane wrote these files, and one
 // ledger's later records say nothing about where its run sits. A ledger whose
 // first record is missing, torn, not run_admitted, or bound to another run is
 // returned with Known false rather than skipped, so a caller counting runs
@@ -379,6 +379,17 @@ func AdmissionLinks(root, point string) ([]AdmissionLink, error) {
 		name := ent.Name()
 		runID, ok := strings.CutSuffix(name, ".jsonl")
 		if !ok || ent.IsDir() || checkName(runID) != nil {
+			continue
+		}
+		// A zero-length file is not an admission: every real one has had
+		// run_admitted appended, so it is never empty. Skipping it cannot
+		// under-count an admission, and it removes both the window between a
+		// root's witness being created and its first record being written and
+		// an empty file a crash left behind, either of which would otherwise
+		// count against every tree. A non-empty file with an unreadable first
+		// record is still returned: it could be a torn admission.
+		// A file whose size cannot be read is kept, the safe direction.
+		if info, err := ent.Info(); err == nil && info.Size() == 0 {
 			continue
 		}
 		l := AdmissionLink{RunID: runID}

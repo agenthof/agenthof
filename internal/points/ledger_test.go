@@ -515,8 +515,12 @@ func TestAdmissionLinksReadsTheParentAndFlagsUnreadableWitnesses(t *testing.T) {
 	}
 	mk("r-root", "")
 	mk("r-kid", "r-root")
-	// A witness with no records, and one whose first record is another run's.
+	// A zero-length witness is not an admission; a torn one, and one whose
+	// first record is another run's, are returned unknown.
 	if err := os.WriteFile(WitnessPath(root, "p1", "r-empty"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(WitnessPath(root, "p1", "r-torn"), []byte(`{"kind":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(WitnessPath(root, "p1", "r-other"), []byte(`{"kind":"run_admitted","binding":{"run_id":"r-else"}}`+"\n"), 0o600); err != nil {
@@ -533,7 +537,7 @@ func TestAdmissionLinksReadsTheParentAndFlagsUnreadableWitnesses(t *testing.T) {
 	want := map[string]AdmissionLink{
 		"r-root":  {RunID: "r-root", Known: true},
 		"r-kid":   {RunID: "r-kid", ParentRunID: "r-root", Known: true},
-		"r-empty": {RunID: "r-empty"},
+		"r-torn":  {RunID: "r-torn"},
 		"r-other": {RunID: "r-other"},
 	}
 	if !reflect.DeepEqual(got, want) {
