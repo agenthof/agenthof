@@ -18,17 +18,19 @@ const (
 
 // Fixed-text reasons. A refusal never echoes caller text into its reason.
 const (
-	ReasonChildAgentDisabled = "child agent disabled or absent"
-	ReasonChildNotAllowed    = "child spawn not allowed"
-	ReasonChildDeadline      = "child admission deadline passed"
-	ReasonChildParentClosed  = "parent run is closed"
-	ReasonChildDepth         = "child spawn depth exceeded"
-	ReasonChildSnapshotGone  = "root configuration snapshot unavailable"
-	ReasonReportMalformed    = "reported line malformed"
-	ReasonReportChain        = "reported chain did not verify"
-	ReasonReportSuppressed   = "further report refusals suppressed"
-	ReasonPointRefused       = "report from point refused"
-	ReasonPointSuppressed    = "further point refusals suppressed"
+	ReasonChildAgentDisabled      = "child agent disabled or absent"
+	ReasonChildNotAllowed         = "child spawn not allowed"
+	ReasonChildDeadline           = "child admission deadline passed"
+	ReasonChildParentClosed       = "parent run is closed"
+	ReasonChildDepth              = "child spawn depth exceeded"
+	ReasonChildSnapshotGone       = "root configuration snapshot unavailable"
+	ReasonChildTotalSpawns        = "child spawn total exceeded"
+	ReasonChildRefusalsSuppressed = "further child refusals suppressed"
+	ReasonReportMalformed         = "reported line malformed"
+	ReasonReportChain             = "reported chain did not verify"
+	ReasonReportSuppressed        = "further report refusals suppressed"
+	ReasonPointRefused            = "report from point refused"
+	ReasonPointSuppressed         = "further point refusals suppressed"
 )
 
 // WitnessEvent is one record of a run's witness ledger: the control plane's
@@ -68,8 +70,8 @@ type WitnessEvent struct {
 
 	// child_refused, report_refused
 	Reason string `json:"reason,omitempty"`
-	// Suppressed counts report_refused records withheld once the per-run
-	// bound was hit; set only on the one record that says so.
+	// Suppressed counts report_refused or child_refused records withheld once
+	// the per-run bound was hit; set only on the one record that says so.
 	Suppressed int `json:"suppressed,omitempty"`
 
 	// run_closed: the reported ledger's end as received, and its terminal

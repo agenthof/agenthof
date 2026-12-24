@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -129,6 +130,8 @@ func TestAdmitChildOutcomesMapToEnvelopes(t *testing.T) {
 			http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "", false},
 		{"busy", AdmitChildResult{AuthRefused: true, Status: http.StatusServiceUnavailable, LogReason: "busy"},
 			http.StatusServiceUnavailable, apiclient.AdmitOutcomeUnavailable, "", true},
+		{"auth refused 500 is unavailable", AdmitChildResult{AuthRefused: true, Status: http.StatusInternalServerError, LogReason: "secret detail"},
+			http.StatusInternalServerError, apiclient.AdmitOutcomeUnavailable, "", false},
 		{"untagged", AdmitChildResult{}, http.StatusInternalServerError, apiclient.AdmitOutcomeUnavailable, "", false},
 	}
 	for _, c := range cases {
@@ -150,5 +153,30 @@ func TestAdmitChildOutcomesMapToEnvelopes(t *testing.T) {
 				t.Fatal("no Retry-After on a busy answer")
 			}
 		})
+	}
+}
+
+func TestAdmitChildInvokerBearerAloneIs401(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	resp, body := f.postChild(t, "", true, childReq())
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, apiclient.AdmitOutcomeUnauthorized) {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if f.admit.childCalls != 0 || f.point.calls != 0 {
+		t.Fatal("an invoker bearer reached the point check or the host")
+	}
+}
+
+func TestAdmitChildDuringAndAfterShutdownIs503(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	if err := f.ts.srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := f.postChild(t, "Bearer ptok", false, childReq())
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "shutting down") {
+		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
+	}
+	if f.admit.childCalls != 0 || f.point.calls != 0 {
+		t.Fatal("authPoint/host reached while draining")
 	}
 }

@@ -429,3 +429,120 @@ func TestOpenWitnessExistingRejectsForeignBinding(t *testing.T) {
 		t.Fatal("reopened a witness bound to a different run id")
 	}
 }
+
+func TestAppendChildRefusedIsBoundedPerRun(t *testing.T) {
+	root := t.TempDir()
+	w := admittedWitness(t, root)
+	defer func() { _ = w.Close() }()
+	for i := 0; i < MaxChildRefusalsPerRun+10; i++ {
+		if err := w.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+			t.Fatalf("refusal %d: %v", i, err)
+		}
+	}
+	evs, _, err := ReadWitness(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1+MaxChildRefusalsPerRun+1 {
+		t.Fatalf("len=%d, want %d", len(evs), 1+MaxChildRefusalsPerRun+1)
+	}
+	if last := evs[len(evs)-1]; last.Kind != KindChildRefused || last.Reason != ReasonChildRefusalsSuppressed {
+		t.Fatalf("last=%+v", last)
+	}
+	if got := w.SuppressedChildRefusals(); got != 10 {
+		t.Fatalf("withheld = %d, want 10", got)
+	}
+}
+
+func TestOpenWitnessExistingRebuildsChildRefusalCounter(t *testing.T) {
+	root := t.TempDir()
+	w := admittedWitness(t, root)
+	const before = MaxChildRefusalsPerRun - 3
+	for i := 0; i < before; i++ {
+		if err := w.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = w.Close()
+
+	w2, err := OpenWitnessExisting(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ { // crosses the bound only if the prior ones count
+		if err := w2.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = w2.Close()
+
+	// A further reopen after the suppression record must not write again.
+	w3, err := OpenWitnessExisting(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w3.AppendChildRefused("kid", "kid-wf", ReasonChildNotAllowed, "inst1", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = w3.Close()
+
+	evs, _, err := ReadWitness(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 1+MaxChildRefusalsPerRun+1 {
+		t.Fatalf("len=%d, want %d", len(evs), 1+MaxChildRefusalsPerRun+1)
+	}
+	if last := evs[len(evs)-1]; last.Reason != ReasonChildRefusalsSuppressed {
+		t.Fatalf("last=%+v", last)
+	}
+}
+
+func TestAdmissionLinksReadsTheParentAndFlagsUnreadableWitnesses(t *testing.T) {
+	root := t.TempDir()
+	exp := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	mk := func(id, parent string) {
+		b := testBinding()
+		b.RunID, b.ParentRunID = id, parent
+		w, err := OpenWitness(root, "p1", b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AppendAdmitted("cfg1", "standard", "inst1", exp, exp, false); err != nil {
+			t.Fatal(err)
+		}
+		_ = w.Close()
+	}
+	mk("r-root", "")
+	mk("r-kid", "r-root")
+	// A witness with no records, and one whose first record is another run's.
+	if err := os.WriteFile(WitnessPath(root, "p1", "r-empty"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(WitnessPath(root, "p1", "r-other"), []byte(`{"kind":"run_admitted","binding":{"run_id":"r-else"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]AdmissionLink{}
+	links, err := AdmissionLinks(root, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range links {
+		got[l.RunID] = l
+	}
+	want := map[string]AdmissionLink{
+		"r-root":  {RunID: "r-root", Known: true},
+		"r-kid":   {RunID: "r-kid", ParentRunID: "r-root", Known: true},
+		"r-empty": {RunID: "r-empty"},
+		"r-other": {RunID: "r-other"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("links = %+v", got)
+	}
+	if links, err := AdmissionLinks(root, "nobody"); err != nil || len(links) != 0 {
+		t.Fatalf("absent point: %v %v", links, err)
+	}
+	if _, err := AdmissionLinks(root, "../x"); !errors.Is(err, ErrBadName) {
+		t.Fatalf("bad name: %v", err)
+	}
+}

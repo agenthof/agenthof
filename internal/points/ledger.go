@@ -1,13 +1,16 @@
 package points
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +25,8 @@ const (
 	// MaxReportRefusalsPerRun caps report_refused records per run; the next
 	// refusal writes one record that says so and counts the rest.
 	MaxReportRefusalsPerRun = 16
+	// MaxChildRefusalsPerRun caps child_refused records per run, the same way.
+	MaxChildRefusalsPerRun = 16
 	// MaxPointRefusalsPerWindow caps per-point ledger records per window.
 	MaxPointRefusalsPerWindow = 16
 	// PointRefusalWindow is that window.
@@ -89,6 +94,10 @@ type WitnessLog struct {
 	now        func() time.Time
 	refused    int
 	suppressed int
+	// childRefused counts child_refused records on this ledger, including the
+	// suppression record; childSuppressed counts those withheld.
+	childRefused    int
+	childSuppressed int
 }
 
 // OpenWitness creates the witness ledger for (point, runID) exclusively and
@@ -150,13 +159,19 @@ func OpenWitnessExisting(root, point, runID string) (*WitnessLog, error) {
 		_ = c.Close()
 		return nil, err
 	}
-	refused := 0
+	refused, childRefused := 0, 0
 	for _, e := range evs {
-		if e.Kind == KindReportRefused {
+		switch e.Kind {
+		case KindReportRefused:
 			refused++
+		case KindChildRefused:
+			childRefused++
 		}
 	}
-	return &WitnessLog{c: c, binding: evs[0].Binding, point: point, now: time.Now, refused: refused}, nil
+	return &WitnessLog{
+		c: c, binding: evs[0].Binding, point: point, now: time.Now,
+		refused: refused, childRefused: childRefused,
+	}, nil
 }
 
 func (w *WitnessLog) append(e WitnessEvent) error {
@@ -205,7 +220,26 @@ func (w *WitnessLog) AppendReportReceived(throughIndex int, headAfter string, ar
 // AppendChildRefused records child_refused. role, workflow and agent come
 // from the caller's request and are capped here; reason must be one of the
 // fixed-text constants. agent is recorded only for ReasonChildAgentDisabled.
+//
+// It is bounded per run like AppendReportRefused: after MaxChildRefusalsPerRun
+// records, one record says refusals are being suppressed and later ones are
+// dropped without a write. Dropping is not an error. The bound survives a
+// reopen (OpenWitnessExisting rebuilds the count).
 func (w *WitnessLog) AppendChildRefused(role, workflow, reason, installHash, agent string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.childRefused >= MaxChildRefusalsPerRun {
+		w.childSuppressed++
+		if w.childRefused == MaxChildRefusalsPerRun {
+			w.childRefused++
+			return w.append(WitnessEvent{
+				Kind: KindChildRefused, Reason: ReasonChildRefusalsSuppressed,
+				InstallHash: installHash, Suppressed: w.childSuppressed,
+			})
+		}
+		return nil
+	}
+	w.childRefused++
 	e := WitnessEvent{
 		Kind: KindChildRefused, AskedRole: origin.Clean(role), AskedWorkflow: origin.Clean(workflow),
 		Reason: reason, InstallHash: installHash,
@@ -213,7 +247,14 @@ func (w *WitnessLog) AppendChildRefused(role, workflow, reason, installHash, age
 	if reason == ReasonChildAgentDisabled {
 		e.Agent = origin.Clean(agent)
 	}
-	return w.Append(e)
+	return w.append(e)
+}
+
+// SuppressedChildRefusals is how many child_refused records were withheld.
+func (w *WitnessLog) SuppressedChildRefusals() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.childSuppressed
 }
 
 // AppendReportRefused records report_refused, bounded per run: after
@@ -303,6 +344,71 @@ func readDecode[T any](path, label string) ([]T, ledger.Head, error) {
 		out = append(out, e)
 	}
 	return out, head, verr
+}
+
+// AdmissionLink is one witness ledger's place in a run tree, read from its
+// run_admitted record. Known is false when the first record could not be read
+// as that run's admission; the link then says nothing about the tree.
+type AdmissionLink struct {
+	RunID       string
+	ParentRunID string // empty for a tree root
+	Known       bool
+}
+
+// AdmissionLinks lists every witness ledger under the point with the parent its
+// run_admitted record names. It reads only each ledger's first record and does
+// not chain-verify the rest: the control plane wrote these files, and one
+// ledger's later records say nothing about where its run sits. A ledger whose
+// first record is missing, torn, not run_admitted, or bound to another run is
+// returned with Known false rather than skipped, so a caller counting runs
+// cannot miss one. A point with no witness directory has no links.
+func AdmissionLinks(root, point string) ([]AdmissionLink, error) {
+	if err := checkName(point); err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(WitnessPath(root, point, "x"))
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []AdmissionLink
+	for _, ent := range ents {
+		name := ent.Name()
+		runID, ok := strings.CutSuffix(name, ".jsonl")
+		if !ok || ent.IsDir() || checkName(runID) != nil {
+			continue
+		}
+		l := AdmissionLink{RunID: runID}
+		if e, ok := firstWitnessRecord(filepath.Join(dir, name)); ok &&
+			e.Kind == KindRunAdmitted && e.Binding.RunID == runID {
+			l.ParentRunID, l.Known = e.Binding.ParentRunID, true
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+// firstWitnessRecord decodes the first line of a witness file, which must fit
+// the read buffer. ok is false if the file cannot be opened or the line is
+// absent, over-long or not a witness record.
+func firstWitnessRecord(path string) (WitnessEvent, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return WitnessEvent{}, false
+	}
+	defer func() { _ = f.Close() }()
+	line, err := bufio.NewReaderSize(f, 64<<10).ReadSlice('\n')
+	if err != nil && !(errors.Is(err, io.EOF) && len(line) > 0) {
+		return WitnessEvent{}, false
+	}
+	var e WitnessEvent
+	if json.Unmarshal(line, &e) != nil {
+		return WitnessEvent{}, false
+	}
+	return e, true
 }
 
 // pointState serializes appends to one per-point ledger and holds its

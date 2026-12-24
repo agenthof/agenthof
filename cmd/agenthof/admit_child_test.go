@@ -539,7 +539,7 @@ func TestAdmitChildConcurrentRefusalsKeepTheParentChainWhole(t *testing.T) {
 func TestAdmitChildConcurrentAdmissionsKeepEveryWitnessWhole(t *testing.T) {
 	e := childEnv(t)
 	root := e.root(t)
-	const n = 6
+	const n = 4 // the whole tree budget (max_total_spawns)
 	var wg sync.WaitGroup
 	res := make([]serve.AdmitChildResult, n)
 	for i := range n {
@@ -563,4 +563,173 @@ func TestAdmitChildConcurrentAdmissionsKeepEveryWitnessWhole(t *testing.T) {
 	if len(e.witness(t, "p-org", root.RunID)) != 1 {
 		t.Fatal("the parent witness changed")
 	}
+}
+
+// wantTotalSpawnsRefused asserts the tree-total cap refused the request and
+// recorded it on the asking parent.
+func (e *admitEnv) wantTotalSpawnsRefused(t *testing.T, got serve.AdmitChildResult, parent string) {
+	t.Helper()
+	last := e.wantChildRefused(t, got, parent, "p-org", points.ReasonChildTotalSpawns, http.StatusForbidden)
+	if last.InstallHash != e.hash(t) {
+		t.Fatalf("cap refusal carries install %q, want the current %q", last.InstallHash, e.hash(t))
+	}
+}
+
+func TestAdmitChildTotalSpawnCapRefusesTheNextAndNeverRefunds(t *testing.T) {
+	e := childEnv(t) // max_total_spawns: 4
+	root := e.root(t)
+	var first string
+	for i := range 4 {
+		got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+		if !got.OK {
+			t.Fatalf("child %d: %+v", i, got)
+		}
+		if i == 0 {
+			first = got.ChildRunID
+		}
+	}
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
+	// A child whose run failed gives nothing back: its witness still stands.
+	cw, err := points.OpenWitnessExisting(filepath.Dir(e.ctl), "p-org", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cw.AppendClosed(0, "", "failed"); err != nil {
+		t.Fatal(err)
+	}
+	_ = cw.Close()
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
+}
+
+func TestAdmitChildTotalSpawnCapCountsTheWholeTreeAndOnlyThatTree(t *testing.T) {
+	extra := childExtra()
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_depth: 1", "max_depth: 2", 1)
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_total_spawns: 4", "max_total_spawns: 3", 1)
+	e := admitSetupWith(t, extra)
+	root := e.root(t)
+	k1 := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	g1 := e.h.AdmitChild(childOf(k1.ChildRunID, "kid", "kid-wf"))
+	k2 := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	if !k1.OK || !g1.OK || !k2.OK {
+		t.Fatalf("k1=%+v g1=%+v k2=%+v", k1, g1, k2)
+	}
+	// Three descendants at two depths fill the tree: a request from the root
+	// and one from a deep descendant are both refused.
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(k2.ChildRunID, "kid", "kid-wf")), k2.ChildRunID)
+	// A second root of the same point is another tree with its own budget.
+	root2 := e.root(t)
+	if got := e.h.AdmitChild(childOf(root2.RunID, "kid", "kid-wf")); !got.OK {
+		t.Fatalf("another tree's first child: %+v", got)
+	}
+}
+
+func TestAdmitChildConcurrentAdmissionsNeverPassTheTotalCap(t *testing.T) {
+	e := childEnv(t) // max_total_spawns: 4
+	root := e.root(t)
+	for i := range 2 {
+		if got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")); !got.OK {
+			t.Fatalf("seed child %d: %+v", i, got)
+		}
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	res := make([]serve.AdmitChildResult, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res[i] = e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+		}()
+	}
+	wg.Wait()
+	admitted := 0
+	for _, r := range res {
+		switch {
+		case r.OK:
+			admitted++
+		case r.Refused && r.Reason == points.ReasonChildTotalSpawns:
+		default:
+			t.Fatalf("unexpected outcome %+v", r)
+		}
+	}
+	if admitted != 2 {
+		t.Fatalf("admitted %d of %d concurrent children, want exactly the 2 remaining slots", admitted, n)
+	}
+	links, err := points.AdmissionLinks(filepath.Dir(e.ctl), "p-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(links) != 1+4 {
+		t.Fatalf("%d witnesses, want the root and 4 children", len(links))
+	}
+	for _, l := range links {
+		e.witness(t, "p-org", l.RunID) // each chain-verifies end to end
+	}
+	if got := len(e.witness(t, "p-org", root.RunID)); got != 1+(n-2) {
+		t.Fatalf("root witness has %d records, want admission + %d refusals", got, n-2)
+	}
+}
+
+func TestAdmitChildPointReEnrolledUnderAnotherClassCannotContinueTheTree(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "enroll", "--name", "p-org", "--issuer", admitIssuer, "--subject", "client-org",
+		"--class", "user-operated", "--invoker-issuer", admitIssuer, "--invoker-subject", userInvoker); code != 0 {
+		t.Fatalf("re-enroll: %s", stderr)
+	}
+	got := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+	wantChildAuthRefused(t, got, http.StatusForbidden)
+	if !strings.Contains(got.LogReason, "class") {
+		t.Fatalf("reason %q", got.LogReason)
+	}
+	if len(e.witness(t, "p-org", root.RunID)) != 1 {
+		t.Fatal("the refused request wrote to the old tree")
+	}
+}
+
+func TestAdmitChildRefusalsAreBoundedOnTheParent(t *testing.T) {
+	e := childEnv(t)
+	root := e.root(t)
+	for range points.MaxChildRefusalsPerRun + 10 {
+		got := e.h.AdmitChild(childOf(root.RunID, "solo-role", "solo-wf"))
+		if !got.Refused || got.Reason != points.ReasonChildNotAllowed {
+			t.Fatalf("refusal: %+v", got)
+		}
+	}
+	evs := e.witness(t, "p-org", root.RunID)
+	if len(evs) != 1+points.MaxChildRefusalsPerRun+1 || evs[len(evs)-1].Reason != points.ReasonChildRefusalsSuppressed {
+		t.Fatalf("parent witness has %d records, last %+v", len(evs), evs[len(evs)-1])
+	}
+}
+
+func TestTreeSpawnCountFailsClosedOnWhatItCannotSettle(t *testing.T) {
+	k := func(id, parent string) points.AdmissionLink {
+		return points.AdmissionLink{RunID: id, ParentRunID: parent, Known: true}
+	}
+	t.Run("counts descendants, not the root or other trees", func(t *testing.T) {
+		got, err := treeSpawnCount([]points.AdmissionLink{k("r", ""), k("a", "r"), k("b", "a"), k("r2", ""), k("c", "r2")}, "a")
+		if err != nil || got != 2 {
+			t.Fatalf("got %d, %v", got, err)
+		}
+	})
+	t.Run("an unreadable witness counts against every tree", func(t *testing.T) {
+		got, err := treeSpawnCount([]points.AdmissionLink{k("r", ""), {RunID: "x"}}, "r")
+		if err != nil || got != 1 {
+			t.Fatalf("got %d, %v", got, err)
+		}
+	})
+	t.Run("a missing ancestor is an error", func(t *testing.T) {
+		if _, err := treeSpawnCount([]points.AdmissionLink{k("a", "gone")}, "a"); err == nil {
+			t.Fatal("want an error")
+		}
+	})
+	t.Run("a cycle is an error, not a hang", func(t *testing.T) {
+		if _, err := treeSpawnCount([]points.AdmissionLink{k("a", "b"), k("b", "a")}, "a"); err == nil {
+			t.Fatal("want an error")
+		}
+	})
 }

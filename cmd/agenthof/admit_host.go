@@ -292,20 +292,32 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 	if adm.Point != pt.Name || adm.Binding.RunID != req.ParentRunID {
 		return childAuthRefused(http.StatusForbidden, "parent run is not an admitted run of this point")
 	}
+	// The tree belongs to the enrollment that admitted its root. A point revoked
+	// and re-enrolled under another class is a different enrollment and does
+	// not continue the old tree.
+	if adm.Class != pt.Class {
+		return childAuthRefused(http.StatusForbidden, "execution point class changed since the run was admitted")
+	}
 	parent := adm.Binding
 	invoker := parent.Invoker // from the witnessed admission, never the request
 
-	recordRefusal := func(status int, reason, installHash, agent string) serve.AdmitChildResult {
-		pw, err := points.OpenWitnessExisting(root, pt.Name, req.ParentRunID)
-		if err != nil {
-			if errors.Is(err, ledger.ErrLockHeld) {
-				// Another admission holds the parent: the point can retry. Do
-				// not pretend the refusal was recorded.
-				return childAuthRefused(http.StatusServiceUnavailable, "parent witness busy")
-			}
-			h.host.logger.Error("child refusal could not be recorded", "parent", req.ParentRunID, "err", err)
-			return childAuthRefused(http.StatusInternalServerError, "child refusal could not be recorded")
+	// One exclusive section per point covers everything from the tree count to
+	// the witness write, so two concurrent admissions cannot both see a free
+	// slot, and a refusal is appended to a parent no other admission is
+	// appending to. The lock file sits in the point's directory, beside its
+	// witness directory, and is never a ledger.
+	unlock, lockErr := ledger.LockFile(filepath.Join(points.PointDir(root, pt.Name), "admission.lock"))
+	if lockErr != nil {
+		if errors.Is(lockErr, ledger.ErrLockHeld) {
+			return childAuthRefused(http.StatusServiceUnavailable, "point admission busy")
 		}
+		h.host.logger.Error("point admission lock failed", "point", pt.Name, "err", lockErr)
+		return childAuthRefused(http.StatusInternalServerError, "point admission lock failed")
+	}
+	defer unlock()
+
+	// appendRefusal records the refusal on the parent through pw and closes it.
+	appendRefusal := func(pw *points.WitnessLog, status int, reason, installHash, agent string) serve.AdmitChildResult {
 		if err := pw.AppendChildRefused(req.ChildRole, req.ChildWorkflow, reason, installHash, agent); err != nil {
 			_ = pw.Close()
 			h.host.logger.Error("child refusal could not be recorded", "parent", req.ParentRunID, "err", err)
@@ -315,6 +327,28 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 			h.host.logger.Warn("parent witness close failed; the refusal is durable", "parent", req.ParentRunID, "err", err)
 		}
 		return serve.AdmitChildResult{Refused: true, Status: status, Reason: reason, RecordedOnParent: true}
+	}
+	openParent := func() (*points.WitnessLog, *serve.AdmitChildResult) {
+		pw, err := points.OpenWitnessExisting(root, pt.Name, req.ParentRunID)
+		if err != nil {
+			if errors.Is(err, ledger.ErrLockHeld) {
+				// Another writer holds the parent: the point can retry. Do not
+				// pretend the refusal was recorded.
+				r := childAuthRefused(http.StatusServiceUnavailable, "parent witness busy")
+				return nil, &r
+			}
+			h.host.logger.Error("parent witness could not be opened", "parent", req.ParentRunID, "err", err)
+			r := childAuthRefused(http.StatusInternalServerError, "parent witness could not be opened")
+			return nil, &r
+		}
+		return pw, nil
+	}
+	recordRefusal := func(status int, reason, installHash, agent string) serve.AdmitChildResult {
+		pw, failed := openParent()
+		if failed != nil {
+			return *failed
+		}
+		return appendRefusal(pw, status, reason, installHash, agent)
 	}
 
 	for _, e := range evs[1:] {
@@ -386,9 +420,23 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 	if parent.Depth+1 > rootCfg.Gateway.Spawn.MaxDepth {
 		return recordRefusal(http.StatusForbidden, points.ReasonChildDepth, currentHash, "")
 	}
-	// TODO(next task): tree-total spawn cap (max_total_spawns across the whole
-	// tree) slots in here, counted from the tree's witnesses under one
-	// exclusive section with the append below.
+	// Tree-total cap, counted from the control plane's own witnesses under the
+	// admission lock. The count is of admitted children, so it never gives a
+	// slot back: whatever a child later reports, or fails to do, its witness
+	// stands.
+	links, err := points.AdmissionLinks(root, pt.Name)
+	if err != nil {
+		h.host.logger.Error("point witnesses could not be listed", "point", pt.Name, "err", roots.recordedReason(err))
+		return childAuthRefused(http.StatusInternalServerError, "point witnesses could not be listed")
+	}
+	spawned, err := treeSpawnCount(links, req.ParentRunID)
+	if err != nil {
+		h.host.logger.Error("spawn tree could not be resolved", "parent", req.ParentRunID, "err", err)
+		return childAuthRefused(http.StatusInternalServerError, "spawn tree could not be resolved")
+	}
+	if spawned >= rootCfg.Gateway.Spawn.MaxTotalSpawns {
+		return recordRefusal(http.StatusForbidden, points.ReasonChildTotalSpawns, currentHash, "")
+	}
 
 	// Enabled-state, live: every agent a step of the child's workflow names (by
 	// the root snapshot's step list) must be present and enabled now.
@@ -401,6 +449,26 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 			return recordRefusal(http.StatusUnprocessableEntity, points.ReasonChildAgentDisabled, currentHash, st.Agent)
 		}
 	}
+
+	// Hold the parent while admitting under it, and look again: a run_closed
+	// can land between the first read and here, and a closed parent starts no
+	// child.
+	pw, failed := openParent()
+	if failed != nil {
+		return *failed
+	}
+	cur, _, rerr := points.ReadWitness(root, pt.Name, req.ParentRunID)
+	if rerr != nil || len(cur) == 0 {
+		_ = pw.Close()
+		h.host.logger.Error("parent witness unreadable", "parent", req.ParentRunID, "err", rerr)
+		return childAuthRefused(http.StatusInternalServerError, "parent witness unreadable")
+	}
+	for _, e := range cur[1:] {
+		if e.Kind == points.KindRunClosed {
+			return appendRefusal(pw, http.StatusConflict, points.ReasonChildParentClosed, "", "")
+		}
+	}
+	defer func() { _ = pw.Close() }()
 
 	var (
 		w *points.WitnessLog
@@ -447,6 +515,65 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 	return serve.AdmitChildResult{
 		OK: true, ChildRunID: b.RunID, Binding: b, Depth: b.Depth, InstallHash: currentHash, ConfigHash: rootHash, ExpiresAt: expiresAt,
 	}
+}
+
+// treeSpawnCount is how many children the tree containing parentRunID has been
+// admitted, the root itself excluded. It finds the tree's root by walking the
+// parent's admission links up, then counts every other run that descends from
+// it. A run whose admission could not be read, or whose ancestry cannot be
+// followed to the root, is counted: an over-count only refuses early, an
+// under-count would let the tree past its cap. An unresolvable root is an
+// error: no count is better than a wrong one.
+func treeSpawnCount(links []points.AdmissionLink, parentRunID string) (int, error) {
+	byRun := make(map[string]points.AdmissionLink, len(links))
+	for _, l := range links {
+		byRun[l.RunID] = l
+	}
+	treeRoot, ok := parentRunID, false
+	for range len(byRun) + 1 {
+		l, found := byRun[treeRoot]
+		if !found || !l.Known {
+			return 0, errors.New("a run in the spawn tree has no readable admission")
+		}
+		if l.ParentRunID == "" {
+			ok = true
+			break
+		}
+		treeRoot = l.ParentRunID
+	}
+	if !ok {
+		return 0, errors.New("the spawn tree's ancestry does not end at a root")
+	}
+	n := 0
+	for _, l := range links {
+		if l.RunID != treeRoot && descendsFrom(byRun, l, treeRoot) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// descendsFrom reports whether l is below treeRoot. It answers true when the
+// ancestry cannot be settled either way (an unreadable or missing link, or a
+// cycle).
+func descendsFrom(byRun map[string]points.AdmissionLink, l points.AdmissionLink, treeRoot string) bool {
+	for range len(byRun) + 1 {
+		if !l.Known {
+			return true
+		}
+		switch l.ParentRunID {
+		case "":
+			return false
+		case treeRoot:
+			return true
+		}
+		next, found := byRun[l.ParentRunID]
+		if !found {
+			return true
+		}
+		l = next
+	}
+	return true
 }
 
 // spawnReachable reports whether (role, workflow) is a child the parent may
