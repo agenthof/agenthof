@@ -25,6 +25,11 @@ const (
 	MaxPointRefusalsPerWindow = 16
 	// PointRefusalWindow is that window.
 	PointRefusalWindow = time.Minute
+
+	// maxLedgerLineBytes bounds one serialized witness or per-point record. Both
+	// record kinds are small, fixed-shape events, so 1 MiB is far above any
+	// honest record; it keeps what reaches the ledger's line buffer bounded.
+	maxLedgerLineBytes = 1 << 20
 )
 
 var (
@@ -32,6 +37,9 @@ var (
 	ErrWitnessExists = errors.New("points: witness ledger already exists")
 	// ErrBadName: a point name or run id is not a safe path component.
 	ErrBadName = errors.New("points: invalid point name or run id")
+	// ErrRecordTooLarge: a serialized record exceeds the line-size bound and
+	// was not written.
+	ErrRecordTooLarge = errors.New("points: record too large")
 
 	nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
@@ -109,6 +117,9 @@ func (w *WitnessLog) append(e WitnessEvent) error {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return err
+	}
+	if len(data) > maxLedgerLineBytes {
+		return fmt.Errorf("%w: %d bytes (max %d)", ErrRecordTooLarge, len(data), maxLedgerLineBytes)
 	}
 	return w.c.Append(data)
 }
@@ -312,6 +323,9 @@ func AppendPointRefusal(root, point, reason string, now time.Time) error {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return err
+	}
+	if len(data) > maxLedgerLineBytes {
+		return fmt.Errorf("%w: %d bytes (max %d)", ErrRecordTooLarge, len(data), maxLedgerLineBytes)
 	}
 	return c.Append(data)
 }

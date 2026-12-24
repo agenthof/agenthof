@@ -219,3 +219,43 @@ func TestPointLedgerConcurrentAppendsChain(t *testing.T) {
 		t.Fatalf("len=%d err=%v", len(evs), err)
 	}
 }
+
+func TestWitnessOversizeRecordRefused(t *testing.T) {
+	root := t.TempDir()
+	w, err := OpenWitness(root, "p1", testBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := w.AppendReportRefused(ReasonReportMalformed); err != nil {
+		t.Fatalf("small record refused: %v", err)
+	}
+	head := w.Head()
+	err = w.Append(WitnessEvent{Kind: KindReportRefused, Reason: strings.Repeat("x", maxLedgerLineBytes+1)})
+	if !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("want ErrRecordTooLarge, got %v", err)
+	}
+	if w.Head() != head {
+		t.Error("oversize record advanced the chain")
+	}
+	evs, _, rerr := ReadWitness(root, "p1", "run-0001")
+	if rerr != nil || len(evs) != 1 {
+		t.Fatalf("ledger changed: evs=%d err=%v", len(evs), rerr)
+	}
+}
+
+func TestPointRefusalOversizeRecordRefused(t *testing.T) {
+	root := t.TempDir()
+	t0 := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	if err := AppendPointRefusal(root, "p1", ReasonPointRefused, t0); err != nil {
+		t.Fatalf("small record refused: %v", err)
+	}
+	err := AppendPointRefusal(root, "p1", strings.Repeat("x", maxLedgerLineBytes+1), t0.Add(time.Second))
+	if !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("want ErrRecordTooLarge, got %v", err)
+	}
+	evs, _, rerr := ReadPointLedger(root, "p1")
+	if rerr != nil || len(evs) != 1 {
+		t.Fatalf("ledger changed: evs=%d err=%v", len(evs), rerr)
+	}
+}
