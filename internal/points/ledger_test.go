@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -257,5 +258,132 @@ func TestPointRefusalOversizeRecordRefused(t *testing.T) {
 	evs, _, rerr := ReadPointLedger(root, "p1")
 	if rerr != nil || len(evs) != 1 {
 		t.Fatalf("ledger changed: evs=%d err=%v", len(evs), rerr)
+	}
+}
+
+func admittedWitness(t *testing.T, root string) *WitnessLog {
+	t.Helper()
+	w, err := OpenWitness(root, "p1", testBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	if err := w.AppendAdmitted("cfg1", "standard", "inst1", exp, exp.Add(time.Minute), false); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func TestOpenWitnessExistingRebuildsRefusalCounter(t *testing.T) {
+	root := t.TempDir()
+	w := admittedWitness(t, root)
+	const before = MaxReportRefusalsPerRun - 3
+	for i := 0; i < before; i++ {
+		if err := w.AppendReportRefused(ReasonReportMalformed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = w.Close()
+
+	w2, err := OpenWitnessExisting(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 10 more: crosses the total bound (13 + 10 > 16) only if the prior 13 count.
+	for i := 0; i < 10; i++ {
+		if err := w2.AppendReportRefused(ReasonReportMalformed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = w2.Close()
+
+	evs, _, err := ReadWitness(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// admitted + MaxReportRefusalsPerRun refusals + one suppression record.
+	if len(evs) != 1+MaxReportRefusalsPerRun+1 {
+		t.Fatalf("len=%d, want %d", len(evs), 1+MaxReportRefusalsPerRun+1)
+	}
+	if last := evs[len(evs)-1]; last.Reason != ReasonReportSuppressed {
+		t.Fatalf("last=%+v", last)
+	}
+}
+
+func TestOpenWitnessExistingChildRefusedBoundToParent(t *testing.T) {
+	root := t.TempDir()
+	w := admittedWitness(t, root)
+	_ = w.Close()
+
+	w2, err := OpenWitnessExisting(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.AppendChildRefused("auditor", "deep-review", ReasonChildAgentDisabled, "inst1", "ghost"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w2.Close()
+
+	evs, head, err := ReadWitness(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 || head.Count != 2 || evs[0].Kind != KindRunAdmitted || evs[1].Kind != KindChildRefused {
+		t.Fatalf("evs=%+v", evs)
+	}
+	if !reflect.DeepEqual(evs[1].Binding, testBinding()) || evs[1].AskedRole != "auditor" || evs[1].AskedWorkflow != "deep-review" {
+		t.Errorf("child_refused: %+v", evs[1])
+	}
+}
+
+func TestOpenWitnessExistingMissing(t *testing.T) {
+	root := t.TempDir()
+	if _, err := OpenWitnessExisting(root, "p1", "run-0001"); !errors.Is(err, ErrWitnessMissing) {
+		t.Fatalf("err=%v", err)
+	}
+	if _, err := os.Stat(WitnessPath(root, "p1", "run-0001")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing witness was created: %v", err)
+	}
+	if _, err := OpenWitnessExisting(root, "../x", "run-0001"); !errors.Is(err, ErrBadName) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestOpenWitnessExistingConcurrentReopens(t *testing.T) {
+	root := t.TempDir()
+	w := admittedWitness(t, root)
+	_ = w.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w, err := OpenWitnessExisting(root, "p1", "run-0001")
+			if err != nil {
+				errs <- err
+				return
+			}
+			err = w.AppendChildRefused("auditor", "deep-review", ReasonChildAgentDisabled, "inst1", "ghost")
+			if cerr := w.Close(); err == nil {
+				err = cerr
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	evs, head, err := ReadWitness(root, "p1", "run-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 3 || head.Count != 3 {
+		t.Fatalf("len=%d head=%+v", len(evs), head)
 	}
 }

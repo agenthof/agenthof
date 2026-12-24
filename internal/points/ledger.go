@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sync"
@@ -35,6 +36,8 @@ const (
 var (
 	// ErrWitnessExists: a witness ledger for this run already exists.
 	ErrWitnessExists = errors.New("points: witness ledger already exists")
+	// ErrWitnessMissing: no witness ledger exists for this run.
+	ErrWitnessMissing = errors.New("points: witness ledger does not exist")
 	// ErrBadName: a point name or run id is not a safe path component.
 	ErrBadName = errors.New("points: invalid point name or run id")
 	// ErrRecordTooLarge: a serialized record exceeds the line-size bound and
@@ -106,6 +109,51 @@ func OpenWitness(root, point string, b engine.Binding) (*WitnessLog, error) {
 		return nil, err
 	}
 	return &WitnessLog{c: c, binding: b, point: point, now: time.Now}, nil
+}
+
+// OpenWitnessExisting reopens the run's existing witness ledger to append,
+// where OpenWitness only creates. A missing ledger is ErrWitnessMissing. The
+// open holds an exclusive file lock until Close, so concurrent reopens of the
+// same witness serialize; contention beyond the lock timeout surfaces as
+// ledger.ErrLockHeld. The binding is taken from the run_admitted record, and
+// the report-refusal count is rebuilt from the records so the per-run bound
+// holds across reopens. The withheld-report count is not recoverable from the
+// ledger and restarts at zero.
+func OpenWitnessExisting(root, point, runID string) (*WitnessLog, error) {
+	if err := checkName(point); err != nil {
+		return nil, err
+	}
+	if err := checkName(runID); err != nil {
+		return nil, err
+	}
+	path := WitnessPath(root, point, runID)
+	// ledger.Open creates a missing file, so tell missing from reopened first.
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("run %s: %w", runID, ErrWitnessMissing)
+		}
+		return nil, err
+	}
+	c, err := ledger.Open(path, ledger.Locked)
+	if err != nil {
+		return nil, err
+	}
+	// Read after taking the lock so the records are the ones appended to.
+	evs, _, err := ReadWitness(root, point, runID)
+	if err == nil && (len(evs) == 0 || evs[0].Kind != KindRunAdmitted) {
+		err = fmt.Errorf("run %s: first witness record is not %s", runID, KindRunAdmitted)
+	}
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	refused := 0
+	for _, e := range evs {
+		if e.Kind == KindReportRefused {
+			refused++
+		}
+	}
+	return &WitnessLog{c: c, binding: evs[0].Binding, point: point, now: time.Now, refused: refused}, nil
 }
 
 func (w *WitnessLog) append(e WitnessEvent) error {
