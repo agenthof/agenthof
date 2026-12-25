@@ -300,6 +300,13 @@ func judgeIncoming(adm WitnessEvent, prior []engine.Event, line []byte, head str
 	if err := json.Unmarshal(line, &e); err != nil {
 		return e, ReasonReportMalformed
 	}
+	// The ledger's own key and shape guard (non-canonical top-level keys, no
+	// "prev"), dry-run so a line it would reject never creates the file.
+	// Only a parse failure counts here; the link to the head is checked below.
+	var le *ledger.LinkError
+	if _, err := ledger.NewLinkVerifier().Step(line); errors.As(err, &le) && le.Kind == ledger.LinkParse {
+		return e, ReasonReportMalformed
+	}
 	if why := judgeLine(adm, prior, e); why != "" {
 		return e, why
 	}

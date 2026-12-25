@@ -583,3 +583,25 @@ func TestIngestRefusesDuplicateAndCaseVariantKeys(t *testing.T) {
 	}
 	assertVerifies(t, root)
 }
+
+func TestIngestRefusesNonCanonicalTopLevelKeyWithoutCreatingFile(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started())
+	bad := append([]byte(`{"Extra":1,`), lines[0][1:]...)
+	r := ingest(t, root, false, 1, [][]byte{bad}, ingNow)
+	if !r.Refused || r.Reason != ReasonReportMalformed || r.Accepted != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if _, err := os.Stat(ReportedPath(root, vPoint, vRun)); err == nil {
+		t.Fatal("reported file created by a refused line")
+	}
+	if st := verify(t, root).Reported.State; st != StateSilent {
+		t.Fatalf("state %q", st)
+	}
+	// a genuine first append still creates the file and chains
+	if r := ingest(t, root, false, 1, lines, ingNow); r.Accepted != 1 || r.Refused {
+		t.Fatalf("%+v", r)
+	}
+	assertVerifies(t, root)
+}
