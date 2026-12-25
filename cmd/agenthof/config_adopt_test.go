@@ -143,6 +143,7 @@ func adoptPlane(t *testing.T) (cp, root string) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	t.Setenv("AGENTHOF_TEST_CRASH_AT", "")
 	cp, root, _ = signedRoot(t)
 	before := readPointer(t, cp)

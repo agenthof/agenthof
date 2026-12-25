@@ -42,6 +42,11 @@ func (s *Server) admitRoot(w http.ResponseWriter, r *http.Request, inv identity.
 		http.Error(w, "malformed request body", http.StatusBadRequest)
 		return
 	}
+	if req.IsAsk {
+		// An ask root is gated under the server-fixed orchestrator role and ask
+		// workflow, so the names the point sent (none) play no part.
+		req.Role, req.Workflow = OrchestratorRole, AskWorkflow
+	}
 	if !validName(req.Role) || !validName(req.Workflow) || !configHashShape.MatchString(req.ConfigHash) {
 		http.Error(w, "role and workflow must be non-empty printable names and config_hash a hex digest", http.StatusBadRequest)
 		return

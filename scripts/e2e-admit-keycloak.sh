@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# e2e-admit-keycloak: exercise an execution point running under a remote control
+# plane (`run --control-plane`) against a real Keycloak. This is a by-judgment
+# real-backend tier (not run in CI); when run, it performs the real
+# client_credentials acquisition. The realm recipe was validated against a live
+# Keycloak. The point acquires its own machine token through the REAL client_credentials
+# grant (dex cannot mint machine tokens, so e2e-admit-dex.sh keeps the
+# human-flow side and this script covers the machine side); the invoker is a
+# real user (password grant). ONE issuer (the imported "agenthof" realm) issues
+# both tokens, kept distinct by audience: "agenthof-invoker-aud" for the person
+# and "agenthof-point-aud" for the point. Keycloak also adds its default
+# "account" audience to each token, so the point guard is checked against a
+# token whose audience CONTAINS the point audience rather than equalling it.
+# Flows exercised: client_credentials (the point, confidential service-account
+# client, client_secret_basic), password (the invoker, public client),
+# discovery + JWKS verification by the engine, adoption of a signed snapshot,
+# POST /v1/admit, POST /v1/admit/child, and the real run at the point.
+# Asserts, from claims, exit codes, HTTP statuses and the witness ledger:
+#   (a) the point token's aud contains the point audience AND the extra
+#       "account" audience, does not equal the client id, does not hold the
+#       invoker audience, and carries no email; the invoker token is the
+#       mirror image and carries dana@example.com and the "operators" group;
+#   (b) `run --control-plane` is admitted (the witness holds run_admitted
+#       naming the point and the adopted hash) and the engine then runs the
+#       run locally under that admitted id;
+#   (c) a child of a spawn-capable root is admitted carrying only the point
+#       token, and its witness links to the parent at depth 1;
+#   (d) the audience guard holds with the extra audience present: the invoker
+#       token as the point token, and the point token as the invoker bearer,
+#       are each refused 401.
+# Requires docker (or podman), go (the pinned toolchain), curl, jq, python3,
+# and the keycloak service in deploy/docker-compose.yml (image pinned once
+# there; the realm is deploy/keycloak-realm.json). Run from the repo root.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+ME=e2e-admit-keycloak
+
+if [ "$(uname)" != Darwin ]; then
+	echo "$ME: SKIP — macOS is required"
+	exit 0
+fi
+RT=""
+for cand in ${CONTAINER_RT:-docker podman}; do
+	command -v "$cand" >/dev/null 2>&1 && { RT="$cand"; break; }
+done
+[ -n "$RT" ] || { echo "$ME: SKIP — docker or podman is required (Keycloak runs in it)"; exit 0; }
+for tool in go curl jq python3; do
+	command -v "$tool" >/dev/null 2>&1 || { echo "$ME: SKIP — $tool is required"; exit 0; }
+done
+"$RT" info >/dev/null 2>&1 || { echo "$ME: SKIP — the $RT runtime is not reachable"; exit 0; }
+WANT_GO=go1.27.5   # the module's go directive; keep in sync with go.mod
+if [ "$(go env GOVERSION)" != "$WANT_GO" ]; then
+	echo "$ME: SKIP — the module needs $WANT_GO (found $(go env GOVERSION)); put $WANT_GO first on PATH"
+	exit 0
+fi
+
+COMPOSE=(-f deploy/docker-compose.yml)
+# The compose file interpolates LITELLM_MASTER_KEY even when only keycloak is
+# targeted; the port is the one the service publishes.
+export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-unused-in-keycloak-e2e}"
+KC_PORT=18080
+ISS="http://localhost:$KC_PORT/realms/agenthof"
+TOKEN_URL="$ISS/protocol/openid-connect/token"
+INVOKER_AUD=agenthof-invoker-aud
+POINT_AUD=agenthof-point-aud
+POINT_SECRET=point-test-secret
+
+WORK="$(mktemp -d)"
+PIDS=()
+cleanup() {
+	for p in ${PIDS[@]+"${PIDS[@]}"}; do
+		kill "$p" >/dev/null 2>&1 || true
+		wait "$p" >/dev/null 2>&1 || true
+	done
+	# Only keycloak is stopped; any other running service is left untouched.
+	"$RT" compose "${COMPOSE[@]}" rm -sf keycloak >/dev/null 2>&1 || true
+	rm -rf "$WORK"
+}
+trap cleanup EXIT
+fail() {
+	echo "$ME: FAIL — $*" >&2
+	[ -f "$WORK/serve.err" ] && { echo "--- serve.err (tail)" >&2; tail -n 30 "$WORK/serve.err" >&2; }
+	exit 1
+}
+unset AGENTHOF_TOKEN AGENTHOF_SERVER AGENTHOF_SERVER_TOKEN AGENTHOF_OIDC_AUDIENCE AGENTHOF_POINT_AUDIENCE AGENTHOF_CONTROL_PLANE || true
+b64claims() { jq -R -r 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | . + ("=" * ((4 - (length % 4)) % 4)) | @base64d'; }
+
+AH="$WORK/agenthof"
+CP="$WORK/cp"
+EDGE="$WORK/edge"
+mkdir -p "$CP" "$EDGE"
+
+# --- Keycloak: the compose service (dev mode, the realm imported at start;
+# KC_HOSTNAME carries the published port so the discovery issuer equals the
+# URL the engine fetches).
+"$RT" compose "${COMPOSE[@]}" up -d keycloak >/dev/null 2>"$WORK/rt.err" || { cat "$WORK/rt.err" >&2; fail "keycloak did not start"; }
+for i in $(seq 1 120); do
+	[ "$(curl -s -o /dev/null -w '%{http_code}' "$ISS/.well-known/openid-configuration" 2>/dev/null || true)" = 200 ] && break
+	[ "$i" = 120 ] && { "$RT" compose "${COMPOSE[@]}" logs --tail 20 keycloak >&2 || true; fail "keycloak never became ready"; }
+	sleep 1
+done
+[ "$(curl -fsS "$ISS/.well-known/openid-configuration" | jq -r '.issuer')" = "$ISS" ] || fail "the discovery issuer is not $ISS"
+
+# --- the two real tokens.
+POINT="$(curl -fsS -X POST "$TOKEN_URL" -u "agenthof-point:$POINT_SECRET" -d grant_type=client_credentials | jq -r '.access_token')" || fail "client_credentials grant failed"
+INVOKER="$(curl -fsS -X POST "$TOKEN_URL" -d grant_type=password -d client_id=agenthof-invoker -d username=dana -d password=demo1234 -d scope=openid | jq -r '.access_token')" || fail "password grant failed"
+[ -n "$POINT" ] && [ "$POINT" != null ] && [ -n "$INVOKER" ] && [ "$INVOKER" != null ] || fail "a token is missing"
+PC="$(echo "$POINT" | b64claims)"
+IC="$(echo "$INVOKER" | b64claims)"
+
+# (a) the audience shapes.
+echo "$PC" | jq -e --arg a "$POINT_AUD" '[.aud] | flatten | index($a)' >/dev/null || fail "the point token's aud lacks $POINT_AUD: $(echo "$PC" | jq -c .aud)"
+echo "$PC" | jq -e '[.aud] | flatten | index("account")' >/dev/null || fail "the point token has no extra default \"account\" audience; the contained-not-equal case is not exercised: $(echo "$PC" | jq -c .aud)"
+echo "$PC" | jq -e '[.aud] | flatten | length > 1' >/dev/null || fail "the point token's aud is a single value"
+echo "$PC" | jq -e '[.aud] | flatten | (index("agenthof-point") | not) and (index("agenthof-invoker-aud") | not)' >/dev/null || fail "the point token's aud equals the client id or holds the invoker audience: $(echo "$PC" | jq -c .aud)"
+[ "$(echo "$PC" | jq -r '.email // empty')" = "" ] || fail "the point token carries an email; it would verify as a person"
+echo "$IC" | jq -e --arg a "$INVOKER_AUD" '[.aud] | flatten | index($a)' >/dev/null || fail "the invoker token's aud lacks $INVOKER_AUD: $(echo "$IC" | jq -c .aud)"
+echo "$IC" | jq -e --arg a "$POINT_AUD" '[.aud] | flatten | index($a) | not' >/dev/null || fail "the invoker token holds the point audience"
+[ "$(echo "$IC" | jq -r '.email')" = dana@example.com ] && [ "$(echo "$IC" | jq -r '.email_verified')" = true ] || fail "the invoker token lacks a verified dana@example.com"
+echo "$IC" | jq -e '.groups | index("operators")' >/dev/null || fail "the invoker token carries no \"operators\" group"
+POINT_ISS="$(echo "$PC" | jq -r '.iss')"
+POINT_SUB="$(echo "$PC" | jq -r '.sub')"
+[ "$POINT_ISS" = "$ISS" ] && [ -n "$POINT_SUB" ] && [ "$POINT_SUB" != null ] || fail "unexpected point issuer or subject"
+
+export AGENTHOF_OIDC_ISSUER="$ISS"
+export AGENTHOF_OIDC_CLIENT_ID="$INVOKER_AUD"
+
+# --- build, and the example fronted agent the point's runs reach.
+go build -o "$AH" ./cmd/agenthof
+go build -o "$WORK/echo-agent" ./examples/echo-agent
+"$WORK/echo-agent" -addr 127.0.0.1:8080 &
+PIDS+=($!)
+for i in $(seq 1 30); do
+	curl -fsS -o /dev/null -X POST -H "Content-Type: application/json" -d '{}' http://127.0.0.1:8080/ >/dev/null 2>&1 && break
+	[ "$i" = 30 ] && fail "echo-agent never became ready"
+	sleep 1
+done
+
+# --- the control plane: the example configuration, a lead that may spawn a
+# kid, a role granting pull to the operators group, and a role that may enroll
+# points. Applied, signed, applied again (adoption needs a version above 1).
+cp -R examples/config "$WORK/cpcfg"
+printf 'spawn:\n  max_depth: 1\n  max_parallel: 2\n  max_total_spawns: 4\nspawn_supervisor: unix:///run/agenthof-spawn/spawn.sock\n' >>"$WORK/cpcfg/gateway.yaml"
+printf 'name: lead\nendpoint: http://127.0.0.1:8080/\nmay_spawn:\n  - role: kid\n    workflow: kid-wf\n' >"$WORK/cpcfg/agents/lead.yaml"
+printf 'name: kid\nendpoint: http://127.0.0.1:8080/\n' >"$WORK/cpcfg/agents/kid.yaml"
+printf 'name: lead-wf\nsteps:\n  - {name: s, agent: lead}\n' >"$WORK/cpcfg/workflows/lead-wf.yaml"
+printf 'name: kid-wf\nsteps:\n  - {name: s, agent: kid}\n' >"$WORK/cpcfg/workflows/kid-wf.yaml"
+printf 'name: lead-role\nworkflows: [lead-wf]\nallowed_groups: [operators]\n' >"$WORK/cpcfg/roles/lead-role.yaml"
+printf 'name: kid\nworkflows: [kid-wf]\nallowed_groups: [operators]\n' >"$WORK/cpcfg/roles/kid.yaml"
+printf 'name: config-puller\nallowed_groups: [operators]\ncontrol: [pull]\n' >"$WORK/cpcfg/roles/config-puller.yaml"
+printf 'name: point-admin\nallowed_groups: [platform-eng]\ncontrol: [point-enroll]\n' >"$WORK/cpcfg/roles/point-admin.yaml"
+CPARGS=(--config "$WORK/cpcfg" --control-log "$CP/control.jsonl" --as ci --groups platform-eng)
+"$AH" apply "${CPARGS[@]}" >"$WORK/apply1.out" 2>&1 || { cat "$WORK/apply1.out"; fail "the control plane's apply failed"; }
+"$AH" config keygen --control-log "$CP/control.jsonl" >"$WORK/keygen.out" 2>&1 || { cat "$WORK/keygen.out"; fail "keygen failed"; }
+"$AH" config sign --control-log "$CP/control.jsonl" >"$WORK/sign.out" 2>&1 || { cat "$WORK/sign.out"; fail "sign failed"; }
+"$AH" apply "${CPARGS[@]}" >"$WORK/apply2.out" 2>&1 || { cat "$WORK/apply2.out"; fail "the control plane's second apply failed"; }
+"$AH" point enroll --name p-org --issuer "$POINT_ISS" --subject "$POINT_SUB" --class org-operated \
+	--control-log "$CP/control.jsonl" --as ci --groups platform-eng >"$WORK/enroll.out" 2>&1 || { cat "$WORK/enroll.out"; fail "point enroll failed"; }
+
+AGENTHOF_POINT_AUDIENCE="$POINT_AUD" "$AH" serve --addr 127.0.0.1:0 --addr-file "$WORK/serve.addr" \
+	--control-log "$CP/control.jsonl" --log-dir "$CP/runs" --artifact-dir "$CP/artifacts" \
+	>"$WORK/serve.out" 2>"$WORK/serve.err" &
+PIDS+=($!)
+for i in $(seq 1 60); do
+	[ -s "$WORK/serve.addr" ] && break
+	[ "$i" = 60 ] && fail "serve never reported its address"
+	sleep 0.5
+done
+CPURL="http://$(cat "$WORK/serve.addr")"
+for i in $(seq 1 30); do
+	curl -fsS "$CPURL/healthz" >/dev/null 2>&1 && break
+	[ "$i" = 30 ] && fail "serve never became healthy"
+	sleep 0.5
+done
+HASH="$(curl -fsS "$CPURL/v1/config/hash" -H "Authorization: Bearer $INVOKER" | jq -r '.hash')" || fail "the invoker cannot read the config hash"
+[ -n "$HASH" ] && [ "$HASH" != null ] || fail "no config hash"
+
+# --- the execution point: adopts the control plane's signed snapshot (so it
+# pins the key and holds an adopted install), then runs under the control plane.
+"$AH" config adopt --server "$CPURL" --server-token "$INVOKER" --control-log "$EDGE/control.jsonl" --as dana@example.com >"$WORK/adopt.out" 2>&1 || { cat "$WORK/adopt.out"; fail "adopt failed"; }
+export AGENTHOF_POINT_ISSUER="$ISS"
+export AGENTHOF_POINT_TOKEN_URL="$TOKEN_URL"
+export AGENTHOF_POINT_CLIENT_ID=agenthof-point
+export AGENTHOF_POINT_CLIENT_SECRET="$POINT_SECRET"
+export AGENTHOF_POINT_SCOPE=""
+
+# (b) the run is admitted by the control plane, then executed here.
+RUN="$("$AH" run software-engineer fix-bug --input "e2e keycloak" --token "$INVOKER" --control-plane "$CPURL" \
+	--control-log "$EDGE/control.jsonl" --log-dir "$WORK/logs" --artifact-dir "$WORK/artifacts" 2>"$WORK/run.err")" || { echo "$RUN"; cat "$WORK/run.err"; fail "run --control-plane failed"; }
+echo "$RUN"
+grep -q 'finished: succeeded' <<<"$RUN" || fail "the run did not succeed"
+RUNID="$(sed -n 's/^run \(r-[a-f0-9]*\) finished.*/\1/p' <<<"$RUN")"
+[ -n "$RUNID" ] || fail "no run id"
+W="$CP/points/p-org/witness/$RUNID.jsonl"
+[ -f "$W" ] || fail "the control plane holds no witness for the admitted run at $W"
+jq -e --arg h "$HASH" 'select(.kind=="run_admitted" and .config_hash==$h and .point=="p-org" and .class=="org-operated")' "$W" >/dev/null || fail "the witness holds no matching run_admitted: $(head -c 300 "$W")"
+[ -f "$WORK/logs/$RUNID.jsonl" ] || fail "the engine did not run under the admitted id at the point"
+jq -e 'select(.type=="workflow_started")' "$WORK/logs/$RUNID.jsonl" >/dev/null || fail "the point's run ledger has no workflow_started"
+[ ! -e "$CP/runs/$RUNID.jsonl" ] || fail "the control plane holds the run's ledger; the engine must run at the point"
+
+# (c) child admission with the point token only.
+admit() { # INVOKER POINT ROLE WORKFLOW -> status, body in $WORK/admit.body
+	local args=(-sS -o "$WORK/admit.body" -w '%{http_code}' -X POST "$CPURL/v1/admit" -H "Content-Type: application/json")
+	[ -n "$1" ] && args+=(-H "Authorization: Bearer $1")
+	[ -n "$2" ] && args+=(-H "X-Agenthof-Point-Authorization: Bearer $2")
+	curl "${args[@]}" -d "{\"role\":\"$3\",\"workflow\":\"$4\",\"config_hash\":\"$HASH\"}"
+}
+[ "$(admit "$INVOKER" "$POINT" lead-role lead-wf)" = 202 ] || fail "lead root admission was not 202: $(cat "$WORK/admit.body")"
+PARENT="$(jq -r '.run_id' "$WORK/admit.body")"
+CODE="$(curl -sS -o "$WORK/admit.body" -w '%{http_code}' -X POST "$CPURL/v1/admit/child" -H "Content-Type: application/json" \
+	-H "X-Agenthof-Point-Authorization: Bearer $POINT" -d "{\"parent_run_id\":\"$PARENT\",\"role\":\"kid\",\"workflow\":\"kid-wf\"}")"
+[ "$CODE" = 202 ] || fail "child admission was $CODE: $(cat "$WORK/admit.body")"
+CHILD="$(jq -r '.run_id' "$WORK/admit.body")"
+CW="$CP/points/p-org/witness/$CHILD.jsonl"
+[ -f "$CW" ] || fail "no witness for the admitted child"
+jq -e --arg h "$HASH" --arg p "$PARENT" 'select(.kind=="run_admitted" and .config_hash==$h and .binding.parent_run_id==$p and .binding.depth==1)' "$CW" >/dev/null || fail "the child witness is not linked to the parent: $(head -c 300 "$CW")"
+
+# (d) the audience guard with the extra audience present.
+[ "$(admit "$INVOKER" "$INVOKER" lead-role lead-wf)" = 401 ] || fail "the invoker token was accepted as the point token"
+[ "$(admit "$POINT" "$POINT" lead-role lead-wf)" = 401 ] || fail "the point token was accepted as the invoker bearer"
+[ "$(admit "$INVOKER" "" lead-role lead-wf)" = 401 ] || fail "a request with no point token was not refused"
+
+echo "$ME: PASS (issuer: Keycloak 26.8.4 realm agenthof; flows: client_credentials for the point, password for the invoker)"

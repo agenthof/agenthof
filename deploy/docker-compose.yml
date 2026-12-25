@@ -18,6 +18,21 @@ services:
       - ./dex-config.yaml:/etc/dex/config.yaml
     command: dex serve /etc/dex/config.yaml
 
+  # A real IdP that can mint machine tokens (the client-credentials grant dex
+  # does not offer): scripts/e2e-admit-keycloak.sh. Dev mode, loopback only; the
+  # realm (an invoker client with a user, and a point service-account client)
+  # is imported at start. KC_HOSTNAME must carry the published port so the
+  # discovery issuer matches the URL the engine fetches. Pinned by index digest.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
+    ports: ["127.0.0.1:18080:8080"]
+    environment:
+      - KC_HOSTNAME=http://localhost:18080
+      - KC_HTTP_ENABLED=true
+    volumes:
+      - ./keycloak-realm.json:/opt/keycloak/data/import/agenthof-realm.json:ro
+    command: ["start-dev", "--import-realm"]
+
   # The RAG vector store for the local round trip (scripts/local-round-trip.sh
   # --rag). Loopback only; storage in a named volume, so no host path is exposed
   # to a compartment. Pinned by the v1.20.2 index digest (as scripts/e2e-memory.sh).

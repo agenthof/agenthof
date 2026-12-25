@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,7 +18,9 @@ import (
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/config"
+	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/investigate"
+	"github.com/agenthof/agenthof/internal/ledger"
 )
 
 // loopbackHost reports whether host (no port) is loopback.
@@ -32,14 +35,14 @@ func loopbackHost(host string) bool {
 // warnInsecureServer warns when the bearer would travel in cleartext — a
 // plain http:// base to a non-loopback host. The token is sent as a Bearer
 // header, so that is a credential-in-the-clear risk; loopback and https are
-// fine.
+// fine. It covers --server and --control-plane alike.
 func warnInsecureServer(base string, w io.Writer) {
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "http" {
 		return
 	}
 	if host := u.Hostname(); host != "" && !loopbackHost(host) {
-		_, _ = fmt.Fprintln(w, "warning: --server uses plain HTTP to a non-loopback host; your token is sent in cleartext — use https")
+		_, _ = fmt.Fprintln(w, "warning: --server/--control-plane uses plain HTTP to a non-loopback host; your token is sent in cleartext — use https")
 	}
 }
 
@@ -59,6 +62,91 @@ func serverToken(flagValue string) string {
 		return flagValue
 	}
 	return os.Getenv("AGENTHOF_TOKEN")
+}
+
+// controlPlaneBase resolves --control-plane: the flag, else
+// AGENTHOF_CONTROL_PLANE, else "" (the run is not admitted remotely). It is
+// distinct from --server: the control plane admits the run, the host still
+// executes it.
+func controlPlaneBase(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv("AGENTHOF_CONTROL_PLANE")
+}
+
+// usageError marks a refusal that is a mistake in how the command was
+// invoked (exit 2), as opposed to a refusal of the host's state (exit 1).
+type usageError struct{ msg string }
+
+func (e *usageError) Error() string { return e.msg }
+
+// controlPlaneStartupCheck is the pre-flight for a point that executes under a
+// remote control plane. The run is admitted remotely, so the point must not
+// also be pointed at a serve API, must not assert its own identity, must pin
+// the key the control plane signs with, and must run an install it adopted
+// from that control plane rather than one it applied locally. Nothing is
+// recorded or sent before it passes. The reasons name no host paths.
+func controlPlaneStartupCheck(serverSet, asSet, pinnedKey, adopted bool) error {
+	switch {
+	case serverSet:
+		return &usageError{"--control-plane and --server are mutually exclusive"}
+	case asSet:
+		return &usageError{"--control-plane needs a verified token; --as/--groups are not accepted"}
+	case !pinnedKey:
+		return errors.New("--control-plane needs a pinned control-plane key (verify.pub beside the control log, or --verify-key)")
+	case !adopted:
+		return errors.New("--control-plane needs a configuration adopted from the control plane; this install was applied locally")
+	}
+	return nil
+}
+
+// controlPlaneHostState reads the two facts controlPlaneStartupCheck needs
+// about this host: whether a control-plane key is pinned and whether the
+// installed configuration descends from an adoption. An unreadable or busy
+// control ledger fails closed, with a reason free of host paths.
+func controlPlaneHostState(controlLog, verifyKey string) (pinned, adopted bool, err error) {
+	pinned, _, err = pinnedKeyPath(controlLog, verifyKey)
+	if err != nil {
+		return false, false, errors.New("the pinned control-plane key cannot be read")
+	}
+	v, rerr := control.Read(controlLog, ledger.Locked)
+	switch {
+	case rerr == nil:
+	case errors.Is(rerr, fs.ErrNotExist):
+		return pinned, false, errors.New(msgNoConfigInstalled)
+	case errors.Is(rerr, ledger.ErrLockHeld):
+		return false, false, errors.New(msgLockBusy)
+	default:
+		return false, false, errors.New("the control ledger cannot be read")
+	}
+	return pinned, control.InAdoptedLineage(v.Records), nil
+}
+
+// admitRootViaControlPlane asks the control plane to admit a root run: it
+// resolves the point's own machine token, then posts the request with the
+// invoker's bearer. The answer is returned as is; deciding what a refusal
+// means is the caller's. The point token is never fetched from, or confused
+// with, the invoker's.
+func admitRootViaControlPlane(ctx context.Context, base, invokerToken string, point func(context.Context) (string, error), req apiclient.AdmitRequest) (apiclient.AdmitResponse, error) {
+	pt, err := point(ctx)
+	if err != nil {
+		return apiclient.AdmitResponse{}, err
+	}
+	return apiclient.New(base, invokerToken, nil).Admit(ctx, req, pt)
+}
+
+// reportAdmission prints a non-admitted answer from the control plane on w.
+func reportAdmission(w io.Writer, cmd string, res apiclient.AdmitResponse) {
+	reason := res.Reason
+	if reason == "" {
+		reason = res.Outcome
+	}
+	if res.Outcome == apiclient.AdmitOutcomeUnavailable {
+		_, _ = fmt.Fprintf(w, "%s: control plane unavailable: %s\n", cmd, reason)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%s: not admitted by the control plane (%s): %s\n", cmd, res.Outcome, reason)
 }
 
 // runViaServer is `run` over the API: the refusal line with the server's

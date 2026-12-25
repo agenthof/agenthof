@@ -314,6 +314,7 @@ func TestApplyServerUsageAndTransport(t *testing.T) {
 	srv := fakeServeAPI(t)
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	root := applyDir(t, "ok")
 	var out bytes.Buffer
 	if code := cmdApply([]string{"--config", root, "--server", srv.URL, "--if-installed", "none"}, &out); code != 2 || !strings.Contains(out.String(), "--server needs --token") {

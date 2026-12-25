@@ -144,6 +144,7 @@ func TestAdoptedLineageRefusesEveryWriter(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			t.Setenv("AGENTHOF_TOKEN", "")
 			t.Setenv("AGENTHOF_SERVER", "")
+			t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 			h := adoptedRoot(t)
 			root := pullSample(t)
 			if r.setup != nil {
@@ -436,6 +437,7 @@ func TestConfigAdoptCrashGapOverALocalInstallStaysClosed(t *testing.T) {
 func TestAuditRestoreControlIsNotRefusedInAnAdoptedLineage(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	h := adoptedRoot(t)
 	wormPostureFor(t, h.Ctl, sinktest.NewFake(t), "/agenthof", "1d")
 	if _, out := restoreControl(t, h.Ctl); strings.Contains(out, msgAdoptedLineage) {

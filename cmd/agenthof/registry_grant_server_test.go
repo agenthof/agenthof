@@ -129,6 +129,7 @@ func TestGrantServerUsageErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("network call on a usage error") }))
 	t.Cleanup(srv.Close)
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	t.Setenv("AGENTHOF_TOKEN", "tok")
 	hex := "sha256:" + strings.Repeat("a", 64)
 	cases := []struct {
@@ -481,6 +482,7 @@ func TestGrantHonoursServerEnv(t *testing.T) {
 	// With the variable cleared, the same bare revoke edits locally again.
 	hit = false
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	if code, out := runRegistry(t, cfg, ctl, "revoke", "orch", "--tool", "docs"); code != 0 || hit {
 		t.Fatalf("local revoke: exit %d, network hit=%v\n%s", code, hit, out)
 	}

@@ -1550,6 +1550,7 @@ func TestRunRefusalMatrixWhenPinned(t *testing.T) {
 func TestRunVerifyKeyFlag(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	ctl, root, _ := signedRoot(t) // signed, NOT pinned at the conventional path
 	keyDir := t.TempDir()
 	key := filepath.Join(keyDir, "operator.pub")

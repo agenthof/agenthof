@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/agentrt"
+	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/broker"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/obs"
+	"github.com/agenthof/agenthof/internal/origin"
 	"github.com/agenthof/agenthof/internal/refspawn"
 	"github.com/agenthof/agenthof/internal/registry"
 	"github.com/agenthof/agenthof/internal/rungateway"
@@ -39,6 +41,17 @@ const reasonArtifactRefused = "spawn artifact refused"
 // reasonArtifactRefused (the supervisor refused) and
 // reasonCompartmentUnavailable.
 const reasonArtifactNotConsented = "spawn artifact not consented"
+
+// reasonChildNotAdmitted is the fixed reason a spawn carries when the control
+// plane did not admit the child: it refused it, did not authorize the point,
+// or could not take the decision. The child never provisions.
+const reasonChildNotAdmitted = "child not admitted by the control plane"
+
+// reasonControlPlaneUnreachable is the fixed reason a spawn carries when the
+// control plane could not be asked at all: the point's own token could not be
+// obtained, or the request did not get an answer. Fail-closed: the child never
+// provisions.
+const reasonControlPlaneUnreachable = "control plane unreachable"
 
 // reasonChildRefusedByPolicy is the fixed reason the parent's spawn event and
 // the door's answer carry when the engine refuses the child at its registry
@@ -87,6 +100,12 @@ type runDeps struct {
 	// each spawned child — stamps it, because a child's provenance is its
 	// root's request.
 	origin *engine.Origin
+	// controlPlane is the base URL of the control plane that admitted this
+	// run, and point resolves the execution point's own machine token for
+	// it. Both are set only when the run executes under a remote control
+	// plane; empty/nil means the run is purely local.
+	controlPlane string
+	point        func(context.Context) (string, error)
 }
 
 func newRunDeps(cfg config.Config, reg *registry.Registry, b broker.Broker, logger *slog.Logger, logDir, artifactDir, configHash, subjectToken string, sup refspawn.Provisioner) *runDeps {
@@ -242,11 +261,25 @@ func (d *runDeps) Spawn(ctx context.Context, childRole, childWorkflow, input str
 // run that asked, which checkPlacement measures the answer against.
 func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input string, parent engine.Binding, mountedDir string) (rungateway.SpawnResult, error) {
 	logger := d.logger.With("parent_run", parent.RunID, "child_role", childRole, "child_workflow", childWorkflow)
+	// Under a remote control plane the child is admitted centrally before
+	// anything is provisioned, and the id it is admitted under is the id it
+	// runs under. Without one the id is minted locally, where it is needed.
+	admitted := ""
+	if d.controlPlane != "" {
+		id, refusal := d.admitChild(ctx, logger, parent.RunID, childRole, childWorkflow)
+		if refusal != "" {
+			logger.Warn("spawn refused", "reason", refusal)
+			return rungateway.SpawnResult{Status: "refused", Reason: refusal}, nil
+		}
+		admitted = id
+	}
 	if reason, refused := preRunRefusal(d.cfg, d.reg, childWorkflow, parent.Invoker); refused {
 		// Through options, not Refuse: a child refused here is still a run
 		// of this tree, so its refusal carries the root's origin like every
 		// other run under it.
-		id, err := engine.RecordRefused(d.options(&parent), parent.Invoker, childRole, childWorkflow, reason)
+		opts := d.options(&parent)
+		opts.RunID = admitted
+		id, err := engine.RecordRefused(opts, parent.Invoker, childRole, childWorkflow, reason)
 		return rungateway.SpawnResult{ChildRunID: id, Status: "refused", Reason: reason}, err
 	}
 	wf, ok := d.reg.Workflow(childWorkflow)
@@ -256,6 +289,7 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 		// factory anyway so this path cannot run a child on the ROOT gateway
 		// (unreachable today; impossible rather than merely unreachable).
 		opts := d.options(&parent)
+		opts.RunID = admitted
 		opts.NewGateway = nil
 		return d.runChild(ctx, childRole, childWorkflow, input, parent, d.executor(), opts, false, "", nil, nil)
 	}
@@ -268,30 +302,34 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 		// the wire reason to reasonChildRefusedByPolicy. Null the factory so
 		// no child can run on the ROOT gateway.
 		opts := d.options(&parent)
+		opts.RunID = admitted
 		opts.NewGateway = nil
 		return d.runChild(ctx, childRole, childWorkflow, input, parent, d.executor(), opts, false, "", nil, nil)
 	}
 	if d.sup == nil {
 		logger.Warn("spawn refused", "reason", "no compartment supervisor configured")
-		return rungateway.SpawnResult{Status: "refused", Reason: reasonCompartmentUnavailable}, nil
+		return d.refuseUnprovisioned(&parent, admitted, childRole, childWorkflow, reasonCompartmentUnavailable)
 	}
-	childID := engine.NewRunID()
+	childID := admitted
+	if childID == "" {
+		childID = engine.NewRunID()
+	}
 	agents := distinctStepAgents(wf)
 	lease, err := d.sup.Provision(ctx, childID, agents, d.expectedArtifacts(agents))
 	if errors.Is(err, refspawn.ErrArtifactRefused) {
 		logger.Warn("spawn refused", "reason", "artifact binding refused", "child_run", childID)
-		return rungateway.SpawnResult{Status: "refused", Reason: reasonArtifactRefused}, nil
+		return d.refuseUnprovisioned(&parent, admitted, childRole, childWorkflow, reasonArtifactRefused)
 	}
 	if err != nil {
 		// The client already logged the failure by class; the ledger gets
 		// the fixed reason and nothing of the supervisor's text.
 		logger.Warn("spawn refused", "reason", "compartments not provisioned", "child_run", childID)
-		return rungateway.SpawnResult{Status: "refused", Reason: reasonCompartmentUnavailable}, nil
+		return d.refuseUnprovisioned(&parent, admitted, childRole, childWorkflow, reasonCompartmentUnavailable)
 	}
 	defer lease.Release()
 	if err := checkPlacement(mountedDir, lease); err != nil {
 		logger.Error("spawn refused", "reason", err.Error(), "child_run", childID) // our own fixed text, no path
-		return rungateway.SpawnResult{Status: "refused", Reason: reasonCompartmentUnavailable}, nil
+		return d.refuseUnprovisioned(&parent, admitted, childRole, childWorkflow, reasonCompartmentUnavailable)
 	}
 	// The trust anchor: whatever the supervisor said or omitted, a provenance
 	// agent runs only if its measured artifact is one it consented to.
@@ -299,8 +337,10 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 	// refusal counts against max_total_spawns.
 	if evidence, failed := d.admitArtifacts(agents, lease); len(failed) > 0 {
 		logger.Warn("spawn refused", "reason", "measured artifact not consented", "child_run", childID, "agents", failed)
-		return rungateway.SpawnResult{Status: "refused", Reason: reasonArtifactNotConsented, Provisioned: true, ChildArtifact: evidence,
-			ChildConfiner: lease.Tier, ChildConfinerOpts: lease.TierOpts}, nil
+		res, err := d.refuseUnprovisioned(&parent, admitted, childRole, childWorkflow, reasonArtifactNotConsented)
+		res.Provisioned, res.ChildArtifact = true, evidence
+		res.ChildConfiner, res.ChildConfinerOpts = lease.Tier, lease.TierOpts
+		return res, err
 	}
 	// The child runs until the parent step's context ends — or until the
 	// supervisor ends the set (a compartment died): a child with nothing to
@@ -320,6 +360,47 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 	opts.RunID = childID
 	opts.NewGateway = childGateway{deps: d, socketDir: lease.ChildDir, execURL: config.UnixScheme + lease.ExecSocket}.newGateway
 	return d.runChild(childCtx, childRole, childWorkflow, input, parent, exec, opts, true, lease.Tier, lease.TierOpts, childArtifacts(lease.Ran))
+}
+
+// admitChild asks the control plane to admit a child of parentRunID. It
+// returns the admitted run id, or the fixed reason the spawn must be refused
+// with: reasonControlPlaneUnreachable when the point's token or the answer
+// could not be had, reasonChildNotAdmitted for any other outcome. The cause
+// goes to the operator log only, never into the returned reason.
+func (d *runDeps) admitChild(ctx context.Context, logger *slog.Logger, parentRunID, role, workflow string) (string, string) {
+	tok, err := d.point(ctx)
+	if err != nil {
+		logger.Warn("child admission: point credential unavailable", "class", origin.Class(err))
+		return "", reasonControlPlaneUnreachable
+	}
+	adm, err := apiclient.New(d.controlPlane, "", nil).AdmitChild(ctx, apiclient.AdmitChildRequest{ParentRunID: parentRunID, Role: role, Workflow: workflow}, tok)
+	if err != nil {
+		// A cancelled spawn is not a control-plane failure; say which.
+		logger.Warn("child admission: no usable answer", "class", origin.Class(err), "cancelled", ctx.Err() != nil)
+		return "", reasonControlPlaneUnreachable
+	}
+	if adm.Outcome != apiclient.AdmitOutcomeAdmitted || adm.RunID == "" {
+		logger.Warn("child admission: not admitted", "outcome", adm.Outcome, "recorded_run", adm.RecordedRunID)
+		return "", reasonChildNotAdmitted
+	}
+	return adm.RunID, ""
+}
+
+// refuseUnprovisioned is a refused spawn that never ran a child. Locally the
+// parent's spawn event is its only record and no child id is returned. Under a
+// control plane the child was admitted, so its id is already known to the
+// control plane's ledger: the refusal is recorded as that run's own ledger and
+// the id is returned, which keeps the run tree whole.
+func (d *runDeps) refuseUnprovisioned(parent *engine.Binding, admitted, role, workflow, reason string) (rungateway.SpawnResult, error) {
+	res := rungateway.SpawnResult{Status: "refused", Reason: reason}
+	if admitted == "" {
+		return res, nil
+	}
+	opts := d.options(parent)
+	opts.RunID = admitted
+	id, err := engine.RecordRefused(opts, parent.Invoker, role, workflow, reason)
+	res.ChildRunID = id
+	return res, err
 }
 
 // consentedForms returns the artifact forms a provenance agent consented to

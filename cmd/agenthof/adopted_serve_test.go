@@ -168,6 +168,7 @@ func TestServeAnswers422WhenAdopted(t *testing.T) {
 func TestApplyViaServerPrintsTheAdoptedRefusal(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "tok")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	h := adoptedRoot(t)
 	hs := adoptedDoor(t, h.Ctl)
 	// The wire answer the client prints from: 422 rejected carrying the code.
@@ -195,6 +196,7 @@ func TestApplyViaServerPrintsTheAdoptedRefusal(t *testing.T) {
 func TestConfigPullLocalRefusesWhenAdopted(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	h := adoptedRoot(t)
 	dest := filepath.Join(t.TempDir(), "out")
 	var out bytes.Buffer

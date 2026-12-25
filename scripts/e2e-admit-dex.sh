@@ -25,6 +25,10 @@
 # here covers a user-operated point's invoker binding, revocation, or a point
 # token carrying an email — those run against an in-process issuer in the
 # hermetic Go journeys (cmd/agenthof/admit_integration_test.go).
+# dex cannot mint machine tokens (it has no client_credentials grant), so the
+# point's own token here is a password-grant token; the real client-credentials
+# acquisition `run --control-plane` performs is exercised against Keycloak by
+# scripts/e2e-admit-keycloak.sh (a by-judgment real-backend tier, not run in CI).
 # Requires docker, go (the pinned toolchain), curl, jq. Run from the repo root.
 set -euo pipefail
 

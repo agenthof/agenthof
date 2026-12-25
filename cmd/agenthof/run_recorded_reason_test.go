@@ -157,6 +157,7 @@ func TestRunRecordsAnUnreadableControlLedgerWithoutItsPath(t *testing.T) {
 func TestRunRecordsAVerifyKeyOutsideTheControlRootWithoutItsDirectory(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	ctl, root, _ := signedRoot(t)
 	keyDir := t.TempDir()
 	missing := filepath.Join(keyDir, "nowhere.pub")

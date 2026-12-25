@@ -943,16 +943,26 @@ func newBroker(subjectTokenType string) broker.Broker {
 	// while stripping only the Authorization header, so a redirecting token
 	// endpoint could carry the human's token to another host. Refuse to follow
 	// redirects: a 3xx then lands in the broker's fixed-vocabulary failure path.
-	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	httpClient := boundedHTTPClient()
 	return broker.Dispatch{
 		StaticEnv:         broker.StaticEnv{},
 		ClientCredentials: broker.NewClientCredentials(httpClient),
 		TokenExchange:     broker.NewTokenExchange(httpClient, subjectTokenType),
+	}
+}
+
+// credentialHTTPTimeout bounds one credential-endpoint exchange.
+var credentialHTTPTimeout = 30 * time.Second
+
+// boundedHTTPClient is the house client for a credential endpoint: a deadline
+// so a hung server cannot block forever, and no redirect following so a body
+// carrying a secret is never re-sent to another host.
+func boundedHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: credentialHTTPTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 
@@ -971,6 +981,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
 	token := fs.String("token", "", "raw OIDC token (ID token, or an access token minted for AGENTHOF_OIDC_AUDIENCE) to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
 	server := fs.String("server", "", "run over an agenthof serve API at this base URL (env AGENTHOF_SERVER); needs --token/AGENTHOF_TOKEN")
+	cpFlag := fs.String("control-plane", "", "have the control plane at this base URL (env AGENTHOF_CONTROL_PLANE) admit the run first, then execute it here under the admitted run id; needs --token/AGENTHOF_TOKEN, the point credential (AGENTHOF_POINT_ISSUER, AGENTHOF_POINT_TOKEN_URL, AGENTHOF_POINT_CLIENT_ID, AGENTHOF_POINT_CLIENT_SECRET, AGENTHOF_POINT_SCOPE), a pinned control-plane key and an adopted configuration; not with --server or --as")
 	cfgDir := fs.String("config", "./config", "configuration directory you apply from; run executes the INSTALLED configuration (see --control-log), not this directory")
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the installed configuration is read from installed/ beside it")
 	verifyKey := fs.String("verify-key", "", "path of the pinned operator public key (PKIX PEM, as config keygen prints and signing.pub holds); default verify.pub beside --control-log. When the file exists, the installed configuration must be signed by this key, over the install the control ledger records, at or above verify.floor beside --control-log, or the run is refused")
@@ -1003,7 +1014,12 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	logger := obs.New(stderr, level, format)
 	logger.Debug("run invoked", "role", role, "workflow", workflow)
 
-	if base := serverBase(*server); base != "" {
+	cpBase := controlPlaneBase(*cpFlag)
+	if cpBase != "" {
+		if code := runControlPlaneStartup(out, "run", cpBase, serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
+			return code
+		}
+	} else if base := serverBase(*server); base != "" {
 		tok := serverToken(*token)
 		if tok == "" {
 			_, _ = fmt.Fprintln(out, "run: --server needs --token or AGENTHOF_TOKEN")
@@ -1121,7 +1137,25 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 		sup = client
 	}
 	deps := newRunDeps(cfg, reg, b, logger, *logDir, *artifactDir, h, r.subjectToken, sup)
-	res, err := engine.Run(context.Background(), reg, role, workflow, *input, inv, deps.executor(), deps.options(nil))
+	opts := deps.options(nil)
+	if cpBase != "" {
+		// Admitted remotely first: the control plane mints the run id and
+		// records the admission against this install's hash; the engine then
+		// runs the workflow here under that id.
+		deps.controlPlane, deps.point = cpBase, pointBearer(boundedHTTPClient())
+		adm, err := admitRootViaControlPlane(context.Background(), cpBase, r.subjectToken, deps.point,
+			apiclient.AdmitRequest{Role: role, Workflow: workflow, ConfigHash: h})
+		if err != nil {
+			_, _ = fmt.Fprintf(out, "run: control plane: %v\n", err)
+			return 1
+		}
+		if adm.Outcome != apiclient.AdmitOutcomeAdmitted || adm.RunID == "" {
+			reportAdmission(out, "run", adm)
+			return 1
+		}
+		opts.RunID = adm.RunID
+	}
+	res, err := engine.Run(context.Background(), reg, role, workflow, *input, inv, deps.executor(), opts)
 	if err != nil && res.Status == "refused" {
 		_, _ = fmt.Fprintf(out, "run %s refused: %v\n", res.RunID, err)
 		return 1
@@ -1132,6 +1166,33 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(out, "run %s finished: %s\n", res.RunID, res.Status)
 	if res.Status != "succeeded" {
+		return 1
+	}
+	return 0
+}
+
+// runControlPlaneStartup is the pre-flight of run and ask under --control-plane: the
+// invocation must be sound (no --server, no --as, a token to verify) and the
+// host must hold a pinned key and an adopted install. 0 means go on; a
+// usage mistake is 2, a refusal of the host's state is 1. Nothing has been
+// recorded or sent when it refuses.
+func runControlPlaneStartup(out io.Writer, cmd, cpBase string, serverSet, asSet, tokenSet bool, controlLog, verifyKey string) int {
+	warnInsecureServer(cpBase, os.Stderr)
+	if serverSet || asSet {
+		err := controlPlaneStartupCheck(serverSet, asSet, true, true)
+		_, _ = fmt.Fprintf(out, "%s: %v\n", cmd, err)
+		return 2
+	}
+	if !tokenSet {
+		_, _ = fmt.Fprintf(out, "%s: --control-plane needs --token or AGENTHOF_TOKEN\n", cmd)
+		return 2
+	}
+	pinned, adopted, err := controlPlaneHostState(controlLog, verifyKey)
+	if err == nil {
+		err = controlPlaneStartupCheck(false, false, pinned, adopted)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "%s: %v\n", cmd, err)
 		return 1
 	}
 	return 0

@@ -220,6 +220,25 @@ func TestAdmitBadShapeIs400BeforeAuthPoint(t *testing.T) {
 	}
 }
 
+// An ask root names no role or workflow: the host applies its fixed ask pair,
+// so the request is valid without them and the host sees the fixed names.
+func TestAdmitAskRootNeedsNoRoleOrWorkflow(t *testing.T) {
+	f := newAdmitFixture(t, "aud-pt", nil)
+	f.admit.res = AdmitRootResult{OK: true, RunID: "run-1", ConfigHash: "feedface", PointName: "pt-a"}
+	resp, body := f.post(t, "Bearer ptok", apiclient.AdmitRequest{IsAsk: true, ConfigHash: admitHash})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
+	}
+	if r := f.admit.got; !r.IsAsk || r.Role != OrchestratorRole || r.Workflow != AskWorkflow {
+		t.Fatalf("AdmitRootRequest = %+v", r)
+	}
+	// A non-ask request is still held to the shape.
+	resp, _ = f.post(t, "Bearer ptok", apiclient.AdmitRequest{ConfigHash: admitHash})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty names without is_ask: status = %d", resp.StatusCode)
+	}
+}
+
 func TestAdmitRouteAbsentWithoutHost(t *testing.T) {
 	f := newAdmitFixture(t, "aud", func(c *Config) { c.Admit = nil })
 	resp, _ := f.post(t, "Bearer ptok", okReq())

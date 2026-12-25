@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -654,6 +655,17 @@ func (c *Client) AdmitChild(ctx context.Context, req AdmitChildRequest, pointTok
 	return decodeAdmit(resp)
 }
 
+// maxRunIDLen bounds an admitted run id, as the host bounds the ids it accepts.
+const maxRunIDLen = 128
+
+// canonicalRunID is the shape of every run id the host mints. An admitted id
+// becomes a ledger file name at the point, so nothing else may pass.
+var canonicalRunID = regexp.MustCompile(`^r-[0-9a-f]+$`)
+
+func validAdmittedRunID(id string) bool {
+	return len(id) <= maxRunIDLen && canonicalRunID.MatchString(id)
+}
+
 // decodeAdmit decodes an admission envelope, accepting only the outcomes that
 // fit the response status and failing closed on anything else.
 func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
@@ -686,7 +698,7 @@ func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
 		return AdmitResponse{}, fmt.Errorf("server: malformed admission answer (status %d): %w", resp.StatusCode, err)
 	}
 	if !slices.Contains(allowed, out.Outcome) ||
-		(out.Outcome == AdmitOutcomeAdmitted && (out.RunID == "" || out.ConfigHash == "")) {
+		(out.Outcome == AdmitOutcomeAdmitted && (!validAdmittedRunID(out.RunID) || out.ConfigHash == "")) {
 		return AdmitResponse{}, fmt.Errorf("server: admission answer %q does not fit status %d", out.Outcome, resp.StatusCode)
 	}
 	return out, nil

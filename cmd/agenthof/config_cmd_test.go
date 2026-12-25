@@ -89,6 +89,7 @@ func TestConfigUsage(t *testing.T) {
 func TestConfigPullServerUsageAndTransport(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	srv := fakePullAPI(t, http.StatusOK, snapshotJSON(t, pulledSample(t)))
 	var out bytes.Buffer
 	if code := cmdConfigPull([]string{"--server", srv.URL}, &out); code != 2 || !strings.Contains(out.String(), "config pull: --server needs --token or AGENTHOF_TOKEN") {
@@ -279,6 +280,7 @@ func TestConfigPullOutRefusals(t *testing.T) {
 func TestConfigPullLocal(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	ctl := filepath.Join(t.TempDir(), "control.jsonl")
 	var out bytes.Buffer
 	if code := cmdConfigPull([]string{"--control-log", ctl}, &out); code != 1 ||
@@ -380,6 +382,7 @@ func TestConfigPullServerPrintsSignedBy(t *testing.T) {
 func TestConfigPullLocalSigned(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	ctl, _, id := signedRoot(t)
 	hash := readPointer(t, ctl)
 	if err := os.Remove(config.SignaturePath(installedStore(ctl), hash)); err != nil {
