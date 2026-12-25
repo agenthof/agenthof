@@ -63,7 +63,35 @@ type AdmitHost interface {
 	// of its own admitted runs. The point's token is the only credential: the
 	// invoker is the one the parent run was admitted for, never the request's.
 	AdmitChild(req AdmitChildRequest) AdmitChildResult
+	// ResolvePoint maps an authenticated execution-point client and a run id to
+	// one of the client's own enrolled point names: the one that holds the
+	// run's witness when there is one, else the client's current name (or its
+	// most recent, if revoked) so a refusal is recorded against the right
+	// point. runID must already
+	// be validated by the caller: it becomes part of a path. Unlike admission,
+	// a revoked point resolves (revoked=true): its report for a run admitted
+	// before the revocation is accepted and marked. status says whether the
+	// answer stands; on anything but ResolveOK the other results are unset.
+	ResolvePoint(wl identity.Workload, runID string) (pointName string, revoked bool, status ResolveStatus)
 }
+
+// ResolveStatus is the outcome of resolving an execution point for a run.
+type ResolveStatus int
+
+const (
+	// ResolveOK: the point resolved to a name.
+	ResolveOK ResolveStatus = iota
+	// ResolveUnknown: an unenrolled caller. The request is refused with a
+	// fixed 401 and nothing is ledgered.
+	ResolveUnknown
+	// ResolveAdopted: the host's configuration is adopted, so its enrolled
+	// set is not authoritative. Answered like ResolveUnknown.
+	ResolveAdopted
+	// ResolveBusy: the control ledger is locked; the point can retry.
+	ResolveBusy
+	// ResolveUnreadable: the control ledger could not be read.
+	ResolveUnreadable
+)
 
 // AdmitRootRequest is one admission request, already authenticated: Invoker
 // is the verified human, Point the verified client identity of the execution
@@ -503,6 +531,10 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("POST /v1/admit/child", s.admitChild)
 		// A point run is readable by the invoker it was admitted for only.
 		s.mux.HandleFunc("GET /v1/points/runs/{id}", s.authed(s.getPointRun))
+		// The ingest doors are point-only like the child door: the point's own
+		// token is the whole credential, and a point reaches only its own runs.
+		s.mux.HandleFunc("POST /v1/points/runs/{id}/report", s.reportPointRun)
+		s.mux.HandleFunc("GET /v1/points/runs/{id}/cursor", s.pointRunCursor)
 	}
 }
 

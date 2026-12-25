@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
+	"github.com/agenthof/agenthof/internal/ledger"
 	"github.com/agenthof/agenthof/internal/obs"
 	"github.com/agenthof/agenthof/internal/points"
 	"github.com/agenthof/agenthof/internal/serve"
@@ -537,5 +540,188 @@ func TestAdmitRootAskRootGroupRefusalIsRecordedAsOrchestratorAsk(t *testing.T) {
 	evs := e.refusedEvents(t)
 	if evs[0].Binding.Role != serve.OrchestratorRole || evs[0].Binding.Workflow != serve.AskWorkflow {
 		t.Fatalf("recorded binding %+v", evs[0].Binding)
+	}
+}
+
+// witnessFor writes a witness for runID under the named point, as an
+// admission would have.
+func (e *admitEnv) witnessFor(t *testing.T, point, runID string) {
+	t.Helper()
+	b := engine.Binding{Invoker: identity.Invoker{Subject: userInvoker, Issuer: admitIssuer, Method: "oidc"}, Role: "worker", Workflow: "main", RunID: runID}
+	w, err := points.OpenWitness(filepath.Dir(e.ctl), point, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendAdmitted("sha256:"+strings.Repeat("a", 64), "org-operated", "sha256:"+strings.Repeat("a", 64), e.now.Add(time.Hour), e.now.Add(time.Minute), false); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+}
+
+func TestResolvePoint(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	const run = "r-0a1b2c"
+	e.witnessFor(t, "p-org", run)
+
+	name, revoked, status := e.h.ResolvePoint(org, run)
+	if status != serve.ResolveOK || revoked || name != "p-org" {
+		t.Fatalf("enrolled: got %q revoked=%v status=%v", name, revoked, status)
+	}
+
+	name, revoked, status = e.h.ResolvePoint(identity.Workload{Issuer: admitIssuer, Subject: "nobody"}, run)
+	if status != serve.ResolveUnknown || revoked || name != "" {
+		t.Fatalf("unknown: got %q status=%v", name, status)
+	}
+
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	name, revoked, status = e.h.ResolvePoint(org, run)
+	if status != serve.ResolveOK || !revoked || name != "p-org" {
+		t.Fatalf("revoked: got %q revoked=%v status=%v", name, revoked, status)
+	}
+}
+
+// After a rename (the old name revoked, the same client enrolled under a new
+// one) a run resolves to the name that holds its witness, whichever it is.
+func TestResolvePointFollowsTheRunsWitnessAcrossARename(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	const oldRun, newRun, strayRun = "r-0a0001", "r-0a0002", "r-0a0003"
+	e.witnessFor(t, "p-org", oldRun)
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "enroll", "--name", "p-new", "--issuer", admitIssuer, "--subject", "client-org", "--class", "org-operated"); code != 0 {
+		t.Fatalf("enroll: %s", stderr)
+	}
+	e.witnessFor(t, "p-new", newRun)
+
+	for _, c := range []struct {
+		run         string
+		name        string
+		wantRevoked bool
+	}{
+		{oldRun, "p-org", true},
+		{newRun, "p-new", false},
+		// No witness anywhere: the client's current name, so the refusal is
+		// recorded against the point that is enrolled now.
+		{strayRun, "p-new", false},
+	} {
+		name, revoked, status := e.h.ResolvePoint(org, c.run)
+		if status != serve.ResolveOK || name != c.name || revoked != c.wantRevoked {
+			t.Errorf("run %s: got %q revoked=%v status=%v, want %q revoked=%v", c.run, name, revoked, status, c.name, c.wantRevoked)
+		}
+	}
+}
+
+// A revoked name with no replacement still resolves for the run it admitted,
+// and for an unknown run falls back to the revoked name.
+func TestResolvePointRevokedNotReenrolled(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	e.witnessFor(t, "p-org", "r-0a0001")
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	for _, run := range []string{"r-0a0001", "r-0a0009"} {
+		name, revoked, status := e.h.ResolvePoint(org, run)
+		if status != serve.ResolveOK || name != "p-org" || !revoked {
+			t.Errorf("run %s: got %q revoked=%v status=%v", run, name, revoked, status)
+		}
+	}
+}
+
+// A name enrolled again for a DIFFERENT client is that client's: the first
+// client no longer resolves to it, so it cannot reach the run it was admitted.
+func TestResolvePointNameReownedByAnotherClientIsUnknown(t *testing.T) {
+	e := admitSetup(t)
+	const run = "r-0a0001"
+	e.witnessFor(t, "p-org", run)
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "enroll", "--name", "p-org", "--issuer", admitIssuer, "--subject", "client-other", "--class", "org-operated"); code != 0 {
+		t.Fatalf("enroll: %s", stderr)
+	}
+	name, revoked, status := e.h.ResolvePoint(identity.Workload{Issuer: admitIssuer, Subject: "client-org"}, run)
+	if status != serve.ResolveUnknown || name != "" || revoked {
+		t.Fatalf("got %q revoked=%v status=%v, want unknown", name, revoked, status)
+	}
+}
+
+func TestResolvePointFaultStatuses(t *testing.T) {
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	t.Run("busy", func(t *testing.T) {
+		e := admitSetup(t)
+		f, err := os.OpenFile(e.ctl, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		if err := ledger.LockExclusive(f); err != nil {
+			t.Fatal(err)
+		}
+		defer ledger.Unlock(f)
+		if _, _, status := e.h.ResolvePoint(org, "r-0a0001"); status != serve.ResolveBusy {
+			t.Fatalf("status %v, want busy", status)
+		}
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		e := admitSetup(t)
+		f, err := os.OpenFile(e.ctl, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`{"torn":`)
+		_ = f.Close()
+		if _, _, status := e.h.ResolvePoint(org, "r-0a0001"); status != serve.ResolveUnreadable {
+			t.Fatalf("status %v, want unreadable", status)
+		}
+	})
+}
+
+// A witness path that cannot be examined (not merely absent) is a fault, not a
+// miss: the run may be held under that name.
+func TestResolvePointWitnessStatFaultIsUnreadable(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	const run = "r-0a0001"
+	e.witnessFor(t, "p-org", run)
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "enroll", "--name", "p-new", "--issuer", admitIssuer, "--subject", "client-org", "--class", "org-operated"); code != 0 {
+		t.Fatalf("enroll: %s", stderr)
+	}
+	dir := filepath.Dir(points.WitnessPath(filepath.Dir(e.ctl), "p-org", run))
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.Stat(points.WitnessPath(filepath.Dir(e.ctl), "p-org", run)); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Skip("cannot make a witness path unreadable here (running as a privileged user?)")
+	}
+	if name, _, status := e.h.ResolvePoint(org, run); status != serve.ResolveUnreadable || name != "" {
+		t.Fatalf("got %q status=%v, want unreadable", name, status)
+	}
+}
+
+func TestResolvePointRefusesAPathShapedRunID(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	for _, run := range []string{"", ".", "..", "../x", "a/b"} {
+		if _, _, status := e.h.ResolvePoint(org, run); status != serve.ResolveUnknown {
+			t.Errorf("run %q: status %v, want unknown", run, status)
+		}
+	}
+}
+
+func TestResolvePointAdoptedLineageIsNotAuthoritative(t *testing.T) {
+	h := newAdmitHost(adoptedRoot(t).Ctl, filepath.Join(t.TempDir(), "runs"), time.Now())
+	name, _, status := h.ResolvePoint(identity.Workload{Issuer: admitIssuer, Subject: "client-org"}, "r-0a0001")
+	if status != serve.ResolveAdopted || name != "" {
+		t.Fatalf("adopted: got %q status=%v", name, status)
 	}
 }

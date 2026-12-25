@@ -118,3 +118,37 @@ func TestIsEnrolledPointClient(t *testing.T) {
 		}
 	}
 }
+
+func TestPointsForClient(t *testing.T) {
+	org := pt("p-org", "c1")
+	renamed := pt("p-new", "c1")
+	revokeOf := func(seq int, name string) ledger.Record {
+		return pointRec(t, seq, "point-revoke", "success", control.EnrollPoint{Name: name})
+	}
+	rows := []struct {
+		name string
+		recs []ledger.Record
+		sub  string
+		want []control.PointRef
+	}{
+		{"rename lists both, enrolled first", []ledger.Record{
+			pointRec(t, 1, "point-enroll", "success", org), revokeOf(2, "p-org"), pointRec(t, 3, "point-enroll", "success", renamed),
+		}, "c1", []control.PointRef{{Name: "p-new"}, {Name: "p-org", Revoked: true}}},
+		{"name re-owned by another client is absent", []ledger.Record{
+			pointRec(t, 1, "point-enroll", "success", org), revokeOf(2, "p-org"), pointRec(t, 3, "point-enroll", "success", pt("p-org", "c2")),
+		}, "c1", nil},
+		{"the other client holds it", []ledger.Record{
+			pointRec(t, 1, "point-enroll", "success", org), revokeOf(2, "p-org"), pointRec(t, 3, "point-enroll", "success", pt("p-org", "c2")),
+		}, "c2", []control.PointRef{{Name: "p-org"}}},
+		{"never enrolled", []ledger.Record{pointRec(t, 1, "point-enroll", "success", org)}, "c9", nil},
+		{"refused enroll ignored", []ledger.Record{pointRec(t, 1, "point-enroll", "refused", org)}, "c1", nil},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			got := control.PointsForClient(r.recs, org.Issuer, r.sub)
+			if !reflect.DeepEqual(got, r.want) {
+				t.Fatalf("got %+v, want %+v", got, r.want)
+			}
+		})
+	}
+}
