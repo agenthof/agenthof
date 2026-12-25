@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/artifact"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
@@ -174,6 +175,7 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	logDir := fs.String("log-dir", ".agenthof/runs", "run log directory")
 	artifactDir := fs.String("artifact-dir", ".agenthof/artifacts", "artifact store directory")
 	server := fs.String("server", "", "serve base URL; drive the ask on the server (env AGENTHOF_SERVER); needs --token or AGENTHOF_TOKEN")
+	cpFlag := fs.String("control-plane", "", "have the control plane at this base URL (env AGENTHOF_CONTROL_PLANE) admit the ask first, then orchestrate it here under the admitted run id; needs --token/AGENTHOF_TOKEN, a pinned control-plane key and an adopted configuration; not with --server or --as")
 	approve := map[string]bool{}
 	fs.Func("approve", "pre-consent to one pick, as role/workflow (repeatable, or a comma-separated list); a pick that needs confirmation and is not approved is asked about on a terminal, else refused", func(v string) error {
 		for _, k := range strings.Split(v, ",") {
@@ -223,7 +225,12 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	}
 	logger := obs.New(stderr, level, format)
 
-	if base := serverBase(*server); base != "" {
+	cpBase := controlPlaneBase(*cpFlag)
+	if cpBase != "" {
+		if code := runControlPlaneStartup(stderr, "ask", serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
+			return code
+		}
+	} else if base := serverBase(*server); base != "" {
 		tok := serverToken(*token)
 		if tok == "" {
 			_, _ = fmt.Fprintln(stderr, "ask: --server needs --token or AGENTHOF_TOKEN")
@@ -312,6 +319,24 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 		sup = client
 	}
 	deps := newRunDeps(cfg, reg, newBroker(subjectTokenTypeFromEnv(os.Getenv)), logger, *logDir, *artifactDir, h, r.subjectToken, sup)
+	// The orchestrator's own run id: minted here, or under --control-plane
+	// taken from the control plane, which admits the root first and records
+	// the admission against this install's hash.
+	runID := engine.NewRunID()
+	if cpBase != "" {
+		deps.controlPlane, deps.point = cpBase, pointBearer(nil)
+		adm, err := admitRootViaControlPlane(context.Background(), cpBase, r.subjectToken, deps.point,
+			apiclient.AdmitRequest{IsAsk: true, ConfigHash: h})
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ask: control plane: %v\n", err)
+			return 1
+		}
+		if adm.Outcome != apiclient.AdmitOutcomeAdmitted || adm.RunID == "" {
+			reportAdmission(stderr, "ask", adm)
+			return 1
+		}
+		runID = adm.RunID
+	}
 	store, err := artifact.NewStore(*artifactDir)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ask: %v\n", err)
@@ -332,7 +357,6 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 
 	// The orchestrator's own run: a ledger of its own, so every spawn it
 	// makes is recorded on a parent the way a spawning agent's are.
-	runID := engine.NewRunID()
 	bind := engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: runID}
 	log, err := engine.OpenLog(*logDir, runID)
 	if err != nil {

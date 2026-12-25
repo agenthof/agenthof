@@ -1006,7 +1006,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 
 	cpBase := controlPlaneBase(*cpFlag)
 	if cpBase != "" {
-		if code := runControlPlaneStartup(out, serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
+		if code := runControlPlaneStartup(out, "run", serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
 			return code
 		}
 	} else if base := serverBase(*server); base != "" {
@@ -1161,19 +1161,19 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	return 0
 }
 
-// runControlPlaneStartup is run's pre-flight under --control-plane: the
+// runControlPlaneStartup is the pre-flight of run and ask under --control-plane: the
 // invocation must be sound (no --server, no --as, a token to verify) and the
 // host must hold a pinned key and an adopted install. 0 means go on; a
 // usage mistake is 2, a refusal of the host's state is 1. Nothing has been
 // recorded or sent when it refuses.
-func runControlPlaneStartup(out io.Writer, serverSet, asSet, tokenSet bool, controlLog, verifyKey string) int {
+func runControlPlaneStartup(out io.Writer, cmd string, serverSet, asSet, tokenSet bool, controlLog, verifyKey string) int {
 	if serverSet || asSet {
 		err := controlPlaneStartupCheck(serverSet, asSet, true, true)
-		_, _ = fmt.Fprintf(out, "run: %v\n", err)
+		_, _ = fmt.Fprintf(out, "%s: %v\n", cmd, err)
 		return 2
 	}
 	if !tokenSet {
-		_, _ = fmt.Fprintln(out, "run: --control-plane needs --token or AGENTHOF_TOKEN")
+		_, _ = fmt.Fprintf(out, "%s: --control-plane needs --token or AGENTHOF_TOKEN\n", cmd)
 		return 2
 	}
 	pinned, adopted, err := controlPlaneHostState(controlLog, verifyKey)
@@ -1181,7 +1181,7 @@ func runControlPlaneStartup(out io.Writer, serverSet, asSet, tokenSet bool, cont
 		err = controlPlaneStartupCheck(false, false, pinned, adopted)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "run: %v\n", err)
+		_, _ = fmt.Fprintf(out, "%s: %v\n", cmd, err)
 		return 1
 	}
 	return 0

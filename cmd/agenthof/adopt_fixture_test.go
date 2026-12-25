@@ -29,8 +29,16 @@ type adoptedHost struct {
 // one successful bootstrap "adopted" record carrying the signed facts.
 func adoptedRoot(t *testing.T) adoptedHost {
 	t.Helper()
+	return adoptedRootFrom(t, pullSample(t))
+}
+
+// adoptedRootFrom is adoptedRoot for a caller-supplied configuration directory.
+func adoptedRootFrom(t *testing.T, root string) adoptedHost {
+	t.Helper()
 	t.Setenv("AGENTHOF_TOKEN", "")
-	cpCtl, root, _ := signedRoot(t)
+	cpCtl := filepath.Join(t.TempDir(), "control.jsonl")
+	keygenAt(t, cpCtl)
+	applyAs(t, root, cpCtl)
 	before := readPointer(t, cpCtl)
 	// A disable/enable pair rewrites the snapshot with different bytes, so it
 	// does not reproduce the installed hash; a second apply of the same
