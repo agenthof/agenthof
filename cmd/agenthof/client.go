@@ -114,7 +114,7 @@ func controlPlaneHostState(controlLog, verifyKey string) (pinned, adopted bool, 
 	switch {
 	case rerr == nil:
 	case errors.Is(rerr, fs.ErrNotExist):
-		return pinned, false, nil
+		return pinned, false, errors.New(msgNoConfigInstalled)
 	case errors.Is(rerr, ledger.ErrLockHeld):
 		return false, false, errors.New(msgLockBusy)
 	default:

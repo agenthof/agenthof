@@ -16,7 +16,7 @@ func TestClientAdmitChildSendsOnlyThePointTokenAndDecodesAdmitted(t *testing.T) 
 		seen = *r.Clone(r.Context())
 		_ = json.NewDecoder(r.Body).Decode(&got)
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"outcome":"admitted","run_id":"run-child","config_hash":"abc","point":"pt-a","depth":1}`))
+		_, _ = w.Write([]byte(`{"outcome":"admitted","run_id":"r-0c","config_hash":"abc","point":"pt-a","depth":1}`))
 	}))
 	t.Cleanup(srv.Close)
 	c := New(srv.URL, "inv-tok", nil)
@@ -34,7 +34,7 @@ func TestClientAdmitChildSendsOnlyThePointTokenAndDecodesAdmitted(t *testing.T) 
 	if got.ParentRunID != "run-p" || got.Role != "kid" || got.Workflow != "kid-wf" {
 		t.Fatalf("body = %+v", got)
 	}
-	if resp.Outcome != "admitted" || resp.RunID != "run-child" || resp.Depth != 1 {
+	if resp.Outcome != "admitted" || resp.RunID != "r-0c" || resp.Depth != 1 {
 		t.Fatalf("resp = %+v", resp)
 	}
 }

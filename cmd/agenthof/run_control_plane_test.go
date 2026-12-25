@@ -136,6 +136,43 @@ func TestRunControlPlaneWithServerIsAUsageError(t *testing.T) {
 	if code, _ := cpRun(t, h.Ctl, logs, tok, "--control-plane", cp.URL); code != 2 {
 		t.Fatalf("AGENTHOF_SERVER: exit %d", code)
 	}
+	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", cp.URL)
+	if code, _ := cpRun(t, h.Ctl, logs, tok, "--server", cp.URL); code != 2 {
+		t.Fatalf("AGENTHOF_CONTROL_PLANE with --server: exit %d", code)
+	}
+	if cp.count() != 0 {
+		t.Fatal("nothing may be sent")
+	}
+	noRunLogs(t, logs)
+}
+
+// Without the flag the run is purely local: nothing reaches a control plane
+// and the run id is minted here, not taken from one.
+func TestRunWithoutControlPlaneFlagStaysLocal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	tok := cpEnv(t)
+	h := adoptedRoot(t)
+	cp := newFakeControlPlane(t)
+	logs := t.TempDir()
+	code, out := cpRun(t, h.Ctl, logs, tok)
+	if code != 0 || !strings.Contains(out, "finished: succeeded") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if cp.count() != 0 {
+		t.Fatalf("a local run reached a control plane %d time(s)", cp.count())
+	}
+	if strings.Contains(out, cpAdmittedRunID) {
+		t.Fatalf("a control-plane id was used locally:\n%s", out)
+	}
+}
+
+func TestControlPlaneHostStateNoInstallIsNotReportedAsLocallyApplied(t *testing.T) {
+	ctl := filepath.Join(t.TempDir(), "control.jsonl")
+	_, _, err := controlPlaneHostState(ctl, "")
+	if err == nil || !strings.Contains(err.Error(), msgNoConfigInstalled) || strings.Contains(err.Error(), ctl) {
+		t.Fatalf("err = %v", err)
+	}
 }
 
 func TestRunControlPlaneRefusesAsAndNeedsAVerifiedToken(t *testing.T) {

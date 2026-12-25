@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -29,7 +30,7 @@ func TestClientAdmitSendsBothTokensAndDecodesAdmitted(t *testing.T) {
 		seen = *r.Clone(r.Context())
 		_ = json.NewDecoder(r.Body).Decode(&got)
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"outcome":"admitted","run_id":"run-1","config_hash":"abc","point":"pt-a"}`))
+		_, _ = w.Write([]byte(`{"outcome":"admitted","run_id":"r-01","config_hash":"abc","point":"pt-a"}`))
 	}))
 	t.Cleanup(srv.Close)
 	c := New(srv.URL, "inv-tok", nil)
@@ -45,7 +46,7 @@ func TestClientAdmitSendsBothTokensAndDecodesAdmitted(t *testing.T) {
 	if got.Role != "r" || got.Workflow != "w" || got.ConfigHash != "abc" {
 		t.Fatalf("body = %+v", got)
 	}
-	if resp.Outcome != "admitted" || resp.RunID != "run-1" || resp.Point != "pt-a" || resp.ConfigHash != "abc" {
+	if resp.Outcome != "admitted" || resp.RunID != "r-01" || resp.Point != "pt-a" || resp.ConfigHash != "abc" {
 		t.Fatalf("resp = %+v", resp)
 	}
 }
@@ -110,5 +111,34 @@ func TestClientAdmitPlainInvoker401IsErrUnauthorized(t *testing.T) {
 	c := admitStub(t, http.StatusUnauthorized, "unauthorized\n", nil)
 	if _, err := c.Admit(context.Background(), AdmitRequest{}, "pt"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// An admitted run id becomes a ledger file name at the point, so only the
+// canonical shape is accepted: a path, or an oversized id, is a malformed
+// answer, not an admission.
+func TestClientAdmitRejectsANonCanonicalRunID(t *testing.T) {
+	bad := map[string]string{
+		"traversal": "../../x",
+		"slash":     "r-ab/cd",
+		"no prefix": "ab12",
+		"uppercase": "r-AB12",
+		"too long":  "r-" + strings.Repeat("a", 127),
+	}
+	for name, id := range bad {
+		t.Run(name, func(t *testing.T) {
+			c := admitStub(t, http.StatusAccepted, `{"outcome":"admitted","run_id":"`+id+`","config_hash":"abc"}`, nil)
+			if resp, err := c.Admit(context.Background(), AdmitRequest{}, "pt"); err == nil {
+				t.Fatalf("accepted %q: %+v", id, resp)
+			}
+			cc := admitStub(t, http.StatusAccepted, `{"outcome":"admitted","run_id":"`+id+`","config_hash":"abc"}`, nil)
+			if resp, err := cc.AdmitChild(context.Background(), AdmitChildRequest{}, "pt"); err == nil {
+				t.Fatalf("child accepted %q: %+v", id, resp)
+			}
+		})
+	}
+	c := admitStub(t, http.StatusAccepted, `{"outcome":"admitted","run_id":"r-0123abcdef","config_hash":"abc"}`, nil)
+	if resp, err := c.Admit(context.Background(), AdmitRequest{}, "pt"); err != nil || resp.RunID != "r-0123abcdef" {
+		t.Fatalf("valid id: %+v %v", resp, err)
 	}
 }
