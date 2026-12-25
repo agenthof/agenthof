@@ -118,3 +118,35 @@ func TestIsEnrolledPointClient(t *testing.T) {
 		}
 	}
 }
+
+func TestLookupPointByClientAnyStatus(t *testing.T) {
+	p := pt("P", "c1")
+	revoke := func(seq int) ledger.Record {
+		return pointRec(t, seq, "point-revoke", "success", control.EnrollPoint{Name: "P"})
+	}
+	enroll := pointRec(t, 1, "point-enroll", "success", p)
+	rows := []struct {
+		name        string
+		recs        []ledger.Record
+		subject     string
+		wantOK      bool
+		wantRevoked bool
+	}{
+		{"enrolled", []ledger.Record{enroll}, "c1", true, false},
+		{"revoked", []ledger.Record{enroll, revoke(2)}, "c1", true, true},
+		{"re-enrolled after revoke", []ledger.Record{enroll, revoke(2), pointRec(t, 3, "point-enroll", "success", p)}, "c1", true, false},
+		{"never enrolled", []ledger.Record{enroll, revoke(2)}, "c2", false, false},
+		{"refused enroll not resolved", []ledger.Record{pointRec(t, 1, "point-enroll", "refused", p)}, "c1", false, false},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			got, revoked, ok := control.LookupPointByClientAnyStatus(r.recs, p.Issuer, r.subject)
+			if ok != r.wantOK || revoked != r.wantRevoked {
+				t.Fatalf("ok=%v revoked=%v, want ok=%v revoked=%v", ok, revoked, r.wantOK, r.wantRevoked)
+			}
+			if ok && got != p {
+				t.Fatalf("got %+v, want %+v", got, p)
+			}
+		})
+	}
+}

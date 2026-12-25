@@ -46,6 +46,53 @@ func LookupPointByClient(records []ledger.Record, issuer, subject string) (Enrol
 	return EnrollPoint{}, false
 }
 
+// LookupPointByClientAnyStatus returns the point whose client identity is
+// (issuer, subject) whether it is currently enrolled or has since been revoked,
+// and reports which. The folding matches EnrolledPoints, except that a revoked
+// point is kept with its flag set, and a later enroll of the same name clears
+// it. pt is the enrollment payload as of the last enroll. ok is false only when
+// no successful enroll ever named this client; were several points to match,
+// the earliest enrolled is returned.
+func LookupPointByClientAnyStatus(records []ledger.Record, issuer, subject string) (pt EnrollPoint, revoked, ok bool) {
+	type entry struct {
+		point   EnrollPoint
+		revoked bool
+	}
+	var set []entry
+	index := func(name string) int {
+		for i, e := range set {
+			if e.point.Name == name {
+				return i
+			}
+		}
+		return -1
+	}
+	for _, r := range records {
+		d, err := Decode(r.Raw)
+		if err != nil || d.Outcome != "success" || d.Point == nil {
+			continue
+		}
+		switch d.Action {
+		case "point-enroll":
+			if i := index(d.Point.Name); i >= 0 {
+				set[i] = entry{point: *d.Point}
+			} else {
+				set = append(set, entry{point: *d.Point})
+			}
+		case "point-revoke":
+			if i := index(d.Point.Name); i >= 0 {
+				set[i].revoked = true
+			}
+		}
+	}
+	for _, e := range set {
+		if e.point.Issuer == issuer && e.point.Subject == subject {
+			return e.point, e.revoked, true
+		}
+	}
+	return EnrollPoint{}, false, false
+}
+
 // IsEnrolledPointClient reports whether (issuer, subject) is the client
 // identity of any currently enrolled point. A revoked point is not enrolled.
 func IsEnrolledPointClient(records []ledger.Record, issuer, subject string) bool {
