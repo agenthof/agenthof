@@ -103,7 +103,7 @@ func TestOpenResumeRejectsSeqLineLikeGenesis(t *testing.T) {
 	v := r.link
 	if _, serr := v.Step(bad); serr == nil {
 		t.Fatal("expected link error")
-	} else if le, ok := serr.(*LinkError); !ok || le.Kind != LinkSeqMode { //nolint:errorlint // concrete type
+	} else if le := new(LinkError); !errors.As(serr, &le) || le.Kind != LinkSeqMode {
 		t.Fatalf("kind = %v, want LinkSeqMode", serr)
 	}
 	if r.Count() != 3 || r.Prev() != heads[3].Hash {
@@ -117,9 +117,9 @@ func TestOpenResumeMismatchFailsClosed(t *testing.T) {
 	p := filepath.Join(dir, "l.jsonl")
 	writeLines(t, p, lines)
 	wrongHash := Head{Hash: heads[3].Hash, Count: 4}
-	wrongCount := Head{Hash: heads[4].Hash, Count: 3}
+	// "zero" below: a zero head on a non-empty file means "resume empty", which must not append onto existing records.
 	zeroHashCount := Head{Count: 4}
-	for name, h := range map[string]Head{"hash": wrongHash, "count": wrongCount, "emptyhash": zeroHashCount, "zero": {}} {
+	for name, h := range map[string]Head{"hash": wrongHash, "emptyhash": zeroHashCount, "zero": {}} {
 		c, err := OpenResume(p, Unlocked, h)
 		if !errors.Is(err, ErrResumeMismatch) || c != nil {
 			t.Fatalf("%s: got (%v, %v), want ErrResumeMismatch", name, c, err)
@@ -194,4 +194,38 @@ func TestOpenResumeLockedContends(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = b.Close()
+}
+
+// A file whose true tail is past the trusted head (more records than head.Count)
+// is declined, not trusted by count.
+func TestOpenResumeDeclinesTailPastHead(t *testing.T) {
+	lines, heads := noSeqLines(5)
+	p := filepath.Join(t.TempDir(), "l.jsonl")
+	writeLines(t, p, lines)
+	c, err := OpenResume(p, Unlocked, heads[3])
+	if !errors.Is(err, ErrResumeMismatch) || c != nil {
+		t.Fatalf("got (%v, %v), want ErrResumeMismatch", c, err)
+	}
+}
+
+// A last record larger than the initial read chunk is still found.
+func TestOpenResumeLargeLastRecord(t *testing.T) {
+	lines, heads := noSeqLines(2)
+	pad := make([]byte, 20000)
+	for i := range pad {
+		pad[i] = 'x'
+	}
+	big := []byte(fmt.Sprintf(`{"prev":%q,"pad":%q}`, heads[2].Hash, pad))
+	sum := sha256.Sum256(big)
+	h := Head{Hash: hex.EncodeToString(sum[:]), Count: 3}
+	p := filepath.Join(t.TempDir(), "l.jsonl")
+	writeLines(t, p, append(lines, big))
+	c, err := OpenResume(p, Unlocked, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if c.Prev() != h.Hash || c.Count() != 3 {
+		t.Fatal("head not resumed")
+	}
 }
