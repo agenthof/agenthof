@@ -49,7 +49,7 @@ func (s *Server) getPointRun(w http.ResponseWriter, r *http.Request, inv identit
 	}
 
 	for attempt := 0; attempt < pointReadAttempts; attempt++ {
-		res, werr := points.VerifyReport(root, point, id)
+		res, wevs, werr := points.VerifyReportEvents(root, point, id)
 		if werr != nil {
 			s.logger.Error("point run read failed", "run", id, "stage", "verify")
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -60,10 +60,8 @@ func (s *Server) getPointRun(w http.ResponseWriter, r *http.Request, inv identit
 			continue
 		}
 		if res.Witnessed.Integrity != points.IntegrityBroken {
-			if wevs, _, rerr := points.ReadWitness(root, point, id); rerr == nil {
-				rep := completeness.CheckWitness(wevs)
-				res.SetWitnessVerdict(rep.Verdict, rep.Detail)
-			}
+			rep := completeness.CheckWitness(wevs)
+			res.SetWitnessVerdict(rep.Verdict, rep.Detail)
 		}
 		if res.Reported.Present && res.Reported.State != points.StateBroken {
 			rep := completeness.Check(res.Reported.Events)

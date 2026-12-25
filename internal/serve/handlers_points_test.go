@@ -136,6 +136,14 @@ func TestPointRunChildRefusalOnlyForParentsInvoker(t *testing.T) {
 	if resp.StatusCode != 200 || json.Unmarshal(body, &v) != nil || v.Witnessed.ChildRefusals != 1 {
 		t.Fatalf("owner: %d %s", resp.StatusCode, body)
 	}
+	// A different invoker, same server and same run, is refused.
+	q := newPointsFixture(t, fixedAuth{identity.Invoker{Subject: "sub-other", Issuer: "https://idp.test"}})
+	wq := q.admitRun(t, pointRunID, owner)
+	_, _ = wq.AppendChildRefused("auditor", "deep", points.ReasonChildAgentDisabled, "inst1", "ghost")
+	_ = wq.Close()
+	if resp, body := q.get(t, pointRunID); resp.StatusCode != http.StatusForbidden || strings.Contains(string(body), "child") {
+		t.Fatalf("non-parent: %d %s", resp.StatusCode, body)
+	}
 }
 
 func TestPointRunUnknownIs404(t *testing.T) {
@@ -182,6 +190,7 @@ func TestPointRunConcurrentAppendNeverBroken(t *testing.T) {
 		for i := 0; i < 150; i++ {
 			_, _ = w.AppendChildRefused("auditor", "deep", points.ReasonChildAgentDisabled, "inst1", "ghost")
 		}
+		_ = w.AppendClosed(0, "", "succeeded")
 	}()
 	for i := 0; i < 150; i++ {
 		resp, body := p.get(t, pointRunID)
@@ -193,6 +202,12 @@ func TestPointRunConcurrentAppendNeverBroken(t *testing.T) {
 			}
 			if v.Witnessed.Integrity == points.IntegrityBroken {
 				t.Fatalf("broken verdict on a live append: %s", body)
+			}
+			if v.Witnessed.Verdict == "" {
+				t.Fatalf("200 with an empty verdict: %s", body)
+			}
+			if v.Witnessed.Closed != (v.Witnessed.Verdict == "complete") {
+				t.Fatalf("verdict disagrees with counts: %s", body)
 			}
 		case 503:
 		default:
