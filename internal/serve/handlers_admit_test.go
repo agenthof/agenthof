@@ -28,12 +28,21 @@ type stubAdmit struct {
 	childCalls int
 	childGot   AdmitChildRequest
 	childRes   AdmitChildResult
+
+	resolveName    string
+	resolveRevoked bool
+	resolveOK      bool
+	resolveWhy     string
 }
 
 func (s *stubAdmit) AdmitChild(req AdmitChildRequest) AdmitChildResult {
 	s.childCalls++
 	s.childGot = req
 	return s.childRes
+}
+
+func (s *stubAdmit) ResolvePoint(identity.Workload) (string, bool, bool, string) {
+	return s.resolveName, s.resolveRevoked, s.resolveOK, s.resolveWhy
 }
 
 func (s *stubAdmit) AdmitRoot(req AdmitRootRequest) AdmitRootResult {

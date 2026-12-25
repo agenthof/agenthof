@@ -63,6 +63,13 @@ type AdmitHost interface {
 	// of its own admitted runs. The point's token is the only credential: the
 	// invoker is the one the parent run was admitted for, never the request's.
 	AdmitChild(req AdmitChildRequest) AdmitChildResult
+	// ResolvePoint maps an authenticated execution-point client to its
+	// enrolled point name. Unlike admission, a revoked point resolves
+	// (ok=true, revoked=true): its report for a run admitted before the
+	// revocation is accepted and marked. ok=false means an unknown or
+	// unenrolled caller, or an adopted host; the caller logs logReason and
+	// never ledgers it.
+	ResolvePoint(wl identity.Workload) (pointName string, revoked bool, ok bool, logReason string)
 }
 
 // AdmitRootRequest is one admission request, already authenticated: Invoker

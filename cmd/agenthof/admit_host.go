@@ -81,6 +81,30 @@ func classVerdict(pt control.EnrollPoint, inv identity.Invoker) classResult {
 	}
 }
 
+// ResolvePoint maps an authenticated execution-point client to its enrolled
+// point name and current revocation status. Unlike admission, a revoked point
+// still resolves: a run admitted before the revocation may report, and the
+// report is accepted and marked. It is a pure resolver: a busy or unreadable
+// control ledger, an adopted host, and an unenrolled caller all resolve to
+// ok=false with a reason for the caller's log, never the ledger.
+func (h *admitHost) ResolvePoint(wl identity.Workload) (pointName string, revoked bool, ok bool, logReason string) {
+	records, _, refusal := vouchInstalled(h.host.controlLog, "")
+	if refusal != nil && refusal.Kind != verifyNotOnRecord {
+		if refusal.Transient() {
+			return "", false, false, "control ledger busy"
+		}
+		return "", false, false, "control ledger unreadable: " + refusal.Error()
+	}
+	if control.InAdoptedLineage(records) {
+		return "", false, false, reasonAdmitAdopted
+	}
+	pt, revoked, found := control.LookupPointByClientAnyStatus(records, wl.Issuer, wl.Subject)
+	if !found {
+		return "", false, false, "caller is not an enrolled execution point"
+	}
+	return pt.Name, revoked, true, ""
+}
+
 // AdmitRoot decides one admission request, failing closed: every path that
 // cannot positively admit refuses. Refusals before the point is known to be
 // enrolled are logged by the caller and never ledgered; from the

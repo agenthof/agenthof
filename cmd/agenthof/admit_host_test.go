@@ -539,3 +539,34 @@ func TestAdmitRootAskRootGroupRefusalIsRecordedAsOrchestratorAsk(t *testing.T) {
 		t.Fatalf("recorded binding %+v", evs[0].Binding)
 	}
 }
+
+func TestResolvePoint(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+
+	name, revoked, ok, why := e.h.ResolvePoint(org)
+	if !ok || revoked || name != "p-org" {
+		t.Fatalf("enrolled: got %q revoked=%v ok=%v (%s)", name, revoked, ok, why)
+	}
+
+	name, revoked, ok, why = e.h.ResolvePoint(identity.Workload{Issuer: admitIssuer, Subject: "nobody"})
+	if ok || revoked || name != "" || why == "" {
+		t.Fatalf("unknown: got %q ok=%v reason=%q", name, ok, why)
+	}
+
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	name, revoked, ok, why = e.h.ResolvePoint(org)
+	if !ok || !revoked || name != "p-org" {
+		t.Fatalf("revoked: got %q revoked=%v ok=%v (%s)", name, revoked, ok, why)
+	}
+}
+
+func TestResolvePointAdoptedLineageIsNotAuthoritative(t *testing.T) {
+	h := newAdmitHost(adoptedRoot(t).Ctl, filepath.Join(t.TempDir(), "runs"), time.Now())
+	name, _, ok, why := h.ResolvePoint(identity.Workload{Issuer: admitIssuer, Subject: "client-org"})
+	if ok || name != "" || why == "" {
+		t.Fatalf("adopted: got %q ok=%v reason=%q", name, ok, why)
+	}
+}
