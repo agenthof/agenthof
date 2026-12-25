@@ -510,6 +510,10 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("POST /v1/admit/child", s.admitChild)
 		// A point run is readable by the invoker it was admitted for only.
 		s.mux.HandleFunc("GET /v1/points/runs/{id}", s.authed(s.getPointRun))
+		// The ingest doors are point-only like the child door: the point's own
+		// token is the whole credential, and a point reaches only its own runs.
+		s.mux.HandleFunc("POST /v1/points/runs/{id}/report", s.reportPointRun)
+		s.mux.HandleFunc("GET /v1/points/runs/{id}/cursor", s.pointRunCursor)
 	}
 }
 
