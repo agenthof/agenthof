@@ -157,6 +157,7 @@ func TestScript(t *testing.T) {
 			// others, or a developer's exported AGENTHOF_SERVER would send
 			// every script's `run` to a remote.
 			e.Setenv("AGENTHOF_SERVER", "")
+			e.Setenv("AGENTHOF_CONTROL_PLANE", "")
 			e.Setenv("AGENTHOF_OIDC_AUDIENCE", "")
 			e.Setenv("LITELLM_MASTER_KEY", "")
 			e.Setenv("OIDC_ISSUER", oidcSrv.URL)

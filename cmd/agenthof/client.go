@@ -35,14 +35,14 @@ func loopbackHost(host string) bool {
 // warnInsecureServer warns when the bearer would travel in cleartext — a
 // plain http:// base to a non-loopback host. The token is sent as a Bearer
 // header, so that is a credential-in-the-clear risk; loopback and https are
-// fine.
+// fine. It covers --server and --control-plane alike.
 func warnInsecureServer(base string, w io.Writer) {
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "http" {
 		return
 	}
 	if host := u.Hostname(); host != "" && !loopbackHost(host) {
-		_, _ = fmt.Fprintln(w, "warning: --server uses plain HTTP to a non-loopback host; your token is sent in cleartext — use https")
+		_, _ = fmt.Fprintln(w, "warning: --server/--control-plane uses plain HTTP to a non-loopback host; your token is sent in cleartext — use https")
 	}
 }
 

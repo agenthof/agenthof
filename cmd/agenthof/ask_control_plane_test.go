@@ -87,6 +87,7 @@ func TestAskControlPlaneWithServerIsAUsageError(t *testing.T) {
 		t.Fatalf("AGENTHOF_SERVER: exit %d", code)
 	}
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	t.Setenv("AGENTHOF_CONTROL_PLANE", cp.URL)
 	if code, _, _ := cpAsk(t, h.Ctl, logs, tok, "--server", cp.URL); code != 2 {
 		t.Fatalf("AGENTHOF_CONTROL_PLANE with --server: exit %d", code)
@@ -188,5 +189,31 @@ func TestAskWithoutControlPlaneFlagStaysLocal(t *testing.T) {
 	ents, _ := os.ReadDir(logs)
 	if len(ents) == 0 {
 		t.Fatal("the local ask wrote no ledger")
+	}
+}
+
+// An orchestrator with nothing to route to exits before the control plane is
+// asked: no admission is recorded, so no witness is left without a ledger.
+func TestAskControlPlaneEmptyMenuMakesNoAdmission(t *testing.T) {
+	t.Chdir(t.TempDir())
+	tok := cpEnv(t)
+	root := pullSample(t)
+	for name, body := range askDisableFiles {
+		if strings.HasPrefix(name, "roles/admin") {
+			continue
+		}
+		writeFileIn(t, root, name, body)
+	}
+	writeFileIn(t, root, "agents/orchestrator.yaml", "name: orchestrator\nmodel: fast\ninstruction: route\noutput: text\nendpoint: http://127.0.0.1:8080/\nmay_spawn:\n  - {role: router-chat, workflow: router-chat}\n")
+	writeFileIn(t, root, "roles/orchestrator.yaml", "name: orchestrator\nworkflows: [ask]\nallowed_groups: [\"*\"]\n")
+	h := adoptedRootFrom(t, root)
+	cp := newFakeControlPlane(t)
+	logs := t.TempDir()
+	code, _, stderr := cpAsk(t, h.Ctl, logs, tok, "--control-plane", cp.URL)
+	if code != 1 || !strings.Contains(stderr, "lists no workflow") {
+		t.Fatalf("ask exit %d, want 1 with the empty-menu message\n%s", code, stderr)
+	}
+	if cp.count() != 0 {
+		t.Fatalf("control plane admitted %d times before an exit that opens no ledger", cp.count())
 	}
 }

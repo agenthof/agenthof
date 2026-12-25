@@ -541,6 +541,7 @@ func readerOutputs(t *testing.T, ctl, logDir string) []string {
 func TestFloorPostureIsByteIdenticalToNoFile(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	rootA := writeSample(t)
 	rootB := t.TempDir()
 	if err := os.CopyFS(rootB, os.DirFS(rootA)); err != nil { // byte-identical configuration ⇒ identical hashes
@@ -573,6 +574,7 @@ func TestFloorPostureIsByteIdenticalToNoFile(t *testing.T) {
 func TestReadersIgnoreThePosture(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	root := writeSample(t)
 	ctl := filepath.Join(t.TempDir(), "control.jsonl")
 	logs := t.TempDir()

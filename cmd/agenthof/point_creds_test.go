@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -99,5 +102,42 @@ func TestPointBearerNeverReadsTheInvokerToken(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "an-invoker-jwt")
 	if tok, err := pointBearer(nil)(context.Background()); err == nil || strings.Contains(tok, "an-invoker-jwt") {
 		t.Fatalf("tok=%q err=%v: fell back to the invoker credential", tok, err)
+	}
+}
+
+// A token endpoint that accepts the connection and never answers fails the
+// mint within the bound instead of hanging the command.
+func TestPointBearerFailsClosedOnANonRespondingTokenEndpoint(t *testing.T) {
+	pointIssuer(t, 3600)
+	hang := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	t.Cleanup(func() { close(hang); srv.Close() })
+	t.Setenv("AGENTHOF_POINT_TOKEN_URL", srv.URL+"/token")
+	old := credentialHTTPTimeout
+	credentialHTTPTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { credentialHTTPTimeout = old })
+
+	start := time.Now()
+	tok, err := pointBearer(boundedHTTPClient())(context.Background())
+	if err == nil || tok != "" {
+		t.Fatalf("a non-responding endpoint minted %q, err %v", tok, err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("mint took %v, want it bounded", d)
+	}
+}
+
+// A plain-HTTP control plane at a non-loopback host warns on stderr.
+func TestControlPlaneStartupWarnsOnCleartextNonLoopback(t *testing.T) {
+	var buf bytes.Buffer
+	warnInsecureServer("http://cp.example.org", &buf)
+	if !strings.Contains(buf.String(), "control-plane") {
+		t.Fatalf("no warning: %q", buf.String())
+	}
+	buf.Reset()
+	warnInsecureServer("http://127.0.0.1:1", &buf)
+	warnInsecureServer("https://cp.example.org", &buf)
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected warning: %q", buf.String())
 	}
 }

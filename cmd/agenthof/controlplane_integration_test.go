@@ -235,6 +235,9 @@ func TestControlPlaneAskAdmitsAsAnAskRootThroughTheRealDoor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if len(evs) == 0 {
+			t.Fatalf("ledger %s is empty", id)
+		}
 		if evs[0].Binding.Role == orchestratorRole {
 			askID = id
 		}

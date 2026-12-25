@@ -943,16 +943,26 @@ func newBroker(subjectTokenType string) broker.Broker {
 	// while stripping only the Authorization header, so a redirecting token
 	// endpoint could carry the human's token to another host. Refuse to follow
 	// redirects: a 3xx then lands in the broker's fixed-vocabulary failure path.
-	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	httpClient := boundedHTTPClient()
 	return broker.Dispatch{
 		StaticEnv:         broker.StaticEnv{},
 		ClientCredentials: broker.NewClientCredentials(httpClient),
 		TokenExchange:     broker.NewTokenExchange(httpClient, subjectTokenType),
+	}
+}
+
+// credentialHTTPTimeout bounds one credential-endpoint exchange.
+var credentialHTTPTimeout = 30 * time.Second
+
+// boundedHTTPClient is the house client for a credential endpoint: a deadline
+// so a hung server cannot block forever, and no redirect following so a body
+// carrying a secret is never re-sent to another host.
+func boundedHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: credentialHTTPTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 
@@ -971,7 +981,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	groups := fs.String("groups", "", "comma-separated groups asserted for the --as identity; DEV ONLY — self-asserted, not verified, ignored when --token is given")
 	token := fs.String("token", "", "raw OIDC token (ID token, or an access token minted for AGENTHOF_OIDC_AUDIENCE) to authenticate the invoker (env AGENTHOF_TOKEN fallback); when set, identity comes from the token, not --as/--groups; it must carry a verified email")
 	server := fs.String("server", "", "run over an agenthof serve API at this base URL (env AGENTHOF_SERVER); needs --token/AGENTHOF_TOKEN")
-	cpFlag := fs.String("control-plane", "", "have the control plane at this base URL (env AGENTHOF_CONTROL_PLANE) admit the run first, then execute it here under the admitted run id; needs --token/AGENTHOF_TOKEN, a pinned control-plane key and an adopted configuration; not with --server or --as")
+	cpFlag := fs.String("control-plane", "", "have the control plane at this base URL (env AGENTHOF_CONTROL_PLANE) admit the run first, then execute it here under the admitted run id; needs --token/AGENTHOF_TOKEN, the point credential (AGENTHOF_POINT_ISSUER, AGENTHOF_POINT_TOKEN_URL, AGENTHOF_POINT_CLIENT_ID, AGENTHOF_POINT_CLIENT_SECRET, AGENTHOF_POINT_SCOPE), a pinned control-plane key and an adopted configuration; not with --server or --as")
 	cfgDir := fs.String("config", "./config", "configuration directory you apply from; run executes the INSTALLED configuration (see --control-log), not this directory")
 	controlLog := fs.String("control-log", ".agenthof/control.jsonl", "control-plane ledger path; the installed configuration is read from installed/ beside it")
 	verifyKey := fs.String("verify-key", "", "path of the pinned operator public key (PKIX PEM, as config keygen prints and signing.pub holds); default verify.pub beside --control-log. When the file exists, the installed configuration must be signed by this key, over the install the control ledger records, at or above verify.floor beside --control-log, or the run is refused")
@@ -1006,7 +1016,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 
 	cpBase := controlPlaneBase(*cpFlag)
 	if cpBase != "" {
-		if code := runControlPlaneStartup(out, "run", serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
+		if code := runControlPlaneStartup(out, "run", cpBase, serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
 			return code
 		}
 	} else if base := serverBase(*server); base != "" {
@@ -1132,7 +1142,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 		// Admitted remotely first: the control plane mints the run id and
 		// records the admission against this install's hash; the engine then
 		// runs the workflow here under that id.
-		deps.controlPlane, deps.point = cpBase, pointBearer(nil)
+		deps.controlPlane, deps.point = cpBase, pointBearer(boundedHTTPClient())
 		adm, err := admitRootViaControlPlane(context.Background(), cpBase, r.subjectToken, deps.point,
 			apiclient.AdmitRequest{Role: role, Workflow: workflow, ConfigHash: h})
 		if err != nil {
@@ -1166,7 +1176,8 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 // host must hold a pinned key and an adopted install. 0 means go on; a
 // usage mistake is 2, a refusal of the host's state is 1. Nothing has been
 // recorded or sent when it refuses.
-func runControlPlaneStartup(out io.Writer, cmd string, serverSet, asSet, tokenSet bool, controlLog, verifyKey string) int {
+func runControlPlaneStartup(out io.Writer, cmd, cpBase string, serverSet, asSet, tokenSet bool, controlLog, verifyKey string) int {
+	warnInsecureServer(cpBase, os.Stderr)
 	if serverSet || asSet {
 		err := controlPlaneStartupCheck(serverSet, asSet, true, true)
 		_, _ = fmt.Fprintf(out, "%s: %v\n", cmd, err)

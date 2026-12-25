@@ -20,6 +20,7 @@ import (
 func TestInvestigateAnchorKeyIsLocalOnly(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	ctl, _ := anchoredViaStub(t)
 	logs := t.TempDir()
 	const msg = "investigate: --anchor-key is local-only; the server pins anchor.pub beside its own ledger\n"
@@ -34,6 +35,7 @@ func TestInvestigateAnchorKeyIsLocalOnly(t *testing.T) {
 		t.Fatalf("AGENTHOF_SERVER: exit %d\n%s", code, out.String())
 	}
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	out.Reset()
 	if code := cmdInvestigate([]string{"--log-dir", logs, "--control-log", ctl, "--anchor-key", "/nope/missing.pub"}, &out); code != 0 || !strings.Contains(out.String(), "verdict=unverifiable cause=pinned log key /nope/missing.pub: ") {
 		t.Fatalf("missing key locally: exit %d\n%s", code, out.String())
@@ -100,6 +102,7 @@ func gateVerdict(t *testing.T, line string) (verdict, cause string) {
 func TestInvestigateAndVerifyControlAgreeOnAnchors(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	cases := []struct {
 		name   string
 		mutate func(t *testing.T, ctl string, stub *anchortest.Stub)

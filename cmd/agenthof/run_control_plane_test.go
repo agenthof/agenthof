@@ -168,6 +168,7 @@ func TestRunControlPlaneWithServerIsAUsageError(t *testing.T) {
 		t.Fatalf("AGENTHOF_SERVER: exit %d", code)
 	}
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	t.Setenv("AGENTHOF_CONTROL_PLANE", cp.URL)
 	if code, _ := cpRun(t, h.Ctl, logs, tok, "--server", cp.URL); code != 2 {
 		t.Fatalf("AGENTHOF_CONTROL_PLANE with --server: exit %d", code)

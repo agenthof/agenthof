@@ -762,6 +762,7 @@ func TestVerifyControlFloorPrintsNone(t *testing.T) {
 func TestInvestigateAndServeStayPostureBlind(t *testing.T) {
 	t.Setenv("AGENTHOF_TOKEN", "")
 	t.Setenv("AGENTHOF_SERVER", "")
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	ctl, f := wormSealedRoot(t)
 	f.Deny = map[string]bool{"ListObjectVersions": true, "GetObject": true, "GetObjectRetention": true, "GetObjectLockConfiguration": true}
 	before := len(f.Requests())

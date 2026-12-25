@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# e2e-admit-keycloak: prove an execution point running under a remote control
-# plane (`run --control-plane`) against a real Keycloak, by judgment (not CI).
-# The point acquires its own machine token through the REAL client_credentials
+# e2e-admit-keycloak: exercise an execution point running under a remote control
+# plane (`run --control-plane`) against a real Keycloak. This is a by-judgment
+# real-backend tier (not run in CI); when run, it performs the real
+# client_credentials acquisition. The realm recipe was validated against a live
+# Keycloak. The point acquires its own machine token through the REAL client_credentials
 # grant (dex cannot mint machine tokens, so e2e-admit-dex.sh keeps the
 # human-flow side and this script covers the machine side); the invoker is a
 # real user (password grant). ONE issuer (the imported "agenthof" realm) issues
 # both tokens, kept distinct by audience: "agenthof-invoker-aud" for the person
 # and "agenthof-point-aud" for the point. Keycloak also adds its default
-# "account" audience to each token, so the point guard is proven against a
+# "account" audience to each token, so the point guard is checked against a
 # token whose audience CONTAINS the point audience rather than equalling it.
 # Flows exercised: client_credentials (the point, confidential service-account
 # client, client_secret_basic), password (the invoker, public client),
@@ -27,7 +29,8 @@
 #       token as the point token, and the point token as the invoker bearer,
 #       are each refused 401.
 # Requires docker (or podman), go (the pinned toolchain), curl, jq, python3,
-# and the realm in deploy/keycloak-realm.json. Run from the repo root.
+# and the keycloak service in deploy/docker-compose.yml (image pinned once
+# there; the realm is deploy/keycloak-realm.json). Run from the repo root.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -53,11 +56,13 @@ if [ "$(go env GOVERSION)" != "$WANT_GO" ]; then
 	exit 0
 fi
 
-IMAGE="quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165"
-KC_PORT="${KC_PORT:-18080}"
+COMPOSE=(-f deploy/docker-compose.yml)
+# The compose file interpolates LITELLM_MASTER_KEY even when only keycloak is
+# targeted; the port is the one the service publishes.
+export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-unused-in-keycloak-e2e}"
+KC_PORT=18080
 ISS="http://localhost:$KC_PORT/realms/agenthof"
 TOKEN_URL="$ISS/protocol/openid-connect/token"
-CN="$ME-$$"
 INVOKER_AUD=agenthof-invoker-aud
 POINT_AUD=agenthof-point-aud
 POINT_SECRET=point-test-secret
@@ -69,7 +74,8 @@ cleanup() {
 		kill "$p" >/dev/null 2>&1 || true
 		wait "$p" >/dev/null 2>&1 || true
 	done
-	"$RT" rm -f "$CN" >/dev/null 2>&1 || true
+	# Only keycloak is stopped; any other running service is left untouched.
+	"$RT" compose "${COMPOSE[@]}" rm -sf keycloak >/dev/null 2>&1 || true
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -86,15 +92,13 @@ CP="$WORK/cp"
 EDGE="$WORK/edge"
 mkdir -p "$CP" "$EDGE"
 
-# --- Keycloak: dev mode, the realm imported at start. KC_HOSTNAME carries the
-# published port so the discovery issuer equals the URL the engine fetches.
-"$RT" run -d --name "$CN" -p "127.0.0.1:$KC_PORT:8080" \
-	-e KC_HOSTNAME="http://localhost:$KC_PORT" -e KC_HTTP_ENABLED=true \
-	-v "$ROOT/deploy/keycloak-realm.json:/opt/keycloak/data/import/agenthof-realm.json:ro" \
-	"$IMAGE" start-dev --import-realm >/dev/null 2>"$WORK/rt.err" || { cat "$WORK/rt.err" >&2; fail "keycloak did not start"; }
+# --- Keycloak: the compose service (dev mode, the realm imported at start;
+# KC_HOSTNAME carries the published port so the discovery issuer equals the
+# URL the engine fetches).
+"$RT" compose "${COMPOSE[@]}" up -d keycloak >/dev/null 2>"$WORK/rt.err" || { cat "$WORK/rt.err" >&2; fail "keycloak did not start"; }
 for i in $(seq 1 120); do
 	[ "$(curl -s -o /dev/null -w '%{http_code}' "$ISS/.well-known/openid-configuration" 2>/dev/null || true)" = 200 ] && break
-	[ "$i" = 120 ] && { "$RT" logs --tail 20 "$CN" >&2 || true; fail "keycloak never became ready"; }
+	[ "$i" = 120 ] && { "$RT" compose "${COMPOSE[@]}" logs --tail 20 keycloak >&2 || true; fail "keycloak never became ready"; }
 	sleep 1
 done
 [ "$(curl -fsS "$ISS/.well-known/openid-configuration" | jq -r '.issuer')" = "$ISS" ] || fail "the discovery issuer is not $ISS"
