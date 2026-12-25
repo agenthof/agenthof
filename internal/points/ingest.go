@@ -1,0 +1,340 @@
+package points
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"time"
+
+	"github.com/agenthof/agenthof/internal/engine"
+	"github.com/agenthof/agenthof/internal/ledger"
+)
+
+// IngestResult is the outcome of one ingest request. Every decision is a
+// result; only an infrastructure failure is an error.
+type IngestResult struct {
+	// Receipt is the report_received record just written (zero when none).
+	Receipt Receipt
+	// Accepted counts lines newly appended; AlreadyHeld counts lines that
+	// were byte-identical to lines already held.
+	Accepted    int
+	AlreadyHeld int
+	// Refused is true when a line ended the batch; Reason is a fixed text
+	// naming the rule, never the point's own words.
+	Refused bool
+	Reason  string
+	// Closed is true when this request wrote run_closed.
+	Closed bool
+	// NoWitness is true when the run has no witness ledger under this point;
+	// a per-point refusal was recorded and nothing else was written.
+	NoWitness bool
+}
+
+// Ingest takes raw lines of one admitted run's reported ledger, starting at
+// the 1-based fromIndex, verifies each against the control plane's witnessed
+// admission, appends the exact bytes it accepts to the reported ledger, and
+// chains a report_received receipt on the witness ledger. The batch is
+// all-or-nothing per line: the valid prefix is kept and receipted, the first
+// bad line is refused and recorded, and nothing after it is read.
+//
+// A line at an already-held index must be byte-identical (counted, not
+// written) or it is a fork and is refused with the held bytes untouched. A
+// resend that adds nothing to what is already receipted writes no receipt.
+//
+// The witness ledger's exclusive lock is held for the whole call, which
+// serialises concurrent requests for one run; contention surfaces as
+// ledger.ErrLockHeld in the returned error.
+func Ingest(root, point string, revoked bool, runID string, fromIndex int, lines [][]byte, now time.Time) (IngestResult, error) {
+	var res IngestResult
+	if fromIndex < 1 {
+		return res, fmt.Errorf("points: ingest from index %d: must be at least 1", fromIndex)
+	}
+	w, err := OpenWitnessExisting(root, point, runID)
+	if err != nil {
+		if errors.Is(err, ErrWitnessMissing) {
+			res.NoWitness = true
+			return res, AppendPointRefusal(root, point, ReasonPointRefused, now)
+		}
+		return res, err
+	}
+	defer func() { _ = w.Close() }()
+
+	// The witness lock is held, so no writer can interpose between this read
+	// and the appends below.
+	wevs, _, err := ReadWitness(root, point, runID)
+	if err != nil {
+		return res, fmt.Errorf("reading witness ledger: %w", err)
+	}
+	adm := wevs[0]
+	var last Receipt
+	closed := false
+	for _, e := range wevs[1:] {
+		switch e.Kind {
+		case KindReportReceived:
+			if e.ThroughIndex >= last.ThroughIndex {
+				last = Receipt{ThroughIndex: e.ThroughIndex, HeadAfter: e.HeadAfter}
+			}
+		case KindRunClosed:
+			closed = true
+		}
+	}
+
+	path := ReportedPath(root, point, runID)
+	heldCount, err := countLines(path)
+	if err != nil {
+		return res, err
+	}
+	if heldCount < last.ThroughIndex {
+		return res, fmt.Errorf("reported ledger holds %d lines but the witness recorded receiving %d", heldCount, last.ThroughIndex)
+	}
+
+	st, err := openReported(path, last, heldCount, fromIndex)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = st.chain.Close() }()
+	held := len(st.recs)
+
+	prior := st.prior
+	// covered is the highest index this request vouches for (held-identical or
+	// newly appended), with the chain head at it.
+	covered, coveredHead := 0, ""
+	terminal, termStatus := false, ""
+	mark := func(idx int, raw []byte, e engine.Event) {
+		sum := sha256.Sum256(raw)
+		covered, coveredHead = idx, hex.EncodeToString(sum[:])
+		terminal = e.Type == "workflow_finished" || (idx == 1 && e.Type == "run_refused")
+		termStatus = e.Status
+		if termStatus == "" {
+			termStatus = e.Type
+		}
+	}
+	refuse := func(reason string) {
+		res.Refused, res.Reason = true, reason
+	}
+
+	if fromIndex > heldCount+1 {
+		refuse(ReasonReportChain) // a gap: the lines between are not held
+	}
+	for i := 0; i < len(lines) && !res.Refused; i++ {
+		idx := fromIndex + i
+		line := lines[i]
+		if idx <= held {
+			if !bytes.Equal(line, st.recs[idx-1].Raw) {
+				refuse(ReasonReportChain) // a fork at a held index
+				break
+			}
+			res.AlreadyHeld++
+			mark(idx, line, st.events[idx-1])
+			continue
+		}
+		e, why := judgeIncoming(adm, prior, line, st.chain.Prev())
+		if why != "" {
+			refuse(why)
+			break
+		}
+		if err := st.chain.Append(line); err != nil {
+			var pe *fs.PathError
+			if errors.As(err, &pe) {
+				return res, fmt.Errorf("appending to reported ledger: %w", err)
+			}
+			refuse(ReasonReportChain)
+			break
+		}
+		res.Accepted++
+		prior = append(prior, e)
+		mark(idx, line, e)
+	}
+
+	if covered > last.ThroughIndex {
+		late := now.After(adm.ExpiresAt)
+		if err := w.AppendReportReceived(covered, coveredHead, now, late, revoked); err != nil {
+			return res, fmt.Errorf("recording receipt: %w", err)
+		}
+		res.Receipt = Receipt{ThroughIndex: covered, HeadAfter: coveredHead, Late: late, AfterRevocation: revoked}
+	}
+	if res.Refused {
+		if err := w.AppendReportRefused(res.Reason); err != nil {
+			return res, fmt.Errorf("recording refusal: %w", err)
+		}
+	}
+	if terminal && !closed {
+		if err := w.AppendClosed(covered, coveredHead, termStatus); err != nil {
+			return res, fmt.Errorf("recording close: %w", err)
+		}
+		res.Closed = true
+	}
+	return res, nil
+}
+
+// reportedState is the reported ledger opened for append, with what the
+// request needs to judge against it.
+type reportedState struct {
+	chain *ledger.Chain
+	// recs and events hold the held lines when the ledger was read from
+	// genesis (nil on a forward resume, which reads none of them).
+	recs   []ledger.Record
+	events []engine.Event
+	// prior is the accepted events so far: every held event, or on a forward
+	// resume just the last one, which is all the rules look at.
+	prior []engine.Event
+}
+
+// openReported opens the reported ledger for append. A pure forward append
+// after a receipt resumes at the receipted head without re-reading the prefix;
+// anything else (no receipt, an overlap with held lines, or a held tail no
+// receipt covers) is read and verified from genesis, which also yields the
+// held bytes to compare against.
+func openReported(path string, last Receipt, heldCount, fromIndex int) (*reportedState, error) {
+	if last.ThroughIndex > 0 && heldCount == last.ThroughIndex && fromIndex == heldCount+1 {
+		c, err := ledger.OpenResume(path, ledger.Locked, ledger.Head{Hash: last.HeadAfter, Count: last.ThroughIndex})
+		if err == nil {
+			raw, lerr := lastLine(path)
+			if lerr == nil {
+				var e engine.Event
+				if lerr = json.Unmarshal(raw, &e); lerr == nil {
+					return &reportedState{chain: c, prior: []engine.Event{e}}, nil
+				}
+			}
+			_ = c.Close()
+			return nil, fmt.Errorf("reading reported ledger tail: %w", lerr)
+		}
+		if !errors.Is(err, ledger.ErrResumeMismatch) {
+			return nil, err
+		}
+	}
+	c, err := ledger.Open(path, ledger.Locked)
+	if err != nil {
+		return nil, fmt.Errorf("opening reported ledger: %w", err)
+	}
+	recs, _, err := ledger.ReadVerify(path, ledger.Unlocked)
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("reading reported ledger: %w", err)
+	}
+	events := make([]engine.Event, len(recs))
+	for i, r := range recs {
+		if err := json.Unmarshal(r.Raw, &events[i]); err != nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("reported ledger line %d is not an event: %w", i+1, err)
+		}
+	}
+	return &reportedState{chain: c, recs: recs, events: events, prior: append([]engine.Event(nil), events...)}, nil
+}
+
+// judgeIncoming applies the line-level rules to one new line: size, strict
+// parse, shape, the admission rules, and the chain link to head. It returns
+// the decoded event, or a fixed reason when the line is refused.
+func judgeIncoming(adm WitnessEvent, prior []engine.Event, line []byte, head string) (engine.Event, string) {
+	var e engine.Event
+	if len(line) > maxLedgerLineBytes {
+		return e, ReasonReportMalformed
+	}
+	if err := StrictParseReportedLine(line); err != nil {
+		return e, ReasonReportMalformed
+	}
+	if err := json.Unmarshal(line, &e); err != nil {
+		return e, ReasonReportMalformed
+	}
+	if why := judgeLine(adm, prior, e); why != "" {
+		return e, why
+	}
+	var link struct {
+		Prev *string         `json:"prev"`
+		Seq  json.RawMessage `json:"seq"`
+	}
+	if err := json.Unmarshal(line, &link); err != nil || link.Prev == nil || *link.Prev != head || link.Seq != nil {
+		return e, ReasonReportChain
+	}
+	return e, ""
+}
+
+// Cursor is where a point resuming a stream should continue: the reported
+// ledger's held line count and chain head ("0", "" when nothing is held),
+// derived from the held bytes. A torn tail is not counted.
+func Cursor(root, point, runID string) (held int, head string, err error) {
+	if err := checkName(point); err != nil {
+		return 0, "", err
+	}
+	if err := checkName(runID); err != nil {
+		return 0, "", err
+	}
+	recs, h, verr := ledger.ReadVerify(ReportedPath(root, point, runID), ledger.Unlocked)
+	if verr != nil {
+		var te *ledger.TornError
+		switch {
+		case errors.Is(verr, fs.ErrNotExist):
+			return 0, "", nil
+		case errors.As(verr, &te):
+			return len(recs), h.Hash, nil
+		}
+		return 0, "", fmt.Errorf("reading reported ledger: %w", verr)
+	}
+	return len(recs), h.Hash, nil
+}
+
+// countLines counts the newline-terminated lines in path (0 when absent).
+func countLines(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, 64<<10)
+	n := 0
+	for {
+		k, err := f.Read(buf)
+		n += bytes.Count(buf[:k], []byte{'\n'})
+		if errors.Is(err, io.EOF) {
+			return n, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+// lastLine returns the final newline-terminated line of path, reading
+// backward so the cost is the last record's size, not the file's.
+func lastLine(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := st.Size()
+	if size == 0 {
+		return nil, errors.New("reported ledger is empty")
+	}
+	end := size - 1 // exclude the final newline
+	start := end
+	var tail []byte
+	for chunk := int64(4096); ; chunk *= 2 {
+		n := min(chunk, start)
+		start -= n
+		buf := make([]byte, n, n+int64(len(tail)))
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return nil, err
+		}
+		tail = append(buf, tail...)
+		if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
+			return tail[i+1:], nil
+		}
+		if start == 0 {
+			return tail, nil
+		}
+	}
+}
