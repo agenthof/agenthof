@@ -1485,7 +1485,14 @@ func cmdAudit(args []string, out io.Writer) int {
 			_, _ = fmt.Fprintln(out, "audit: --anchor-key is local-only; the server pins anchor.pub beside its own ledger")
 			return 2
 		}
-		return auditViaServer(base, serverToken(*token), runID, out)
+		tok := serverToken(*token)
+		// A point run is read through the admitted-invoker gate; an id the
+		// server does not know as one is a plain run, audited as before.
+		warnInsecureServer(base, os.Stderr)
+		if outcome, code := auditPointRun(base, tok, runID, out); outcome != pointRunNotPoint {
+			return code
+		}
+		return auditViaServer(base, tok, runID, out)
 	}
 	events, head, err := engine.ReadLog(*logDir, runID)
 	if err != nil {
