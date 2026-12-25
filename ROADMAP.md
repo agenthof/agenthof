@@ -358,6 +358,21 @@ The governed core is real and runnable today:
   is done at the control plane and the host adopts again); the pin is the host
   operator's own guardrail and proves nothing to the control plane; the evidence
   is tamper-evident, and no more than that.
+- **Running under a remote control plane** — with `agenthof run --control-plane
+  <url>` (and `ask --control-plane`), an execution point no longer self-authorizes
+  its runs: before anything executes it asks the control plane to admit the run,
+  and it admits every spawned child the same way, first-hand. The run then executes
+  locally under the run ids the control plane minted, so the control plane keeps
+  its own hash-chained record of every run and child it admitted — including ones
+  executing on another host. The point authenticates with its own machine
+  credential (OAuth2 client credentials, configured through the `AGENTHOF_POINT_*`
+  environment), separate from the invoker's token; the flag requires a verified
+  invoker, refuses a self-asserted `--as` identity, is mutually exclusive with
+  `--server`, and refuses to start on a host with no pinned key or a locally-applied
+  (non-adopted) configuration. A refused or unreachable control plane fails closed —
+  nothing runs. Honest limit: the admitted run's own ledger is not yet streamed back
+  to the control plane (next), so today the control plane holds what it admitted and
+  the point holds what it ran.
 - **External anchoring of the control-ledger head** — `agenthof audit anchor`
   pins the current head into a transparency log the operator names
   (`anchor: tlog` in `integrity.yaml`, signed with an ephemeral per-anchor key),
@@ -437,6 +452,11 @@ The governed core is real and runnable today:
   the command line today; the same two operations over the API, under the same
   default-deny `control:` authorization, and a structured record of what a
   prune removed, are still to come.
+- **Streaming an admitted run back** — an execution point reports its run ledgers
+  to the control plane that admitted them, so the central record carries not just
+  what was admitted but what actually ran — verified against the admission, closed
+  when the run ends, and read back under the same authorization as the rest of the
+  API.
 - **More of adopting** — a host that has adopted configuration serving it onward
   to others, admitting a run under an older adopted snapshot by its hash, and a
   maximum age for what a host will adopt. Today an adopted host does not
