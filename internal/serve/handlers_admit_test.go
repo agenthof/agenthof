@@ -29,10 +29,13 @@ type stubAdmit struct {
 	childGot   AdmitChildRequest
 	childRes   AdmitChildResult
 
+	// ResolvePoint answers from these fields; resolveCalls counts calls and
+	// resolveRun records the run id it was given.
 	resolveName    string
 	resolveRevoked bool
-	resolveOK      bool
-	resolveWhy     string
+	resolveStatus  ResolveStatus
+	resolveCalls   int
+	resolveRun     string
 }
 
 func (s *stubAdmit) AdmitChild(req AdmitChildRequest) AdmitChildResult {
@@ -41,8 +44,10 @@ func (s *stubAdmit) AdmitChild(req AdmitChildRequest) AdmitChildResult {
 	return s.childRes
 }
 
-func (s *stubAdmit) ResolvePoint(identity.Workload) (string, bool, bool, string) {
-	return s.resolveName, s.resolveRevoked, s.resolveOK, s.resolveWhy
+func (s *stubAdmit) ResolvePoint(_ identity.Workload, runID string) (string, bool, ResolveStatus) {
+	s.resolveCalls++
+	s.resolveRun = runID
+	return s.resolveName, s.resolveRevoked, s.resolveStatus
 }
 
 func (s *stubAdmit) AdmitRoot(req AdmitRootRequest) AdmitRootResult {

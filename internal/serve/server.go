@@ -63,14 +63,29 @@ type AdmitHost interface {
 	// of its own admitted runs. The point's token is the only credential: the
 	// invoker is the one the parent run was admitted for, never the request's.
 	AdmitChild(req AdmitChildRequest) AdmitChildResult
-	// ResolvePoint maps an authenticated execution-point client to its
-	// enrolled point name. Unlike admission, a revoked point resolves
-	// (ok=true, revoked=true): its report for a run admitted before the
-	// revocation is accepted and marked. ok=false means an unknown or
-	// unenrolled caller, or an adopted host; the caller logs logReason and
-	// never ledgers it.
-	ResolvePoint(wl identity.Workload) (pointName string, revoked bool, ok bool, logReason string)
+	// ResolvePoint maps an authenticated execution-point client and a run id to
+	// the enrolled point name that holds the run's witness. runID must already
+	// be validated by the caller: it becomes part of a path. Unlike admission,
+	// a revoked point resolves (revoked=true): its report for a run admitted
+	// before the revocation is accepted and marked. status says whether the
+	// answer stands; on anything but ResolveOK the other results are unset.
+	ResolvePoint(wl identity.Workload, runID string) (pointName string, revoked bool, status ResolveStatus)
 }
+
+// ResolveStatus is the outcome of resolving an execution point for a run.
+type ResolveStatus int
+
+const (
+	// ResolveOK: the point resolved to a name.
+	ResolveOK ResolveStatus = iota
+	// ResolveUnknown: an unenrolled caller, or an adopted host. The request
+	// is refused with a fixed 401 and nothing is ledgered.
+	ResolveUnknown
+	// ResolveBusy: the control ledger is locked; the point can retry.
+	ResolveBusy
+	// ResolveUnreadable: the control ledger could not be read.
+	ResolveUnreadable
+)
 
 // AdmitRootRequest is one admission request, already authenticated: Invoker
 // is the verified human, Point the verified client identity of the execution

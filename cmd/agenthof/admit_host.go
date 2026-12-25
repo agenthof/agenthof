@@ -81,28 +81,48 @@ func classVerdict(pt control.EnrollPoint, inv identity.Invoker) classResult {
 	}
 }
 
-// ResolvePoint maps an authenticated execution-point client to its enrolled
-// point name and current revocation status. Unlike admission, a revoked point
-// still resolves: a run admitted before the revocation may report, and the
-// report is accepted and marked. It is a pure resolver: a busy or unreadable
-// control ledger, an adopted host, and an unenrolled caller all resolve to
-// ok=false with a reason for the caller's log, never the ledger.
-func (h *admitHost) ResolvePoint(wl identity.Workload) (pointName string, revoked bool, ok bool, logReason string) {
+// ResolvePoint maps an authenticated execution-point client and a run id to
+// the enrolled point name that holds the run's witness, and that name's
+// current revocation status. Unlike admission, a revoked point still resolves:
+// a run admitted before the revocation may report, and the report is accepted
+// and marked.
+//
+// A client can hold several names over time (revoked, then enrolled again
+// under a new name), so the run's witness decides which: the first of the
+// client's own names under which the witness exists. A name since enrolled for
+// a different client is not the client's, so another point's run is never
+// reachable. When no name of the client holds the witness the answer is still
+// the client's current name (the still-revoked one if none is current), so the
+// ingest path records its refusal against the right point. It is a pure
+// resolver: the status says why it could not answer (busy or unreadable
+// control ledger, an adopted host, an unenrolled caller); it writes nothing.
+// The caller must have validated runID, which becomes part of a path.
+func (h *admitHost) ResolvePoint(wl identity.Workload, runID string) (pointName string, revoked bool, status serve.ResolveStatus) {
+	if runID == "" || runID == "." || runID == ".." || filepath.Base(runID) != runID {
+		return "", false, serve.ResolveUnknown
+	}
 	records, _, refusal := vouchInstalled(h.host.controlLog, "")
 	if refusal != nil && refusal.Kind != verifyNotOnRecord {
 		if refusal.Transient() {
-			return "", false, false, "control ledger busy"
+			return "", false, serve.ResolveBusy
 		}
-		return "", false, false, "control ledger unreadable: " + refusal.Error()
+		return "", false, serve.ResolveUnreadable
 	}
 	if control.InAdoptedLineage(records) {
-		return "", false, false, reasonAdmitAdopted
+		return "", false, serve.ResolveUnknown
 	}
-	pt, revoked, found := control.LookupPointByClientAnyStatus(records, wl.Issuer, wl.Subject)
-	if !found {
-		return "", false, false, "caller is not an enrolled execution point"
+	candidates := control.PointsForClient(records, wl.Issuer, wl.Subject)
+	if len(candidates) == 0 {
+		return "", false, serve.ResolveUnknown
 	}
-	return pt.Name, revoked, true, ""
+	root := filepath.Dir(h.host.controlLog)
+	for _, c := range candidates {
+		if _, err := os.Stat(points.WitnessPath(root, c.Name, runID)); err == nil {
+			return c.Name, c.Revoked, serve.ResolveOK
+		}
+	}
+	// candidates lists the currently enrolled names first.
+	return candidates[0].Name, candidates[0].Revoked, serve.ResolveOK
 }
 
 // AdmitRoot decides one admission request, failing closed: every path that

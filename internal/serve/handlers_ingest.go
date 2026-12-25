@@ -47,19 +47,14 @@ type cursorResponse struct {
 
 // pointForRun runs the checks the report and cursor doors share, after the
 // drain gate: the point's own token, the run id shape, and the point's
-// resolution to an enrolled name. It answers every failure itself. A point
-// that does not resolve is refused with the fixed 401 and nothing is
-// ledgered here; the operator log carries the reason.
+// resolution to the enrolled name that holds the run. The run id is validated
+// BEFORE it reaches the resolver, which uses it to build a path. It answers
+// every failure itself. A point that does not resolve is refused with the
+// fixed 401 and nothing is ledgered here; the operator log carries the
+// reason.
 func (s *Server) pointForRun(w http.ResponseWriter, r *http.Request) (wl identity.Workload, name string, revoked bool, id string, ok bool) {
 	wl, ok = s.authPointOrAnswer(w, r)
 	if !ok {
-		return wl, "", false, "", false
-	}
-	name, revoked, resolved, why := s.cfg.Admit.ResolvePoint(wl)
-	if !resolved {
-		s.logger.Warn("point request refused", "reason", why, "path", r.URL.Path,
-			"point_subject", wl.Subject, "point_issuer", wl.Issuer)
-		admitAnswer(w, http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "unauthorized")
 		return wl, "", false, "", false
 	}
 	id = r.PathValue("id")
@@ -67,7 +62,22 @@ func (s *Server) pointForRun(w http.ResponseWriter, r *http.Request) (wl identit
 		http.Error(w, "invalid run id", http.StatusBadRequest)
 		return wl, "", false, "", false
 	}
-	return wl, name, revoked, id, true
+	name, revoked, status := s.cfg.Admit.ResolvePoint(wl, id)
+	switch status {
+	case ResolveOK:
+		return wl, name, revoked, id, true
+	case ResolveBusy:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "control ledger busy; retry", http.StatusServiceUnavailable)
+	case ResolveUnreadable:
+		s.logger.Error("point resolution failed", "reason", "control ledger unreadable", "path", r.URL.Path)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	default:
+		s.logger.Warn("point request refused", "reason", "caller is not an enrolled execution point", "path", r.URL.Path,
+			"point_subject", wl.Subject, "point_issuer", wl.Issuer)
+		admitAnswer(w, http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "unauthorized")
+	}
+	return wl, "", false, "", false
 }
 
 // reportPointRun is POST /v1/points/runs/{id}/report: the point's reported
@@ -119,7 +129,7 @@ func (s *Server) reportPointRun(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		// Permanent until repaired (a torn tail, a held ledger shorter than its
 		// receipt, an unwritable store): not a retryable answer, and path-free.
-		s.logger.Error("report ingest failed", "run", id, "point_subject", wl.Subject, "point_issuer", wl.Issuer, "error", err)
+		s.logger.Error("report ingest failed", "run", id, "point_subject", wl.Subject, "point_issuer", wl.Issuer, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	case res.NoWitness:

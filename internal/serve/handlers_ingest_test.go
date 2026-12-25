@@ -45,7 +45,7 @@ func startedStep() []engine.Event {
 }
 
 func (p *pointsFixture) resolveAs(name string, revoked bool) {
-	p.admit.resolveName, p.admit.resolveRevoked, p.admit.resolveOK = name, revoked, true
+	p.admit.resolveName, p.admit.resolveRevoked, p.admit.resolveStatus = name, revoked, ResolveOK
 }
 
 func (p *pointsFixture) report(t *testing.T, id, from string, body []byte) (*http.Response, []byte) {
@@ -89,28 +89,97 @@ func joinLines(lines [][]byte) []byte {
 func TestReportRejectsBadRunID(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	p.resolveAs("p1", false)
-	resp, _ := p.report(t, "not-a-run", "1", nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status %d", resp.StatusCode)
+	for _, id := range []string{"not-a-run", "r-" + strings.Repeat("a", 200), "r-..%2F..%2Fx"} {
+		resp, _ := p.report(t, id, "1", nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%q: status %d", id, resp.StatusCode)
+		}
+		resp, _ = p.cursor(t, id)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%q: cursor status %d", id, resp.StatusCode)
+		}
 	}
-	resp, _ = p.cursor(t, "not-a-run")
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("cursor status %d", resp.StatusCode)
+	// The run id is checked before the resolver, which builds a path from it.
+	if p.admit.resolveCalls != 0 {
+		t.Fatalf("the resolver was called %d times for malformed run ids", p.admit.resolveCalls)
+	}
+}
+
+func TestResolverReceivesTheValidatedRunID(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	if resp, body := p.cursor(t, pointRunID); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	if p.admit.resolveRun != pointRunID {
+		t.Fatalf("resolver got run %q, want %q", p.admit.resolveRun, pointRunID)
+	}
+}
+
+func TestResolveFaultsMapToStatuses(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	lines, _ := reportLines(t, pointRunID, startedStep()...)
+	for _, c := range []struct {
+		name       string
+		status     ResolveStatus
+		want       int
+		retryAfter bool
+	}{
+		{"busy", ResolveBusy, http.StatusServiceUnavailable, true},
+		{"unreadable", ResolveUnreadable, http.StatusInternalServerError, false},
+		{"unknown", ResolveUnknown, http.StatusUnauthorized, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p.admit.resolveName, p.admit.resolveStatus = "p1", c.status
+			resp, body := p.report(t, pointRunID, "1", joinLines(lines))
+			if resp.StatusCode != c.want || (resp.Header.Get("Retry-After") != "") != c.retryAfter {
+				t.Fatalf("report: status %d retry-after %q: %s", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+			}
+			resp, _ = p.cursor(t, pointRunID)
+			if resp.StatusCode != c.want || (resp.Header.Get("Retry-After") != "") != c.retryAfter {
+				t.Fatalf("cursor: status %d retry-after %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+			}
+			if _, err := os.Stat(points.ReportedPath(p.root, "p1", pointRunID)); err == nil {
+				t.Error("an unresolved request wrote a reported ledger")
+			}
+		})
+	}
+}
+
+func TestReportHeldShorterThanReceiptIsNotRetryable(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	lines, _ := reportLines(t, pointRunID, startedStep()...)
+	if resp, body := p.report(t, pointRunID, "1", joinLines(lines)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	// The held ledger loses a line the witness already receipted.
+	if err := os.Truncate(points.ReportedPath(p.root, "p1", pointRunID), 0); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := p.report(t, pointRunID, "1", joinLines(lines))
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") != "" || strings.Contains(string(body), p.root) {
+		t.Errorf("retry-after %q body %s", resp.Header.Get("Retry-After"), body)
+	}
+	if fi, err := os.Stat(points.ReportedPath(p.root, "p1", pointRunID)); err != nil || fi.Size() != 0 {
+		t.Errorf("the short ledger was written to: %v %v", fi, err)
 	}
 }
 
 func TestReportUnresolvedPointUnauthorized(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	_ = p.admitRun(t, pointRunID, testInvoker).Close()
-	p.admit.resolveOK = false
-	p.admit.resolveWhy = "enrolled at /srv/agenthof/config"
+	p.admit.resolveStatus = ResolveUnknown
 	lines, _ := reportLines(t, pointRunID, startedStep()...)
 	resp, body := p.report(t, pointRunID, "1", joinLines(lines))
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status %d: %s", resp.StatusCode, body)
-	}
-	if strings.Contains(string(body), "/srv/agenthof") {
-		t.Errorf("log reason reached the response: %s", body)
 	}
 	if _, err := os.Stat(points.ReportedPath(p.root, "p1", pointRunID)); err == nil {
 		t.Error("an unresolved point wrote a reported ledger")

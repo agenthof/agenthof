@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,8 @@ type ingestReceipt struct {
 	AlreadyHeld  int    `json:"already_held"`
 	Closed       bool   `json:"closed"`
 	Reason       string `json:"reason"`
+	// AfterRevocation marks a report received after its point was revoked.
+	AfterRevocation bool `json:"after_revocation"`
 }
 
 // report posts lines starting at the 1-based from index as the run's point.
@@ -308,5 +311,105 @@ func TestIngestEndToEndSecondLedgerIsAFork(t *testing.T) {
 	}
 	if strings.Contains(string(mustJSON(t, v)), "different") {
 		t.Fatal("the refused line's content reached the read-back")
+	}
+}
+
+// admitOn admits another run for subOrg on the stack, under whichever name the
+// client is enrolled by now.
+func (r *ingestRun) admitOn(t *testing.T, pointName string) *ingestRun {
+	t.Helper()
+	res := r.s.admitOK(t, r.s.invokerToken(subInvoker), r.s.pointToken(subOrg), pointName, "org-operated")
+	wevs, _, err := points.ReadWitness(r.s.root(), pointName, res.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &ingestRun{s: r.s, id: res.RunID, binding: wevs[0].Binding, cfg: res.ConfigHash}
+}
+
+func (r *ingestRun) revoke(t *testing.T, name string) {
+	t.Helper()
+	if code, _, stderr := runPoint(r.s.ctl, "ops", "revoke", "--name", name); code != 0 {
+		t.Fatalf("revoke %s: %s", name, stderr)
+	}
+}
+
+func (r *ingestRun) enroll(t *testing.T, name, subject string) {
+	t.Helper()
+	if code, _, stderr := runPoint(r.s.ctl, "ops", "enroll", "--name", name, "--issuer", r.s.issuer, "--subject", subject, "--class", "org-operated"); code != 0 {
+		t.Fatalf("enroll %s: %s", name, stderr)
+	}
+}
+
+// TestIngestEndToEndSurvivesARename: the point's name is revoked and the same
+// client is enrolled under a new one. A run admitted under the old name still
+// reports, marked as after the revocation; a run admitted under the new name
+// reports unmarked; neither is refused.
+func TestIngestEndToEndSurvivesARename(t *testing.T) {
+	old := admitIngestRun(t)
+	old.revoke(t, "p-org")
+	old.enroll(t, "p-new", subOrg)
+	fresh := old.admitOn(t, "p-new")
+
+	lines, _ := old.lines(t, "", old.started(), stepEvent("s"))
+	got := old.mustReport(t, "1", lines)
+	if !got.AfterRevocation || got.Accepted != 2 {
+		t.Fatalf("pre-rename run: %+v, want accepted and marked after revocation", got)
+	}
+	lines, _ = fresh.lines(t, "", fresh.started(), stepEvent("s"))
+	got = fresh.mustReport(t, "1", lines)
+	if got.AfterRevocation || got.Accepted != 2 {
+		t.Fatalf("post-rename run: %+v, want accepted and unmarked", got)
+	}
+	// Each ledger is held under the name that admitted the run.
+	if v, _ := old.readBack(t); v.Reported.HeldLines != 2 {
+		t.Fatalf("pre-rename read-back %+v", v.Reported)
+	}
+	if v, _ := fresh.readBack(t); v.Reported.HeldLines != 2 {
+		t.Fatalf("post-rename read-back %+v", v.Reported)
+	}
+	// A stranger run after the rename is refused on the CURRENT name's ledger.
+	if code, _ := fresh.report(t, "r-0000000000000bad", "1", lines[:1]); code != http.StatusNotFound {
+		t.Fatalf("unadmitted run: status %d, want 404", code)
+	}
+	if evs, _, err := points.ReadPointLedger(old.s.root(), "p-new"); err != nil || len(evs) != 1 || evs[0].Kind != points.KindPointRefused {
+		t.Fatalf("p-new ledger %+v: %v", evs, err)
+	}
+	if _, _, err := points.ReadPointLedger(old.s.root(), "p-org"); err == nil {
+		t.Fatal("the refusal was recorded against the revoked name")
+	}
+}
+
+// TestIngestEndToEndRevokedPointReportsItsEarlierRun: a run admitted before
+// the revocation reports afterwards, marked.
+func TestIngestEndToEndRevokedPointReportsItsEarlierRun(t *testing.T) {
+	r := admitIngestRun(t)
+	r.revoke(t, "p-org")
+	lines, _ := r.lines(t, "", r.started())
+	got := r.mustReport(t, "1", lines)
+	if !got.AfterRevocation || got.Accepted != 1 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// TestIngestEndToEndNameReownedByAnotherClientIsRefused: the name moves to a
+// different client, so the original client is not enrolled under it: its
+// request is a plain 401 and nothing is written or ledgered.
+func TestIngestEndToEndNameReownedByAnotherClientIsRefused(t *testing.T) {
+	r := admitIngestRun(t)
+	r.revoke(t, "p-org")
+	r.enroll(t, "p-org", subOther)
+	lines, _ := r.lines(t, "", r.started())
+	code, _ := r.report(t, r.id, "1", lines)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("status %d, want 401", code)
+	}
+	if _, err := os.Stat(points.ReportedPath(r.s.root(), "p-org", r.id)); err == nil {
+		t.Fatal("a reported ledger was written")
+	}
+	if _, _, err := points.ReadPointLedger(r.s.root(), "p-org"); err == nil {
+		t.Fatal("a refusal was ledgered for a caller that does not resolve")
+	}
+	if evs := r.s.witnessOf(t, r.id); len(evs) != 1 {
+		t.Fatalf("witness grew: %+v", evs)
 	}
 }

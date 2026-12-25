@@ -479,6 +479,31 @@ func TestIngestRefusesHeldChainContradictingReceipt(t *testing.T) {
 	}
 }
 
+func TestIngestRefusesHeldShorterThanReceipt(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started(), stepped(), engine.Event{Type: "step_started", Step: "t"})
+	ingest(t, root, false, 1, lines, ingNow)
+	// The held ledger loses its last two lines, fewer than the witness receipted.
+	short := append(append([]byte{}, lines[0]...), '\n')
+	if err := os.WriteFile(ReportedPath(root, vPoint, vRun), short, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	witnessBefore := len(witnessKinds(t, root))
+	for _, from := range []int{1, 2, 4} {
+		if _, err := Ingest(root, vPoint, false, vRun, from, lines[from-1:], ingNow); err == nil {
+			t.Fatalf("from %d: a held ledger shorter than its receipt was accepted", from)
+		}
+	}
+	got, err := os.ReadFile(ReportedPath(root, vPoint, vRun))
+	if err != nil || !bytes.Equal(got, short) {
+		t.Fatalf("held bytes changed: %q %v", got, err)
+	}
+	if n := len(witnessKinds(t, root)); n != witnessBefore {
+		t.Fatalf("witness grew from %d to %d records", witnessBefore, n)
+	}
+}
+
 func TestIngestRefusedFirstRequestLeavesSilent(t *testing.T) {
 	root := t.TempDir()
 	b := ingAdmit(t, root)
