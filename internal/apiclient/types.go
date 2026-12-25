@@ -547,3 +547,55 @@ type AdmitChildRequest struct {
 	Role        string `json:"role"`
 	Workflow    string `json:"workflow"`
 }
+
+// Reported-class statuses in a PointRunView. A run whose point has not
+// reported is "not yet reported": an absence, never an error and never a
+// clean bill.
+const (
+	PointReportedNotYet  = "not yet reported"
+	PointReportedPresent = "reported"
+	PointReportedMissing = "missing"
+)
+
+// PointRunView answers GET /v1/points/runs/{id}: one point run, shown to the
+// invoker it was admitted for. The two evidence classes stay apart: the
+// witnessed class is the control plane's own account, the reported class is
+// only what the point said.
+type PointRunView struct {
+	Point     string               `json:"point"`
+	RunID     string               `json:"run_id"`
+	Witnessed PointWitnessedView   `json:"witnessed"`
+	Reported  PointReportedRunView `json:"reported"`
+}
+
+// PointWitnessedView is the control plane's first-hand account of the run.
+type PointWitnessedView struct {
+	Label               string `json:"label"`
+	Integrity           string `json:"integrity"`
+	Verdict             string `json:"verdict,omitempty"`
+	VerdictDetail       string `json:"verdict_detail,omitempty"`
+	Role                string `json:"role"`
+	Workflow            string `json:"workflow"`
+	Class               string `json:"class,omitempty"`
+	ConfigHash          string `json:"config_hash,omitempty"`
+	AdmittedAt          string `json:"admitted_at,omitempty"`
+	Receipts            int    `json:"receipts"`
+	Refusals            int    `json:"refusals"`
+	SuppressionRecorded bool   `json:"suppression_recorded"`
+	ChildRefusals       int    `json:"child_refusals"`
+	Closed              bool   `json:"closed"`
+	TerminalStatus      string `json:"terminal_status,omitempty"`
+}
+
+// PointReportedRunView is what the point said about itself; never what is
+// true. Status is one of the PointReported* constants.
+type PointReportedRunView struct {
+	Label         string `json:"label"`
+	Status        string `json:"status"`
+	State         string `json:"state,omitempty"`
+	Integrity     string `json:"integrity,omitempty"`
+	Verdict       string `json:"verdict,omitempty"`
+	VerdictDetail string `json:"verdict_detail,omitempty"`
+	HeldLines     int    `json:"held_lines"`
+	Reason        string `json:"reason,omitempty"`
+}
