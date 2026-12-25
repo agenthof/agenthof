@@ -30,10 +30,7 @@ func auditPointRun(base, token, runID string, out io.Writer) (pointRunOutcome, i
 	switch {
 	case err == nil:
 		renderPointRun(out, v)
-		if v.Witnessed.Integrity != points.IntegrityIntact {
-			return pointRunShown, 1
-		}
-		return pointRunShown, 0
+		return pointRunShown, pointRunExit(v)
 	case errors.Is(err, apiclient.ErrNotFound):
 		return pointRunNotPoint, 0
 	case errors.Is(err, apiclient.ErrForbidden):
@@ -48,6 +45,23 @@ func auditPointRun(base, token, runID string, out io.Writer) (pointRunOutcome, i
 	return pointRunFailed, 1
 }
 
+// pointRunExit maps the WITNESSED class to the exit codes the plain audit
+// uses: broken integrity 1, gap exitGap, unterminated or in flight
+// exitUnterminated, else 0. The reported class never drives the exit code: it
+// is the point's own claim, not a finding of the control plane.
+func pointRunExit(v apiclient.PointRunView) int {
+	if v.Witnessed.Integrity != points.IntegrityIntact {
+		return 1
+	}
+	switch v.Witnessed.Verdict {
+	case apiclient.CompletenessGap:
+		return exitGap
+	case apiclient.CompletenessUnterminated, apiclient.CompletenessInFlight:
+		return exitUnterminated
+	}
+	return 0
+}
+
 // renderPointRun prints the two evidence classes of a served point run, each
 // under its own name. An absent reported class is shown as what it is, never
 // as an error and never as a clean result.
@@ -56,9 +70,7 @@ func renderPointRun(w io.Writer, v apiclient.PointRunView) {
 	wt := v.Witnessed
 	p("run %s at point %s", v.RunID, v.Point)
 	p("witnessed (recorded by the control plane):")
-	if wt.Integrity != points.IntegrityIntact {
-		p("  witness ledger: %s", wt.Integrity)
-	}
+	p("  witness ledger: %s", wt.Integrity)
 	line := fmt.Sprintf("  admitted: role %s, workflow %s", wt.Role, wt.Workflow)
 	if wt.Class != "" {
 		line += ", class " + wt.Class

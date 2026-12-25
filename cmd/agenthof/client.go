@@ -329,6 +329,12 @@ func receiptViaServer(base, token, runID string, out io.Writer) int {
 // that sends no Agenthof-Anchor header reads as not anchored.
 func auditViaServer(base, token, runID string, out io.Writer) int {
 	warnInsecureServer(base, os.Stderr)
+	return auditPlainViaServer(base, token, runID, out)
+}
+
+// auditPlainViaServer is auditViaServer without the plain-HTTP warning, for a
+// caller that has already warned.
+func auditPlainViaServer(base, token, runID string, out io.Writer) int {
 	res, err := apiclient.New(base, token, nil).Audit(context.Background(), runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "audit: %v\n", err)

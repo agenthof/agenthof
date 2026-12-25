@@ -1492,7 +1492,9 @@ func cmdAudit(args []string, out io.Writer) int {
 		if outcome, code := auditPointRun(base, tok, runID, out); outcome != pointRunNotPoint {
 			return code
 		}
-		return auditViaServer(base, tok, runID, out)
+		// The plain route validates ids with the same pattern as the point
+		// route, so a 400 here is a 400 there: no id is lost to the fallback.
+		return auditPlainViaServer(base, tok, runID, out)
 	}
 	events, head, err := engine.ReadLog(*logDir, runID)
 	if err != nil {

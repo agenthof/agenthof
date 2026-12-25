@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -25,11 +24,13 @@ func TestAuditServerReadsAPointRunAsItsAdmittedInvoker(t *testing.T) {
 	res := s.admitOK(t, s.invokerToken(subInvoker), s.pointToken(subOrg), "p-org", "org-operated")
 
 	code, out := auditServer(t, s, res.RunID, s.invokerToken(subInvoker))
-	if code != 0 {
+	// An admitted, not-yet-closed run is unterminated on the witnessed side,
+	// the same exit the plain audit gives a run with no final event.
+	if code != exitUnterminated {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	for _, want := range []string{
-		"witnessed (recorded by the control plane):",
+		"witnessed (recorded by the control plane):", "witness ledger: intact",
 		"role worker", "workflow main", "class org-operated", "config " + res.ConfigHash,
 		"reported (the point's own ledger; not verified as true):",
 		"not yet reported",
@@ -56,7 +57,7 @@ func TestAuditServerFallsBackToThePlainRunPath(t *testing.T) {
 	s := newAdmitStack(t, audPoint)
 	// An id that is no point run: the plain route answers (here: no such run).
 	code, out := auditServer(t, s, "r-0000000000000000", s.invokerToken(subInvoker))
-	if code == 0 || !strings.Contains(out, "audit:") || strings.Contains(out, "another invoker") {
+	if code == 0 || !strings.Contains(out, "audit: ") || !strings.Contains(out, "not found") || strings.Contains(out, "another invoker") {
 		t.Fatalf("exit %d %q", code, out)
 	}
 
@@ -73,17 +74,17 @@ func TestAuditServerFallsBackToThePlainRunPath(t *testing.T) {
 		t.Fatalf("run start %s: %v", raw, err)
 	}
 	id := started.RunID
-	// The run is asynchronous: wait for its ledger to settle.
-	for i := 0; i < 100; i++ {
-		if _, err := os.Stat(filepath.Join(s.logDir, id+".jsonl")); err == nil {
-			time.Sleep(200 * time.Millisecond)
+	// The run is asynchronous: poll the audit until its ledger reads whole.
+	var plain string
+	for i := 0; i < 200; i++ {
+		_, plain = auditServer(t, s, id, s.invokerToken(subInvoker))
+		if strings.Contains(plain, "ledger integrity: verified") {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	_, out = auditServer(t, s, id, s.invokerToken(subInvoker))
-	if !strings.Contains(out, "ledger integrity: verified") {
-		t.Fatalf("plain audit output:\n%s", out)
+	if !strings.Contains(plain, "ledger integrity: verified") {
+		t.Fatalf("plain audit output:\n%s", plain)
 	}
 }
 
@@ -95,5 +96,77 @@ func TestRenderPointRunNeverCallsAnEmptyReportedClassOK(t *testing.T) {
 	renderPointRun(&b, v)
 	if !strings.Contains(b.String(), "not yet reported") || strings.Contains(b.String(), "finished") {
 		t.Fatalf("%s", b.String())
+	}
+}
+
+// pointStub answers GET /v1/points/runs/{id} with a fixed status and body.
+func pointStub(t *testing.T, status int, retryAfter string, v any) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		if v == nil {
+			http.Error(w, "x", status)
+			return
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func pointView(integrity, witnessVerdict, reportedVerdict string) apiclient.PointRunView {
+	return apiclient.PointRunView{
+		Point: "p", RunID: "r-1",
+		Witnessed: apiclient.PointWitnessedView{Label: "witnessed", Integrity: integrity, Verdict: witnessVerdict, Role: "worker", Workflow: "main"},
+		Reported:  apiclient.PointReportedRunView{Label: "reported", Status: apiclient.PointReportedPresent, Verdict: reportedVerdict},
+	}
+}
+
+func TestAuditServerPointRunExitCodesMatchThePlainAudit(t *testing.T) {
+	cases := []struct {
+		name string
+		view apiclient.PointRunView
+		want int
+	}{
+		{"complete", pointView("intact", "complete", ""), 0},
+		{"witnessed gap", pointView("intact", "gap", ""), exitGap},
+		{"witnessed unterminated", pointView("intact", "unterminated", ""), exitUnterminated},
+		{"broken chain", pointView("broken", "", ""), 1},
+		// The point's own claim never drives the exit code.
+		{"reported gap alone", pointView("intact", "complete", "gap"), 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			url := pointStub(t, http.StatusOK, "", c.view)
+			var out bytes.Buffer
+			if code := cmdAudit([]string{"r-1", "--server", url, "--token", "t"}, &out); code != c.want {
+				t.Fatalf("exit %d want %d\n%s", code, c.want, out.String())
+			}
+		})
+	}
+}
+
+func TestAuditServerPointRunTransportRefusals(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		retryAfter string
+		want       string
+	}{
+		{"unauthorized", http.StatusUnauthorized, "", "--token"},
+		{"retry", http.StatusServiceUnavailable, "2", "try again"},
+		{"forbidden", http.StatusForbidden, "", "another invoker"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			url := pointStub(t, c.status, c.retryAfter, nil)
+			var out bytes.Buffer
+			if code := cmdAudit([]string{"r-1", "--server", url, "--token", "t"}, &out); code != 1 || !strings.Contains(out.String(), c.want) {
+				t.Fatalf("exit %d %q", code, out.String())
+			}
+		})
 	}
 }
