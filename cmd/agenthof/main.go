@@ -1485,7 +1485,17 @@ func cmdAudit(args []string, out io.Writer) int {
 			_, _ = fmt.Fprintln(out, "audit: --anchor-key is local-only; the server pins anchor.pub beside its own ledger")
 			return 2
 		}
-		return auditViaServer(base, serverToken(*token), runID, out)
+		tok := serverToken(*token)
+		// A point run is read through the admitted-invoker gate; an id the
+		// server does not know as one is a plain run, audited as before.
+		warnInsecureServer(base, os.Stderr)
+		if outcome, code := auditPointRun(base, tok, runID, out); outcome != pointRunNotPoint {
+			return code
+		}
+		// The point route also rejects ids over 128 characters, which the plain
+		// route does not; a minted id is 16 hex characters, so no real id is
+		// lost to the fallback.
+		return auditPlainViaServer(base, tok, runID, out)
 	}
 	events, head, err := engine.ReadLog(*logDir, runID)
 	if err != nil {

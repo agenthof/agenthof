@@ -321,14 +321,13 @@ func receiptViaServer(base, token, runID string, out io.Writer) int {
 	return 0
 }
 
-// auditViaServer prints the server-rendered audit — the same text the
+// auditPlainViaServer prints the server-rendered audit — the same text the
 // local command renders, config-join and subtree lines included — and
 // exits as it would: 1 on an integrity failure anywhere in the tree, 6 on an
 // anchor mismatch, 11 on a completeness gap, 12 on an unterminated or
 // in-flight run, 7 when the anchor cannot be decided, 0 otherwise. A server
 // that sends no Agenthof-Anchor header reads as not anchored.
-func auditViaServer(base, token, runID string, out io.Writer) int {
-	warnInsecureServer(base, os.Stderr)
+func auditPlainViaServer(base, token, runID string, out io.Writer) int {
 	res, err := apiclient.New(base, token, nil).Audit(context.Background(), runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "audit: %v\n", err)

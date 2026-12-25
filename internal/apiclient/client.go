@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -702,4 +703,56 @@ func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
 		return AdmitResponse{}, fmt.Errorf("server: admission answer %q does not fit status %d", out.Outcome, resp.StatusCode)
 	}
 	return out, nil
+}
+
+// ErrForbidden is a 403 from the point-run read: the run belongs to another
+// invoker. The body is never echoed.
+var ErrForbidden = errors.New("server: forbidden")
+
+// ErrNotFound is a 404 from the point-run read: no such run.
+var ErrNotFound = errors.New("server: not found")
+
+// ReadPointRun fetches a point run the caller was admitted for. 403 is
+// ErrForbidden, 404 ErrNotFound, 503 a *RetryableError (a concurrent append,
+// never a damage verdict). A 200 is decoded fail-closed: malformed JSON, trailing
+// data or a view missing its identity and class labels is an error, not a
+// partial view (unknown fields are tolerated: the wire shape is additive).
+func (c *Client) ReadPointRun(ctx context.Context, runID string) (PointRunView, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/points/runs/"+url.PathEscape(runID), nil)
+	if err != nil {
+		return PointRunView{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return PointRunView{}, err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return PointRunView{}, ErrUnauthorized
+	case http.StatusForbidden:
+		return PointRunView{}, ErrForbidden
+	case http.StatusNotFound:
+		return PointRunView{}, ErrNotFound
+	case http.StatusServiceUnavailable:
+		re := &RetryableError{Code: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		if secs, aerr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); aerr == nil && secs > 0 {
+			re.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return PointRunView{}, re
+	default:
+		return PointRunView{}, statusError(resp, body)
+	}
+	var v PointRunView
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&v); err != nil {
+		return PointRunView{}, fmt.Errorf("server: malformed answer: %w", err)
+	}
+	if dec.More() {
+		return PointRunView{}, errors.New("server: malformed answer: trailing data")
+	}
+	if v.RunID == "" || v.Witnessed.Label == "" || v.Reported.Label == "" {
+		return PointRunView{}, errors.New("server: malformed answer: incomplete point run")
+	}
+	return v, nil
 }

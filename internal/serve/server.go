@@ -501,6 +501,8 @@ func (s *Server) routes() {
 		// The child door is point-only: the point's own token is the whole
 		// credential, so it is registered without the invoker bearer gate.
 		s.mux.HandleFunc("POST /v1/admit/child", s.admitChild)
+		// A point run is readable by the invoker it was admitted for only.
+		s.mux.HandleFunc("GET /v1/points/runs/{id}", s.authed(s.getPointRun))
 	}
 }
 

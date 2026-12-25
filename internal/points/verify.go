@@ -150,8 +150,21 @@ func (r *Result) SetWitnessVerdict(verdict, detail string) {
 // any of it is trusted. An error means there is nothing to verify against
 // (no witnessed admission); every other outcome is a Result.
 func VerifyReport(root, point, runID string) (Result, error) {
+	res, _, err := VerifyReportEvents(root, point, runID)
+	return res, err
+}
+
+// VerifyReportEvents is VerifyReport that also returns the witness events the
+// result was derived from, so a caller can judge them (for example their
+// completeness) from the same single read as the counts.
+func VerifyReportEvents(root, point, runID string) (Result, []WitnessEvent, error) {
 	res := Result{Point: point, RunID: runID}
 	wevs, _, werr := ReadWitness(root, point, runID)
+	res, err := verifyReportFrom(root, point, runID, res, wevs, werr)
+	return res, wevs, err
+}
+
+func verifyReportFrom(root, point, runID string, res Result, wevs []WitnessEvent, werr error) (Result, error) {
 	if werr != nil && !isChainErr(werr) {
 		if errors.Is(werr, fs.ErrNotExist) {
 			return res, fmt.Errorf("run %s at point %s: %w", runID, point, ErrNotVerifiable)
