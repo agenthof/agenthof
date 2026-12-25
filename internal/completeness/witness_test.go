@@ -45,6 +45,30 @@ func TestCheckWitnessInterspersedKindsNoDoorClaim(t *testing.T) {
 	}
 }
 
+// A closed parent can still receive a child_refused (a child asked for after
+// the run closed): the record after run_closed is not a gap.
+func TestCheckWitnessChildRefusedAfterCloseIsNotAGap(t *testing.T) {
+	r := CheckWitness(wev(points.KindRunAdmitted, points.KindRunClosed, points.KindChildRefused))
+	if r.Verdict != Complete || r.DoorCalls != 0 {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+// A child's own witness opens with run_admitted carrying its parent binding;
+// that binding is not a gap, and the child is complete once closed.
+func TestCheckWitnessChildAdmissionIsNotAGap(t *testing.T) {
+	evs := []points.WitnessEvent{
+		{Kind: points.KindRunAdmitted, Binding: engine.Binding{RunID: "r-c", ParentRunID: "r-p", Depth: 1}},
+		{Kind: points.KindRunClosed},
+	}
+	if r := CheckWitness(evs); r.Verdict != Complete || r.DoorCalls != 0 {
+		t.Fatalf("closed child: %+v", r)
+	}
+	if r := CheckWitness(evs[:1]); r.Verdict != Unterminated {
+		t.Fatalf("open child: %+v", r)
+	}
+}
+
 func TestCheckWitnessStructuralGaps(t *testing.T) {
 	for name, evs := range map[string][]points.WitnessEvent{
 		"wrong first":  wev(points.KindReportReceived, points.KindRunClosed),

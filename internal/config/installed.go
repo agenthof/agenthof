@@ -152,6 +152,27 @@ func LoadInstalled(store string) (cfg Config, hash string, installed bool, errs 
 	return cfg, hash, true, errs
 }
 
+// LoadSnapshotByHash reads the WHOLE installed snapshot named by hash — any
+// snapshot under store, not only the one the pointer names. The store is
+// append-only and content-addressed, so a snapshot an earlier apply installed
+// persists after a later apply repoints; child admission judges a child against
+// the snapshot its root was admitted under, which may be such an older one. It
+// consults nothing about the pointer and never moves it. The bytes are
+// verified against hash (VerifyInstalled) before any file is parsed, so a
+// snapshot edited in place is refused; an absent, unverifiable or unloadable
+// snapshot is an error naming hash — fail closed. Like LoadInstalled it does
+// not Build: validation is the caller's.
+func LoadSnapshotByHash(store, hash string) (Config, error) {
+	if err := VerifyInstalled(store, hash); err != nil {
+		return Config{}, err
+	}
+	cfg, errs := LoadInstalledDir(SnapshotDir(store, hash))
+	if len(errs) > 0 {
+		return Config{}, fmt.Errorf("installed config %s: %w", hash, errors.Join(errs...))
+	}
+	return cfg, nil
+}
+
 // StageSnapshot copies the configuration at src into a fresh temporary
 // directory under store and returns that directory. The copy is by the
 // configFiles enumeration — exactly the files LoadDir reads and HashDir

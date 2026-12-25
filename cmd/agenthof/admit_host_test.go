@@ -461,3 +461,81 @@ func TestPointAudienceConflict(t *testing.T) {
 		}
 	}
 }
+
+// askExtra adds the orchestrator agent, the ask workflow and the orchestrator
+// role to the admitSetup configuration.
+var askExtra = map[string]string{
+	// The ask workflow's step is a different, enabled agent: the orchestrator
+	// is present but not a step, so only the ask-only gate can catch it.
+	"agents/orchestrator.yaml": "name: orchestrator\nendpoint: http://localhost:9\n",
+	"agents/front.yaml":        "name: front\nendpoint: http://localhost:9\n",
+	"workflows/ask.yaml":       "name: ask\nsteps:\n  - {name: s, agent: front}\n",
+	"roles/orchestrator.yaml":  "name: orchestrator\nworkflows: [ask]\nallowed_groups: [eng]\n",
+}
+
+func TestAdmitRootAskRootRunsTheOrchestratorGate(t *testing.T) {
+	t.Run("healthy orchestrator is admitted as an ask under the fixed role and workflow", func(t *testing.T) {
+		e := admitSetupWith(t, askExtra)
+		req := e.req(t)
+		req.IsAsk = true
+		req.Role, req.Workflow = "worker", "main" // ignored for an ask
+		got := e.h.AdmitRoot(req)
+		if !got.OK {
+			t.Fatalf("want admitted, got %+v", got)
+		}
+		if got.Binding.Role != serve.OrchestratorRole || got.Binding.Workflow != serve.AskWorkflow {
+			t.Fatalf("binding %+v", got.Binding)
+		}
+		evs, _, err := points.ReadWitness(filepath.Dir(e.ctl), "p-org", got.RunID)
+		if err != nil || len(evs) != 1 {
+			t.Fatalf("witness: %+v %v", evs, err)
+		}
+		a := evs[0]
+		if !a.IsAsk || a.Binding.Role != serve.OrchestratorRole || a.Binding.Workflow != serve.AskWorkflow {
+			t.Fatalf("run_admitted %+v", a)
+		}
+	})
+	t.Run("disabled orchestrator is a recorded config-state refusal and no witness", func(t *testing.T) {
+		e := admitSetupWith(t, askExtra)
+		var out bytes.Buffer
+		if code := cmdRegistry([]string{"disable", "orchestrator", "--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+			t.Fatalf("disable: %d\n%s", code, out.String())
+		}
+		req := e.req(t)
+		req.IsAsk = true
+		got := e.h.AdmitRoot(req)
+		wantRefused(t, e, got, engine.RefuseConfigState, "p-org")
+		if got.Status != http.StatusUnprocessableEntity {
+			t.Fatalf("status %d", got.Status)
+		}
+		e.nothingWitnessed(t)
+	})
+	t.Run("a plain run is unaffected by a disabled orchestrator", func(t *testing.T) {
+		e := admitSetupWith(t, askExtra)
+		var out bytes.Buffer
+		if code := cmdRegistry([]string{"disable", "orchestrator", "--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+			t.Fatalf("disable: %d\n%s", code, out.String())
+		}
+		got := e.h.AdmitRoot(e.req(t))
+		if !got.OK {
+			t.Fatalf("want admitted, got %+v", got)
+		}
+		evs, _, err := points.ReadWitness(filepath.Dir(e.ctl), "p-org", got.RunID)
+		if err != nil || len(evs) != 1 || evs[0].IsAsk || evs[0].Binding.Role != "worker" {
+			t.Fatalf("witness %+v %v", evs, err)
+		}
+	})
+}
+
+func TestAdmitRootAskRootGroupRefusalIsRecordedAsOrchestratorAsk(t *testing.T) {
+	e := admitSetupWith(t, askExtra)
+	req := e.req(t)
+	req.IsAsk = true
+	req.Invoker.Groups = []string{"nope"}
+	got := e.h.AdmitRoot(req)
+	wantRefused(t, e, got, engine.RefuseAuthorization, "p-org")
+	evs := e.refusedEvents(t)
+	if evs[0].Binding.Role != serve.OrchestratorRole || evs[0].Binding.Workflow != serve.AskWorkflow {
+		t.Fatalf("recorded binding %+v", evs[0].Binding)
+	}
+}

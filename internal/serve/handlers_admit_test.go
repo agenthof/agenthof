@@ -24,6 +24,16 @@ type stubAdmit struct {
 	release chan struct{}
 	got     AdmitRootRequest
 	res     AdmitRootResult
+
+	childCalls int
+	childGot   AdmitChildRequest
+	childRes   AdmitChildResult
+}
+
+func (s *stubAdmit) AdmitChild(req AdmitChildRequest) AdmitChildResult {
+	s.childCalls++
+	s.childGot = req
+	return s.childRes
 }
 
 func (s *stubAdmit) AdmitRoot(req AdmitRootRequest) AdmitRootResult {
@@ -154,7 +164,7 @@ func TestAdmitNotConfiguredIs503AndHostNotCalled(t *testing.T) {
 func TestAdmitMissingPointTokenIs401(t *testing.T) {
 	f := newAdmitFixture(t, "aud", nil)
 	resp, body := f.post(t, "", okReq())
-	if resp.StatusCode != http.StatusUnauthorized || strings.TrimSpace(body) != "unauthorized" {
+	if resp.StatusCode != http.StatusUnauthorized || decode[apiclient.AdmitResponse](t, []byte(body)).Outcome != "unauthorized" {
 		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
 	}
 	if f.admit.calls != 0 {
@@ -275,4 +285,78 @@ func TestShutdownWaitsForAnInFlightAdmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-posted
+}
+
+func TestAdmitEveryOutcomeIsAJSONEnvelope(t *testing.T) {
+	exp := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		res     AdmitRootResult
+		status  int
+		outcome string
+	}{
+		{"admitted", AdmitRootResult{OK: true, RunID: "run-1", ConfigHash: "feedface", PointName: "pt-a", ExpiresAt: exp,
+			Binding: engine.Binding{RunID: "run-1", Role: "analyst", Workflow: "report"}}, http.StatusAccepted, "admitted"},
+		{"unauthorized", AdmitRootResult{AuthRefused: true, Status: http.StatusUnauthorized, LogReason: "SECRET-log-reason /etc/x"}, http.StatusUnauthorized, "unauthorized"},
+		{"forbidden", AdmitRootResult{AuthRefused: true, Status: http.StatusForbidden, LogReason: "SECRET-log-reason /etc/x"}, http.StatusForbidden, "unauthorized"},
+		{"fault500", AdmitRootResult{AuthRefused: true, Status: http.StatusInternalServerError, LogReason: "SECRET-log-reason /etc/x"}, http.StatusInternalServerError, "unavailable"},
+		{"unavailable", AdmitRootResult{AuthRefused: true, Status: http.StatusServiceUnavailable, LogReason: "SECRET-log-reason /etc/x"}, http.StatusServiceUnavailable, "unavailable"},
+		{"refused", AdmitRootResult{Refused: true, Reason: "role may not run workflow", Kind: engine.RefuseConfigState, Status: http.StatusConflict, RecordedRunID: "rec-9"}, http.StatusConflict, "refused"},
+		{"untagged", AdmitRootResult{}, http.StatusInternalServerError, "unavailable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmitFixture(t, "aud", nil)
+			f.admit.res = tc.res
+			resp, body := f.post(t, "Bearer ptok", okReq())
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status = %d, want %d body=%s", resp.StatusCode, tc.status, body)
+			}
+			if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+				t.Fatalf("content-type = %q", ct)
+			}
+			got := decode[apiclient.AdmitResponse](t, []byte(body))
+			if got.Outcome != tc.outcome {
+				t.Fatalf("outcome = %q, want %q (%s)", got.Outcome, tc.outcome, body)
+			}
+			if strings.Contains(body, "SECRET") || strings.Contains(body, "/etc") {
+				t.Fatalf("log reason leaked: %s", body)
+			}
+			switch tc.outcome {
+			case "admitted":
+				if got.RunID != "run-1" || got.Point != "pt-a" || got.ConfigHash != "feedface" || !got.ExpiresAt.Equal(exp) || got.Binding.RunID != "run-1" {
+					t.Fatalf("admitted = %+v", got)
+				}
+			case "refused":
+				if got.Reason != "role may not run workflow" || got.RecordedRunID != "rec-9" {
+					t.Fatalf("refused = %+v", got)
+				}
+			default:
+				if got.Reason == "" || got.RunID != "" {
+					t.Fatalf("envelope = %+v", got)
+				}
+			}
+			if tc.status == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != "1" {
+				t.Fatal("503 lost Retry-After")
+			}
+		})
+	}
+}
+
+func TestAdmitPointAuthFailuresAreJSONEnvelopes(t *testing.T) {
+	f := newAdmitFixture(t, "aud", nil)
+	resp, body := f.post(t, "", okReq())
+	if got := decode[apiclient.AdmitResponse](t, []byte(body)); resp.StatusCode != http.StatusUnauthorized || got.Outcome != "unauthorized" {
+		t.Fatalf("missing token: status=%d %+v", resp.StatusCode, got)
+	}
+	f.point.err = fmt.Errorf("discovery: %w", identity.ErrProviderUnavailable)
+	resp, body = f.post(t, "Bearer ptok", okReq())
+	if got := decode[apiclient.AdmitResponse](t, []byte(body)); resp.StatusCode != http.StatusServiceUnavailable || got.Outcome != "unavailable" {
+		t.Fatalf("outage: status=%d %+v", resp.StatusCode, got)
+	}
+	g := newAdmitFixture(t, "", nil)
+	resp, body = g.post(t, "Bearer ptok", okReq())
+	if got := decode[apiclient.AdmitResponse](t, []byte(body)); resp.StatusCode != http.StatusServiceUnavailable || got.Outcome != "unavailable" {
+		t.Fatalf("not configured: status=%d %+v", resp.StatusCode, got)
+	}
 }

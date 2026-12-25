@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,19 @@ func New(base, token string, hc *http.Client) *Client {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, prepare ...func(*http.Request)) (*http.Response, error) {
+	resp, err := c.send(ctx, method, path, body, prepare...)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		_ = resp.Body.Close()
+		return nil, ErrUnauthorized
+	}
+	return resp, nil
+}
+
+// send performs the request and returns the response whatever its status.
+func (c *Client) send(ctx context.Context, method, path string, body any, prepare ...func(*http.Request)) (*http.Response, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -68,10 +82,6 @@ func (c *Client) do(ctx context.Context, method, path string, body any, prepare 
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("server: %w", err)
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		_ = resp.Body.Close()
-		return nil, ErrUnauthorized
 	}
 	return resp, nil
 }
@@ -610,4 +620,74 @@ func parseFollow(ctx context.Context, r io.Reader, onEvent func(id uint64, raw [
 			return FollowClose{}, fmt.Errorf("server: %w", err)
 		}
 	}
+}
+
+// Admit asks the host to admit a root run for an execution point. The
+// invoker's bearer rides as usual; pointToken is the point's own credential.
+// Every outcome the admission handler produces decodes into an AdmitResponse
+// — admitted, refused, unauthorized and unavailable are told apart by Outcome,
+// never by an error. Anything else (a body that does not parse, an outcome
+// that does not fit the status, a status the handler does not produce) is an
+// error, so an unreadable answer is never taken for an admission.
+func (c *Client) Admit(ctx context.Context, req AdmitRequest, pointToken string) (AdmitResponse, error) {
+	resp, err := c.send(ctx, http.MethodPost, "/v1/admit", req, func(r *http.Request) {
+		r.Header.Set("X-Agenthof-Point-Authorization", "Bearer "+pointToken)
+	})
+	if err != nil {
+		return AdmitResponse{}, err
+	}
+	return decodeAdmit(resp)
+}
+
+// AdmitChild asks the host to admit a child run under one of the calling
+// point's own admitted parent runs. Child admission is point-only: only the
+// point's credential is sent, never an invoker bearer. The answer is decoded
+// exactly as Admit decodes it.
+func (c *Client) AdmitChild(ctx context.Context, req AdmitChildRequest, pointToken string) (AdmitResponse, error) {
+	resp, err := c.send(ctx, http.MethodPost, "/v1/admit/child", req, func(r *http.Request) {
+		r.Header.Del("Authorization")
+		r.Header.Set("X-Agenthof-Point-Authorization", "Bearer "+pointToken)
+	})
+	if err != nil {
+		return AdmitResponse{}, err
+	}
+	return decodeAdmit(resp)
+}
+
+// decodeAdmit decodes an admission envelope, accepting only the outcomes that
+// fit the response status and failing closed on anything else.
+func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
+	body, err := readBody(resp)
+	if err != nil {
+		return AdmitResponse{}, err
+	}
+	// 403 carries both an authorization refusal and a policy refusal.
+	var allowed []string
+	switch resp.StatusCode {
+	case http.StatusAccepted:
+		allowed = []string{AdmitOutcomeAdmitted}
+	case http.StatusUnauthorized:
+		allowed = []string{AdmitOutcomeUnauthorized}
+	case http.StatusForbidden:
+		allowed = []string{AdmitOutcomeUnauthorized, AdmitOutcomeRefused}
+	case http.StatusConflict, http.StatusUnprocessableEntity:
+		allowed = []string{AdmitOutcomeRefused}
+	case http.StatusServiceUnavailable, http.StatusInternalServerError:
+		allowed = []string{AdmitOutcomeUnavailable}
+	default:
+		return AdmitResponse{}, statusError(resp, body)
+	}
+	var out AdmitResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			// The invoker's own bearer was rejected before the handler ran.
+			return AdmitResponse{}, ErrUnauthorized
+		}
+		return AdmitResponse{}, fmt.Errorf("server: malformed admission answer (status %d): %w", resp.StatusCode, err)
+	}
+	if !slices.Contains(allowed, out.Outcome) ||
+		(out.Outcome == AdmitOutcomeAdmitted && (out.RunID == "" || out.ConfigHash == "")) {
+		return AdmitResponse{}, fmt.Errorf("server: admission answer %q does not fit status %d", out.Outcome, resp.StatusCode)
+	}
+	return out, nil
 }
