@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -680,6 +682,32 @@ func TestResolvePointFaultStatuses(t *testing.T) {
 	})
 }
 
+// A witness path that cannot be examined (not merely absent) is a fault, not a
+// miss: the run may be held under that name.
+func TestResolvePointWitnessStatFaultIsUnreadable(t *testing.T) {
+	e := admitSetup(t)
+	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
+	const run = "r-0a0001"
+	e.witnessFor(t, "p-org", run)
+	if code, _, stderr := runPoint(e.ctl, "ops", "revoke", "--name", "p-org"); code != 0 {
+		t.Fatalf("revoke: %s", stderr)
+	}
+	if code, _, stderr := runPoint(e.ctl, "ops", "enroll", "--name", "p-new", "--issuer", admitIssuer, "--subject", "client-org", "--class", "org-operated"); code != 0 {
+		t.Fatalf("enroll: %s", stderr)
+	}
+	dir := filepath.Dir(points.WitnessPath(filepath.Dir(e.ctl), "p-org", run))
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.Stat(points.WitnessPath(filepath.Dir(e.ctl), "p-org", run)); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Skip("cannot make a witness path unreadable here (running as a privileged user?)")
+	}
+	if name, _, status := e.h.ResolvePoint(org, run); status != serve.ResolveUnreadable || name != "" {
+		t.Fatalf("got %q status=%v, want unreadable", name, status)
+	}
+}
+
 func TestResolvePointRefusesAPathShapedRunID(t *testing.T) {
 	e := admitSetup(t)
 	org := identity.Workload{Issuer: admitIssuer, Subject: "client-org"}
@@ -693,7 +721,7 @@ func TestResolvePointRefusesAPathShapedRunID(t *testing.T) {
 func TestResolvePointAdoptedLineageIsNotAuthoritative(t *testing.T) {
 	h := newAdmitHost(adoptedRoot(t).Ctl, filepath.Join(t.TempDir(), "runs"), time.Now())
 	name, _, status := h.ResolvePoint(identity.Workload{Issuer: admitIssuer, Subject: "client-org"}, "r-0a0001")
-	if status != serve.ResolveUnknown || name != "" {
+	if status != serve.ResolveAdopted || name != "" {
 		t.Fatalf("adopted: got %q status=%v", name, status)
 	}
 }

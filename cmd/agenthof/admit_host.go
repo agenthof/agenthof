@@ -109,7 +109,7 @@ func (h *admitHost) ResolvePoint(wl identity.Workload, runID string) (pointName 
 		return "", false, serve.ResolveUnreadable
 	}
 	if control.InAdoptedLineage(records) {
-		return "", false, serve.ResolveUnknown
+		return "", false, serve.ResolveAdopted
 	}
 	candidates := control.PointsForClient(records, wl.Issuer, wl.Subject)
 	if len(candidates) == 0 {
@@ -117,8 +117,16 @@ func (h *admitHost) ResolvePoint(wl identity.Workload, runID string) (pointName 
 	}
 	root := filepath.Dir(h.host.controlLog)
 	for _, c := range candidates {
-		if _, err := os.Stat(points.WitnessPath(root, c.Name, runID)); err == nil {
+		_, err := os.Stat(points.WitnessPath(root, c.Name, runID))
+		switch {
+		case err == nil:
 			return c.Name, c.Revoked, serve.ResolveOK
+		case errors.Is(err, fs.ErrNotExist):
+			// Not this name's run; try the client's next name.
+		default:
+			// A fault is not a miss: falling through would refuse a run this
+			// name may hold, on another name's ledger.
+			return "", false, serve.ResolveUnreadable
 		}
 	}
 	// candidates lists the currently enrolled names first.

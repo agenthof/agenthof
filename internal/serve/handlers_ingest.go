@@ -70,10 +70,14 @@ func (s *Server) pointForRun(w http.ResponseWriter, r *http.Request) (wl identit
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "control ledger busy; retry", http.StatusServiceUnavailable)
 	case ResolveUnreadable:
-		s.logger.Error("point resolution failed", "reason", "control ledger unreadable", "path", r.URL.Path)
+		s.logger.Error("point resolution failed", "reason", "control ledger or witness unreadable", "path", r.URL.Path)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 	default:
-		s.logger.Warn("point request refused", "reason", "caller is not an enrolled execution point", "path", r.URL.Path,
+		reason := "caller is not an enrolled execution point"
+		if status == ResolveAdopted {
+			reason = "this host's configuration is adopted; not an authoritative control plane"
+		}
+		s.logger.Warn("point request refused", "reason", reason, "path", r.URL.Path,
 			"point_subject", wl.Subject, "point_issuer", wl.Issuer)
 		admitAnswer(w, http.StatusUnauthorized, apiclient.AdmitOutcomeUnauthorized, "unauthorized")
 	}

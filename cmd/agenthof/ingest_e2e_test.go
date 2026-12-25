@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -411,5 +414,31 @@ func TestIngestEndToEndNameReownedByAnotherClientIsRefused(t *testing.T) {
 	}
 	if evs := r.s.witnessOf(t, r.id); len(evs) != 1 {
 		t.Fatalf("witness grew: %+v", evs)
+	}
+}
+
+// TestIngestEndToEndUnreadableWitnessIsAServerFaultNotARefusal: when a name's
+// witness cannot be examined, the report is a 500, not a 404, and no refusal
+// is ledgered on any name.
+func TestIngestEndToEndUnreadableWitnessIsAServerFaultNotARefusal(t *testing.T) {
+	old := admitIngestRun(t)
+	old.revoke(t, "p-org")
+	old.enroll(t, "p-new", subOrg)
+	dir := filepath.Dir(points.WitnessPath(old.s.root(), "p-org", old.id))
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.Stat(points.WitnessPath(old.s.root(), "p-org", old.id)); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Skip("cannot make a witness path unreadable here (running as a privileged user?)")
+	}
+	lines, _ := old.lines(t, "", old.started())
+	if code, _ := old.report(t, old.id, "1", lines); code != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500", code)
+	}
+	for _, name := range []string{"p-org", "p-new"} {
+		if _, _, err := points.ReadPointLedger(old.s.root(), name); err == nil {
+			t.Fatalf("a refusal was ledgered on %s", name)
+		}
 	}
 }

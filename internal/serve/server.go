@@ -64,7 +64,10 @@ type AdmitHost interface {
 	// invoker is the one the parent run was admitted for, never the request's.
 	AdmitChild(req AdmitChildRequest) AdmitChildResult
 	// ResolvePoint maps an authenticated execution-point client and a run id to
-	// the enrolled point name that holds the run's witness. runID must already
+	// one of the client's own enrolled point names: the one that holds the
+	// run's witness when there is one, else the client's current name (or its
+	// most recent, if revoked) so a refusal is recorded against the right
+	// point. runID must already
 	// be validated by the caller: it becomes part of a path. Unlike admission,
 	// a revoked point resolves (revoked=true): its report for a run admitted
 	// before the revocation is accepted and marked. status says whether the
@@ -78,9 +81,12 @@ type ResolveStatus int
 const (
 	// ResolveOK: the point resolved to a name.
 	ResolveOK ResolveStatus = iota
-	// ResolveUnknown: an unenrolled caller, or an adopted host. The request
-	// is refused with a fixed 401 and nothing is ledgered.
+	// ResolveUnknown: an unenrolled caller. The request is refused with a
+	// fixed 401 and nothing is ledgered.
 	ResolveUnknown
+	// ResolveAdopted: the host's configuration is adopted, so its enrolled
+	// set is not authoritative. Answered like ResolveUnknown.
+	ResolveAdopted
 	// ResolveBusy: the control ledger is locked; the point can retry.
 	ResolveBusy
 	// ResolveUnreadable: the control ledger could not be read.
