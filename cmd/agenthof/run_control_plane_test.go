@@ -22,17 +22,27 @@ import (
 
 const cpAdmittedRunID = "r-00112233445566ff"
 
+// cpChildRunID is the id the fake control plane admits a spawned child under:
+// distinct from the root's, as the real door's ids are.
+const cpChildRunID = "r-00112233445566aa"
+
 // fakeControlPlane stands in for the admission door: it records what it was
 // asked and answers with a canned status and envelope.
 type fakeControlPlane struct {
 	*httptest.Server
 	mu       sync.Mutex
 	hits     int
-	req      apiclient.AdmitRequest
-	invoker  string
-	point    string
-	respCode int
-	resp     apiclient.AdmitResponse
+	childHit int
+	childReq apiclient.AdmitChildRequest
+	// childCode/childResp, when set, replace the default admitted answer to a
+	// child admission.
+	childCode int
+	childResp apiclient.AdmitResponse
+	req       apiclient.AdmitRequest
+	invoker   string
+	point     string
+	respCode  int
+	resp      apiclient.AdmitResponse
 }
 
 func newFakeControlPlane(t *testing.T) *fakeControlPlane {
@@ -41,6 +51,21 @@ func newFakeControlPlane(t *testing.T) *fakeControlPlane {
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.URL.Path == "/v1/admit/child" {
+			// A spawned child is admitted too; it is not a root admission and
+			// must not disturb what the root's was recorded as.
+			f.childHit++
+			f.childReq = apiclient.AdmitChildRequest{}
+			_ = json.NewDecoder(r.Body).Decode(&f.childReq)
+			code, resp := http.StatusAccepted, apiclient.AdmitResponse{Outcome: apiclient.AdmitOutcomeAdmitted, RunID: cpChildRunID, ConfigHash: "sha256:test"}
+			if f.childCode != 0 {
+				code, resp = f.childCode, f.childResp
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
 		f.hits++
 		_ = json.NewDecoder(r.Body).Decode(&f.req)
 		f.invoker = r.Header.Get("Authorization")
@@ -61,6 +86,12 @@ func (f *fakeControlPlane) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.hits
+}
+
+func (f *fakeControlPlane) childCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.childHit
 }
 
 // cpEnv points the invoker verifier and the point's machine credential at

@@ -40,7 +40,20 @@ func TestAskControlPlaneAdmitsAsAskRootThenRunsUnderTheAdmittedID(t *testing.T) 
 	h := askAdoptedRoot(t)
 	cp := newFakeControlPlane(t)
 	logs := t.TempDir()
-	_, _, stderr := cpAsk(t, h.Ctl, logs, tok, "--control-plane", cp.URL, "--approve", "dev/generic-chat")
+	code, _, stderr := cpAsk(t, h.Ctl, logs, tok, "--control-plane", cp.URL, "--approve", "dev/generic-chat")
+	// The adopted host has no compartment supervisor, so the classifier pick
+	// is admitted centrally and then refused for want of compartments: the ask
+	// fails, and the refused child still has its own ledger under the id it
+	// was admitted under.
+	if code != 1 || !strings.Contains(stderr, reasonCompartmentUnavailable) {
+		t.Fatalf("ask exit %d, want 1 with the fixed compartment reason\n%s", code, stderr)
+	}
+	if cp.childCount() != 1 || cp.childReq.ParentRunID != cpAdmittedRunID || cp.childReq.Role != "router-chat" {
+		t.Fatalf("child admissions = %d, req %+v", cp.childCount(), cp.childReq)
+	}
+	if evs, _, err := engine.ReadLog(logs, cpChildRunID); err != nil || len(evs) != 1 || evs[0].Type != "run_refused" || evs[0].Binding.ParentRunID != cpAdmittedRunID {
+		t.Fatalf("child ledger under the admitted child id = %+v (%v)", evs, err)
+	}
 	if cp.count() != 1 {
 		t.Fatalf("admit called %d times\n%s", cp.count(), stderr)
 	}
