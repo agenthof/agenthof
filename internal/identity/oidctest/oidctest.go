@@ -13,7 +13,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // NewKey generates the RSA key an issuer signs with.
@@ -26,9 +29,30 @@ func NewKey(t testing.TB) *rsa.PrivateKey {
 	return key
 }
 
+// ClientCredentials configures the machine client an issuer accepts at its
+// token endpoint: the client authenticates with HTTP Basic (client_secret_basic)
+// and receives a signed JWT for Audience whose subject is Subject, valid for
+// ExpiresIn seconds, and which carries no email.
+type ClientCredentials struct {
+	ID, Secret, Audience, Subject string
+	ExpiresIn                     int
+}
+
 // NewServer serves OIDC discovery and a JWKS backed by key. Its URL is the
-// issuer. It is closed with the test.
+// issuer. It is closed with the test. Its token endpoint grants nothing.
 func NewServer(t testing.TB, key *rsa.PrivateKey) *httptest.Server {
+	t.Helper()
+	return newServer(t, key, nil)
+}
+
+// NewServerWithClient is NewServer whose token endpoint also honors the
+// client_credentials grant for the one client cc describes.
+func NewServerWithClient(t testing.TB, key *rsa.PrivateKey, cc ClientCredentials) *httptest.Server {
+	t.Helper()
+	return newServer(t, key, &cc)
+}
+
+func newServer(t testing.TB, key *rsa.PrivateKey, cc *ClientCredentials) *httptest.Server {
 	t.Helper()
 
 	mux := http.NewServeMux()
@@ -58,6 +82,46 @@ func NewServer(t testing.TB, key *rsa.PrivateKey) *httptest.Server {
 		})
 	})
 
+	var minted atomic.Int64
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fail := func(status int, code string) {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": code})
+		}
+		if cc == nil || r.Method != http.MethodPost {
+			fail(http.StatusBadRequest, "unsupported_grant_type")
+			return
+		}
+		if err := r.ParseForm(); err != nil || r.PostForm.Get("grant_type") != "client_credentials" {
+			fail(http.StatusBadRequest, "unsupported_grant_type")
+			return
+		}
+		// RFC 6749 §2.3.1: the client form-urlencodes both before Basic.
+		id, secret, ok := r.BasicAuth()
+		if ok {
+			id, _ = url.QueryUnescape(id)
+			secret, _ = url.QueryUnescape(secret)
+		}
+		if !ok || id != cc.ID || secret != cc.Secret {
+			fail(http.StatusUnauthorized, "invalid_client")
+			return
+		}
+		now := time.Now()
+		tok := sign(t, key, map[string]any{
+			"iss": srv.URL,
+			"aud": []string{cc.Audience},
+			"sub": cc.Subject,
+			"iat": now.Unix(),
+			"exp": now.Add(time.Duration(cc.ExpiresIn) * time.Second).Unix(),
+			// Each token is distinct, so a re-mint is observable.
+			"jti": minted.Add(1),
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": tok, "token_type": "Bearer", "expires_in": cc.ExpiresIn,
+		})
+	})
+
 	return srv
 }
 
@@ -83,8 +147,12 @@ func MintToken(t testing.TB, key *rsa.PrivateKey, claims map[string]any) string 
 	if _, ok := withDefaults["email_verified"]; !ok {
 		withDefaults["email_verified"] = true
 	}
-	claims = withDefaults
+	return sign(t, key, withDefaults)
+}
 
+// sign signs claims exactly as given, with no person defaults.
+func sign(t testing.TB, key *rsa.PrivateKey, claims map[string]any) string {
+	t.Helper()
 	header := map[string]any{"alg": "RS256", "kid": "test", "typ": "JWT"}
 	headerJSON, err := json.Marshal(header)
 	if err != nil {
