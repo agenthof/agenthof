@@ -159,7 +159,7 @@ func TestAdmittedInvokerZeroLengthWitnessIsBusy(t *testing.T) {
 	noInvoker(t, inv, found)
 }
 
-func TestAdmittedInvokerBrokenChainIsAnError(t *testing.T) {
+func TestAdmittedInvokerBrokenFirstRecordIsAnError(t *testing.T) {
 	root := t.TempDir()
 	w := issuedWitness(t, root, "p1", "run-0001", "sub-1", "iss")
 	if err := w.AppendReportReceived(1, "h1", time.Now(), false, false); err != nil {
@@ -243,5 +243,31 @@ func TestAdmittedInvokerErrorsCarryNoHostPath(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "/") {
 		t.Errorf("error leaks a host path: %v", err)
+	}
+}
+
+func TestAdmittedInvokerChainBrokenAfterFirstRecordStillNamesInvoker(t *testing.T) {
+	root := t.TempDir()
+	w := issuedWitness(t, root, "p1", "run-0001", "sub-1", "iss")
+	for i, h := range []string{"h-second", "h-third"} {
+		if err := w.AppendReportReceived(i+1, h, time.Now(), false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = w.Close()
+	path := WitnessPath(root, "p1", "run-0001")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.Replace(data, []byte("h-second"), []byte("h-forged"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, rerr := ReadWitness(root, "p1", "run-0001"); rerr == nil {
+		t.Fatal("fixture chain is not broken")
+	}
+	inv, point, found, err := AdmittedInvoker(root, "run-0001")
+	if err != nil || !found || point != "p1" || inv.Subject != "sub-1" || inv.Issuer != "iss" {
+		t.Fatalf("inv=%+v point=%q found=%v err=%v", inv, point, found, err)
 	}
 }

@@ -1,9 +1,11 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -225,5 +227,74 @@ func TestPointRunRoutesAbsentWithoutAdmit(t *testing.T) {
 	// Existing reads are unchanged.
 	if resp, _ := ts.do(t, http.MethodGet, "/v1/runs", goodToken, nil); resp.StatusCode != 200 {
 		t.Errorf("GET /v1/runs: %d", resp.StatusCode)
+	}
+}
+
+// tamperWitness rewrites old to new in the run's witness file.
+func tamperWitness(t *testing.T, p *pointsFixture, old, repl string) {
+	t.Helper()
+	path := points.WitnessPath(p.root, "p1", pointRunID)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte(old)) {
+		t.Fatalf("%q not in witness", old)
+	}
+	if err := os.WriteFile(path, bytes.Replace(data, []byte(old), []byte(repl), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// appendTwoReceipts adds two receipts and closes the log, so the admission is
+// followed by two further records.
+func appendTwoReceipts(t *testing.T, w *points.WitnessLog) {
+	t.Helper()
+	for i, h := range []string{"h-second", "h-third"} {
+		if err := w.AppendReportReceived(i+1, h, time.Now(), false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = w.Close()
+}
+
+func TestPointRunBrokenChainAfterAdmissionIsReportedBrokenToItsInvoker(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	w := p.admitRun(t, pointRunID, testInvoker)
+	appendTwoReceipts(t, w)
+	tamperWitness(t, p, "h-second", "h-forged")
+
+	resp, body := p.get(t, pointRunID)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var v apiclient.PointRunView
+	if err := json.Unmarshal(body, &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Witnessed.Integrity != points.IntegrityBroken || v.Witnessed.Class != "standard" {
+		t.Errorf("witnessed = %+v", v.Witnessed)
+	}
+}
+
+func TestPointRunBrokenChainStaysForbiddenToAnotherInvoker(t *testing.T) {
+	other := identity.Invoker{Subject: "sub-other", Issuer: testInvoker.Issuer}
+	p := newPointsFixture(t, fixedAuth{other})
+	w := p.admitRun(t, pointRunID, testInvoker)
+	appendTwoReceipts(t, w)
+	tamperWitness(t, p, "h-second", "h-forged")
+	if resp, body := p.get(t, pointRunID); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+}
+
+func TestPointRunBrokenFirstRecordIsNeverShown(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	w := p.admitRun(t, pointRunID, testInvoker)
+	appendTwoReceipts(t, w)
+	tamperWitness(t, p, "cfg1", "cfg9")
+	resp, body := p.get(t, pointRunID)
+	if resp.StatusCode == http.StatusOK || strings.Contains(string(body), "analyst") || strings.Contains(string(body), "cfg") {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
 	}
 }

@@ -135,6 +135,8 @@ func TestAuditServerPointRunExitCodesMatchThePlainAudit(t *testing.T) {
 		{"witnessed gap", pointView("intact", "gap", ""), exitGap},
 		{"witnessed unterminated", pointView("intact", "unterminated", ""), exitUnterminated},
 		{"broken chain", pointView("broken", "", ""), 1},
+		{"intact with no verdict", pointView("intact", "", ""), exitUnterminated},
+		{"intact with an unknown verdict", pointView("intact", "mystery", ""), exitUnterminated},
 		// The point's own claim never drives the exit code.
 		{"reported gap alone", pointView("intact", "complete", "gap"), 0},
 	}
@@ -168,5 +170,22 @@ func TestAuditServerPointRunTransportRefusals(t *testing.T) {
 				t.Fatalf("exit %d %q", code, out.String())
 			}
 		})
+	}
+}
+
+func TestAuditServerPointRunPrintsTheServersReasonFor503(t *testing.T) {
+	for _, c := range []struct{ body, want, notWant string }{
+		{"identity provider unavailable", "identity provider unavailable", "being written"},
+		{"run is being written; retry", "being written", "identity provider"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, c.body, http.StatusServiceUnavailable)
+		}))
+		var out bytes.Buffer
+		code := cmdAudit([]string{"r-1", "--server", srv.URL, "--token", "t"}, &out)
+		srv.Close()
+		if code != 1 || !strings.Contains(out.String(), c.want) || strings.Contains(out.String(), c.notWant) || !strings.Contains(out.String(), "try again") {
+			t.Errorf("body %q: exit %d %q", c.body, code, out.String())
+		}
 	}
 }

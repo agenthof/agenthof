@@ -38,7 +38,11 @@ func auditPointRun(base, token, runID string, out io.Writer) (pointRunOutcome, i
 	case errors.Is(err, apiclient.ErrUnauthorized):
 		_, _ = fmt.Fprintln(out, "audit: the server rejected the token; pass a current one with --token (or AGENTHOF_TOKEN)")
 	case errors.As(err, &retry):
-		_, _ = fmt.Fprintln(out, "audit: the run's record is being written; try again shortly")
+		reason := retry.Body
+		if reason == "" {
+			reason = fmt.Sprintf("server answered %d", retry.Code)
+		}
+		_, _ = fmt.Fprintf(out, "audit: %s; try again shortly\n", reason)
 	default:
 		_, _ = fmt.Fprintf(out, "audit: %v\n", err)
 	}
@@ -47,7 +51,8 @@ func auditPointRun(base, token, runID string, out io.Writer) (pointRunOutcome, i
 
 // pointRunExit maps the WITNESSED class to the exit codes the plain audit
 // uses: broken integrity 1, gap exitGap, unterminated or in flight
-// exitUnterminated, else 0. The reported class never drives the exit code: it
+// exitUnterminated, complete 0. An intact view with no recognised witnessed
+// verdict fails closed as unterminated, never as success. The reported class never drives the exit code: it
 // is the point's own claim, not a finding of the control plane.
 func pointRunExit(v apiclient.PointRunView) int {
 	if v.Witnessed.Integrity != points.IntegrityIntact {
@@ -56,10 +61,10 @@ func pointRunExit(v apiclient.PointRunView) int {
 	switch v.Witnessed.Verdict {
 	case apiclient.CompletenessGap:
 		return exitGap
-	case apiclient.CompletenessUnterminated, apiclient.CompletenessInFlight:
-		return exitUnterminated
+	case apiclient.CompletenessComplete:
+		return 0
 	}
-	return 0
+	return exitUnterminated
 }
 
 // renderPointRun prints the two evidence classes of a served point run, each

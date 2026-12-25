@@ -21,7 +21,9 @@ var ErrWitnessBusy = errors.New("points: witness ledger is being written; retry"
 // found is false (and err nil) when no point holds a witness for the run. A
 // torn tail after an intact admission does not matter (the first record is
 // immutable and chain-verified); a missing or torn first record returns
-// ErrWitnessBusy; a broken chain is returned as the ledger error. An invoker is
+// ErrWitnessBusy; a chain whose first record no later record verifies is returned as the ledger
+// error, while one broken after a verified first record still yields the
+// invoker (the verify step reports the break). An invoker is
 // never returned unless the first record is this run's admission and names a
 // subject and issuer. Errors carry no host filesystem path. runID must be a safe name; it is only ever joined through
 // WitnessPath.
@@ -70,7 +72,15 @@ func AdmittedInvoker(root, runID string) (inv identity.Invoker, point string, fo
 		default:
 			var be *ledger.ChainBrokenError
 			if errors.As(rerr, &be) {
-				return identity.Invoker{}, "", false, rerr
+				// A record is verified by the one after it, so the first is
+				// verified only once a second links to it. Then the admission
+				// is intact: the invoker is still known, and the caller's
+				// verify step reports the break. Otherwise nothing is
+				// trusted and the break is returned.
+				if len(wevs) < 2 {
+					return identity.Invoker{}, "", false, rerr
+				}
+				break
 			}
 			return identity.Invoker{}, "", false, errors.New("points: cannot read the witness ledger")
 		}

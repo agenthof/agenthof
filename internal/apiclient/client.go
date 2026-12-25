@@ -706,7 +706,7 @@ func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
 }
 
 // ErrForbidden is a 403 from the point-run read: the run belongs to another
-// invoker (or does not exist for this caller). The body is never echoed.
+// invoker. The body is never echoed.
 var ErrForbidden = errors.New("server: forbidden")
 
 // ErrNotFound is a 404 from the point-run read: no such run.

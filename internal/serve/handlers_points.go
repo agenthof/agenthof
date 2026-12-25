@@ -59,7 +59,9 @@ func (s *Server) getPointRun(w http.ResponseWriter, r *http.Request, inv identit
 			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
 			continue
 		}
-		if res.Witnessed.Integrity != points.IntegrityBroken {
+		if res.Witnessed.Integrity == points.IntegrityBroken {
+			s.logger.Error("point run witness ledger is broken", "run", id)
+		} else {
 			rep := completeness.CheckWitness(wevs)
 			res.SetWitnessVerdict(rep.Verdict, rep.Detail)
 		}

@@ -210,7 +210,7 @@ func TestAuditViaServerAnchorExits(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			var out bytes.Buffer
-			if code := auditViaServer(srv.URL, "tok", "r-x", &out); code != tc.want {
+			if code := auditPlainViaServer(srv.URL, "tok", "r-x", &out); code != tc.want {
 				t.Fatalf("exit %d, want %d\n%s", code, tc.want, out.String())
 			}
 		})
@@ -233,7 +233,7 @@ func TestAuditViaServerWithoutAnchorHeader(t *testing.T) {
 			_, _ = w.Write([]byte("run r-x\n"))
 		}))
 		var out bytes.Buffer
-		if code := auditViaServer(srv.URL, "tok", "r-x", &out); code != tc.want {
+		if code := auditPlainViaServer(srv.URL, "tok", "r-x", &out); code != tc.want {
 			t.Errorf("completeness %s, no anchor header: exit %d, want %d", tc.completeness, code, tc.want)
 		}
 		srv.Close()
