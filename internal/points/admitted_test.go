@@ -1,9 +1,11 @@
 package points
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,11 +14,15 @@ import (
 	"github.com/agenthof/agenthof/internal/ledger"
 )
 
-func TestAdmittedInvokerFindsWitnessedRun(t *testing.T) {
-	root := t.TempDir()
-	b := testBinding()
-	b.Invoker = identity.Invoker{Subject: "sub-1", Issuer: "https://idp.example.com", Email: "dana@example.com"}
-	w, err := OpenWitness(root, "p1", b)
+// issuedWitness writes an admitted witness for runID under point, bound to an
+// invoker with the given subject and issuer, and returns the open log.
+func issuedWitness(t *testing.T, root, point, runID, subject, issuer string) *WitnessLog {
+	t.Helper()
+	b := engine.Binding{
+		Invoker: identity.Invoker{Subject: subject, Issuer: issuer, Email: "dana@example.com"},
+		Role:    "analyst", Workflow: "report", RunID: runID,
+	}
+	w, err := OpenWitness(root, point, b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,11 +30,23 @@ func TestAdmittedInvokerFindsWitnessedRun(t *testing.T) {
 	if err := w.AppendAdmitted("cfg1", "standard", "inst1", exp, exp.Add(time.Minute), false); err != nil {
 		t.Fatal(err)
 	}
+	return w
+}
+
+func noInvoker(t *testing.T, inv identity.Invoker, found bool) {
+	t.Helper()
+	if found || inv.Subject != "" || inv.Issuer != "" {
+		t.Fatalf("returned an invoker: %+v found=%v", inv, found)
+	}
+}
+
+func TestAdmittedInvokerFindsWitnessedRun(t *testing.T) {
+	root := t.TempDir()
+	w := issuedWitness(t, root, "p1", "run-0001", "sub-1", "https://idp.example.com")
 	_ = w.Close()
 	// A second, unrelated point must not disturb the scan.
-	if _, err := OpenWitness(root, "p2", engine.Binding{Invoker: identity.Invoker{Subject: "x"}, RunID: "run-0002"}); err != nil {
-		t.Fatal(err)
-	}
+	w2 := issuedWitness(t, root, "p2", "run-0002", "sub-2", "https://idp.example.com")
+	_ = w2.Close()
 
 	inv, point, found, err := AdmittedInvoker(root, "run-0001")
 	if err != nil || !found || point != "p1" {
@@ -44,7 +62,7 @@ func TestAdmittedInvokerUnknownRunAndNoPoints(t *testing.T) {
 	if _, _, found, err := AdmittedInvoker(root, "run-0001"); found || err != nil {
 		t.Fatalf("no points dir: found=%v err=%v", found, err)
 	}
-	admittedWitness(t, root).Close()
+	_ = issuedWitness(t, root, "p1", "run-0001", "s", "i").Close()
 	if _, _, found, err := AdmittedInvoker(root, "run-9999"); found || err != nil {
 		t.Fatalf("unknown id: found=%v err=%v", found, err)
 	}
@@ -52,23 +70,19 @@ func TestAdmittedInvokerUnknownRunAndNoPoints(t *testing.T) {
 
 func TestAdmittedInvokerRejectsEscapingRunID(t *testing.T) {
 	root := t.TempDir()
-	admittedWitness(t, root).Close()
-	// A decoy that a traversal would reach.
-	if err := os.MkdirAll(filepath.Join(root, "points", "p1", "witness"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	_ = issuedWitness(t, root, "p1", "run-0001", "s", "i").Close()
 	for _, id := range []string{"../p1/witness/run-0001", "..", "a/b", "", `a\b`, "run-0001/../run-0001"} {
 		inv, _, found, err := AdmittedInvoker(root, id)
-		if !errors.Is(err, ErrBadName) || found || inv.Subject != "" {
-			t.Errorf("id %q: inv=%+v found=%v err=%v; want ErrBadName", id, inv, found, err)
+		if !errors.Is(err, ErrBadName) {
+			t.Errorf("id %q: err=%v; want ErrBadName", id, err)
 		}
+		noInvoker(t, inv, found)
 	}
 }
 
 func TestAdmittedInvokerSkipsNonPointEntries(t *testing.T) {
 	root := t.TempDir()
-	admittedWitness(t, root).Close()
-	// A stray file and an oddly named directory under points/ are ignored.
+	_ = issuedWitness(t, root, "p1", "run-0001", "s", "i").Close()
 	if err := os.WriteFile(filepath.Join(root, "points", "stray"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -80,9 +94,10 @@ func TestAdmittedInvokerSkipsNonPointEntries(t *testing.T) {
 	}
 }
 
-func TestAdmittedInvokerNeverYieldsInvokerFromNonAdmission(t *testing.T) {
+func TestAdmittedInvokerNonAdmissionFirstRecord(t *testing.T) {
 	root := t.TempDir()
-	w, err := OpenWitness(root, "p1", testBinding())
+	w, err := OpenWitness(root, "p1", engine.Binding{
+		Invoker: identity.Invoker{Subject: "s", Issuer: "i"}, RunID: "run-0001"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,30 +105,63 @@ func TestAdmittedInvokerNeverYieldsInvokerFromNonAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = w.Close()
-	inv, _, found, _ := AdmittedInvoker(root, "run-0001")
-	if found || inv.Subject != "" {
-		t.Fatalf("non-admission first record produced inv=%+v found=%v", inv, found)
+	inv, _, found, err := AdmittedInvoker(root, "run-0001")
+	if err != nil {
+		t.Fatalf("err=%v", err)
 	}
+	noInvoker(t, inv, found)
 }
 
-func TestAdmittedInvokerTornTailIsRetryable(t *testing.T) {
+func TestAdmittedInvokerTornTailKeepsAdmission(t *testing.T) {
 	root := t.TempDir()
-	admittedWitness(t, root).Close()
+	_ = issuedWitness(t, root, "p1", "run-0001", "sub-1", "iss").Close()
 	f, err := os.OpenFile(WitnessPath(root, "p1", "run-0001"), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = f.WriteString(`{"prev":"x","kind":"run_cl`)
 	_ = f.Close()
-	inv, _, found, err := AdmittedInvoker(root, "run-0001")
-	if !errors.Is(err, ErrWitnessBusy) || found || inv.Subject != "" {
-		t.Fatalf("inv=%+v found=%v err=%v; want ErrWitnessBusy", inv, found, err)
+	inv, point, found, err := AdmittedInvoker(root, "run-0001")
+	if err != nil || !found || point != "p1" || inv.Subject != "sub-1" || inv.Issuer != "iss" {
+		t.Fatalf("inv=%+v point=%q found=%v err=%v", inv, point, found, err)
 	}
+}
+
+func TestAdmittedInvokerTornFirstLineIsBusy(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "points", "p1", "witness")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run-0001.jsonl"), []byte(`{"prev":"","kind":"run_adm`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, _, found, err := AdmittedInvoker(root, "run-0001")
+	if !errors.Is(err, ErrWitnessBusy) {
+		t.Fatalf("err=%v; want ErrWitnessBusy", err)
+	}
+	noInvoker(t, inv, found)
+}
+
+func TestAdmittedInvokerZeroLengthWitnessIsBusy(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "points", "p1", "witness")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run-0001.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, _, found, err := AdmittedInvoker(root, "run-0001")
+	if !errors.Is(err, ErrWitnessBusy) {
+		t.Fatalf("err=%v; want ErrWitnessBusy", err)
+	}
+	noInvoker(t, inv, found)
 }
 
 func TestAdmittedInvokerBrokenChainIsAnError(t *testing.T) {
 	root := t.TempDir()
-	w := admittedWitness(t, root)
+	w := issuedWitness(t, root, "p1", "run-0001", "sub-1", "iss")
 	if err := w.AppendReportReceived(1, "h1", time.Now(), false, false); err != nil {
 		t.Fatal(err)
 	}
@@ -123,19 +171,77 @@ func TestAdmittedInvokerBrokenChainIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Corrupt the first record's content, keeping line structure.
-	for i := range data {
-		if data[i] == 'c' { // inside "cfg1"/"config" text of record 1
-			data[i] = 'd'
-			break
-		}
+	// Change a value (independent of JSON field order) in the first record.
+	if !bytes.Contains(data, []byte("sub-1")) {
+		t.Fatal("subject not found in witness")
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := os.WriteFile(path, bytes.Replace(data, []byte("sub-1"), []byte("sub-9"), 1), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	inv, _, found, err := AdmittedInvoker(root, "run-0001")
 	var be *ledger.ChainBrokenError
-	if !errors.As(err, &be) || errors.Is(err, ErrWitnessBusy) || found || inv.Subject != "" {
-		t.Fatalf("inv=%+v found=%v err=%v; want *ChainBrokenError", inv, found, err)
+	if !errors.As(err, &be) || errors.Is(err, ErrWitnessBusy) {
+		t.Fatalf("err=%v; want *ChainBrokenError", err)
+	}
+	noInvoker(t, inv, found)
+}
+
+func TestAdmittedInvokerRejectsAdmissionBoundToAnotherRun(t *testing.T) {
+	root := t.TempDir()
+	_ = issuedWitness(t, root, "p1", "run-000Y", "sub-y", "iss").Close()
+	// File named for X holds the admission of Y.
+	data, err := os.ReadFile(WitnessPath(root, "p1", "run-000Y"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(WitnessPath(root, "p1", "run-000X"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv, _, found, err := AdmittedInvoker(root, "run-000X")
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	noInvoker(t, inv, found)
+}
+
+func TestAdmittedInvokerNeverReturnsBlankIdentity(t *testing.T) {
+	for _, c := range []struct{ name, sub, iss string }{
+		{"blank subject", "", "iss"}, {"blank issuer", "sub", ""}, {"both blank", "", ""},
+	} {
+		root := t.TempDir()
+		_ = issuedWitness(t, root, "p1", "run-0001", c.sub, c.iss).Close()
+		inv, _, found, err := AdmittedInvoker(root, "run-0001")
+		if err != nil {
+			t.Fatalf("%s: err=%v", c.name, err)
+		}
+		if found || inv.Subject != "" || inv.Issuer != "" {
+			t.Errorf("%s: inv=%+v found=%v", c.name, inv, found)
+		}
+	}
+}
+
+func TestAdmittedInvokerSameRunUnderTwoPointsIsAnError(t *testing.T) {
+	root := t.TempDir()
+	_ = issuedWitness(t, root, "p1", "run-0001", "sub-1", "iss").Close()
+	_ = issuedWitness(t, root, "p2", "run-0001", "sub-2", "iss").Close()
+	inv, _, found, err := AdmittedInvoker(root, "run-0001")
+	if err == nil {
+		t.Fatal("no error for a run witnessed under two points")
+	}
+	noInvoker(t, inv, found)
+}
+
+func TestAdmittedInvokerErrorsCarryNoHostPath(t *testing.T) {
+	root := t.TempDir()
+	// points exists as a file, so listing it fails with a path-bearing error.
+	if err := os.WriteFile(filepath.Join(root, "points"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := AdmittedInvoker(root, "run-0001")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "/") {
+		t.Errorf("error leaks a host path: %v", err)
 	}
 }

@@ -11,17 +11,19 @@ import (
 	"github.com/agenthof/agenthof/internal/ledger"
 )
 
-// ErrWitnessBusy: the run's witness ledger could not be read whole right now,
-// typically because an append is in flight. The condition is transient; the
+// ErrWitnessBusy is returned when the run's admission record cannot be read
+// yet, typically because it is being written. The condition is transient; the
 // caller may retry.
 var ErrWitnessBusy = errors.New("points: witness ledger is being written; retry")
 
 // AdmittedInvoker finds the witness ledger for runID under any enrolled point
 // and returns the invoker its run_admitted record binds, with the point name.
 // found is false (and err nil) when no point holds a witness for the run. A
-// torn tail returns ErrWitnessBusy; a broken chain is returned as the ledger
-// error. An invoker is never returned unless the first record is the
-// admission. runID must be a safe name; it is only ever joined through
+// torn tail after an intact admission does not matter (the first record is
+// immutable and chain-verified); a missing or torn first record returns
+// ErrWitnessBusy; a broken chain is returned as the ledger error. An invoker is
+// never returned unless the first record is this run's admission and names a
+// subject and issuer. Errors carry no host filesystem path. runID must be a safe name; it is only ever joined through
 // WitnessPath.
 func AdmittedInvoker(root, runID string) (inv identity.Invoker, point string, found bool, err error) {
 	if err := checkName(runID); err != nil {
@@ -32,7 +34,7 @@ func AdmittedInvoker(root, runID string) (inv identity.Invoker, point string, fo
 		if errors.Is(err, fs.ErrNotExist) {
 			return identity.Invoker{}, "", false, nil
 		}
-		return identity.Invoker{}, "", false, fmt.Errorf("points: list enrolled points: %w", err)
+		return identity.Invoker{}, "", false, errors.New("points: cannot read the points namespace")
 	}
 	holder := ""
 	for _, e := range entries {
@@ -43,7 +45,7 @@ func AdmittedInvoker(root, runID string) (inv identity.Invoker, point string, fo
 			if errors.Is(serr, fs.ErrNotExist) {
 				continue
 			}
-			return identity.Invoker{}, "", false, fmt.Errorf("points: stat witness: %w", serr)
+			return identity.Invoker{}, "", false, errors.New("points: cannot read the points namespace")
 		}
 		if holder != "" {
 			return identity.Invoker{}, "", false, fmt.Errorf("points: run %s has a witness under more than one point", runID)
@@ -56,16 +58,31 @@ func AdmittedInvoker(root, runID string) (inv identity.Invoker, point string, fo
 	wevs, _, rerr := ReadWitness(root, holder, runID)
 	if rerr != nil {
 		var te *ledger.TornError
-		if errors.As(rerr, &te) {
-			return identity.Invoker{}, "", false, ErrWitnessBusy
-		}
-		if errors.Is(rerr, fs.ErrNotExist) {
+		switch {
+		case errors.As(rerr, &te):
+			// A torn tail leaves the verified prefix usable; only an
+			// unreadable first record means the admission is mid-write.
+			if len(wevs) == 0 {
+				return identity.Invoker{}, "", false, ErrWitnessBusy
+			}
+		case errors.Is(rerr, fs.ErrNotExist):
 			return identity.Invoker{}, "", false, nil
+		default:
+			var be *ledger.ChainBrokenError
+			if errors.As(rerr, &be) {
+				return identity.Invoker{}, "", false, rerr
+			}
+			return identity.Invoker{}, "", false, errors.New("points: cannot read the witness ledger")
 		}
-		return identity.Invoker{}, "", false, rerr
 	}
-	if len(wevs) == 0 || wevs[0].Kind != KindRunAdmitted {
+	if len(wevs) == 0 {
+		// Created but not yet written: the admission is still to come.
+		return identity.Invoker{}, "", false, ErrWitnessBusy
+	}
+	adm := wevs[0]
+	if adm.Kind != KindRunAdmitted || adm.Binding.RunID != runID ||
+		adm.Binding.Invoker.Subject == "" || adm.Binding.Invoker.Issuer == "" {
 		return identity.Invoker{}, "", false, nil
 	}
-	return wevs[0].Binding.Invoker, holder, true, nil
+	return adm.Binding.Invoker, holder, true, nil
 }
