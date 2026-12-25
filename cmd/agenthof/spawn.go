@@ -87,6 +87,12 @@ type runDeps struct {
 	// each spawned child — stamps it, because a child's provenance is its
 	// root's request.
 	origin *engine.Origin
+	// controlPlane is the base URL of the control plane that admitted this
+	// run, and point resolves the execution point's own machine token for
+	// it. Both are set only when the run executes under a remote control
+	// plane; empty/nil means the run is purely local.
+	controlPlane string
+	point        func(context.Context) (string, error)
 }
 
 func newRunDeps(cfg config.Config, reg *registry.Registry, b broker.Broker, logger *slog.Logger, logDir, artifactDir, configHash, subjectToken string, sup refspawn.Provisioner) *runDeps {
