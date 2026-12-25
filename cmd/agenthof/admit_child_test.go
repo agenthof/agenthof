@@ -554,7 +554,7 @@ func TestAdmitChildConcurrentRefusalsKeepTheParentChainWhole(t *testing.T) {
 func TestAdmitChildConcurrentAdmissionsKeepEveryWitnessWhole(t *testing.T) {
 	e := childEnv(t)
 	root := e.root(t)
-	const n = 4 // the whole tree budget (max_total_spawns)
+	const n = 4 // the parent's whole budget (max_total_spawns)
 	var wg sync.WaitGroup
 	res := make([]serve.AdmitChildResult, n)
 	for i := range n {
@@ -580,7 +580,7 @@ func TestAdmitChildConcurrentAdmissionsKeepEveryWitnessWhole(t *testing.T) {
 	}
 }
 
-// wantTotalSpawnsRefused asserts the tree-total cap refused the request and
+// wantTotalSpawnsRefused asserts the per-run spawn cap refused the request and
 // recorded it on the asking parent.
 func (e *admitEnv) wantTotalSpawnsRefused(t *testing.T, got serve.AdmitChildResult, parent string) {
 	t.Helper()
@@ -616,22 +616,66 @@ func TestAdmitChildTotalSpawnCapRefusesTheNextAndNeverRefunds(t *testing.T) {
 	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
 }
 
-func TestAdmitChildTotalSpawnCapCountsTheWholeTreeAndOnlyThatTree(t *testing.T) {
+// capEnv is a child fixture with the given depth and per-run spawn caps.
+func capEnv(t *testing.T, depth, total string) *admitEnv {
+	t.Helper()
 	extra := childExtra()
-	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_depth: 1", "max_depth: 2", 1)
-	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_total_spawns: 4", "max_total_spawns: 3", 1)
-	e := admitSetupWith(t, extra)
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_depth: 1", "max_depth: "+depth, 1)
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_total_spawns: 4", "max_total_spawns: "+total, 1)
+	return admitSetupWith(t, extra)
+}
+
+// The cap is per run: each parent may admit max_total_spawns direct children,
+// so a tree is not capped at that number overall.
+func TestAdmitChildTotalSpawnCapIsPerRunNotPerTree(t *testing.T) {
+	e := capEnv(t, "2", "2")
+	root := e.root(t)
+	var kids []serve.AdmitChildResult
+	for range 2 {
+		k := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
+		if !k.OK {
+			t.Fatalf("root's child: %+v", k)
+		}
+		kids = append(kids, k)
+	}
+	for _, k := range kids {
+		for i := range 2 {
+			if g := e.h.AdmitChild(childOf(k.ChildRunID, "kid", "kid-wf")); !g.OK {
+				t.Fatalf("grandchild %d of %s: %+v", i, k.ChildRunID, g)
+			}
+		}
+	}
+	if n := e.witnessCount(t); n != 1+2+4 {
+		t.Fatalf("%d witnesses, want 7", n)
+	}
+	// Every parent is now at its own cap.
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(kids[0].ChildRunID, "kid", "kid-wf")), kids[0].ChildRunID)
+}
+
+// Only a parent's direct children count against it: its descendants, its
+// siblings' children and another tree's runs do not.
+func TestAdmitChildTotalSpawnCapCountsOnlyTheAskingParentsDirectChildren(t *testing.T) {
+	e := capEnv(t, "2", "2")
 	root := e.root(t)
 	k1 := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
-	g1 := e.h.AdmitChild(childOf(k1.ChildRunID, "kid", "kid-wf"))
 	k2 := e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf"))
-	if !k1.OK || !g1.OK || !k2.OK {
-		t.Fatalf("k1=%+v g1=%+v k2=%+v", k1, g1, k2)
+	if !k1.OK || !k2.OK {
+		t.Fatalf("k1=%+v k2=%+v", k1, k2)
 	}
-	// Three descendants at two depths fill the tree: a request from the root
-	// and one from a deep descendant are both refused.
-	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(root.RunID, "kid", "kid-wf")), root.RunID)
-	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(k2.ChildRunID, "kid", "kid-wf")), k2.ChildRunID)
+	// k1 fills its own cap.
+	for i := range 2 {
+		if g := e.h.AdmitChild(childOf(k1.ChildRunID, "kid", "kid-wf")); !g.OK {
+			t.Fatalf("k1 child %d: %+v", i, g)
+		}
+	}
+	e.wantTotalSpawnsRefused(t, e.h.AdmitChild(childOf(k1.ChildRunID, "kid", "kid-wf")), k1.ChildRunID)
+	// Its cousin k2 is unaffected by k1's children, and by the root's two.
+	for i := range 2 {
+		if g := e.h.AdmitChild(childOf(k2.ChildRunID, "kid", "kid-wf")); !g.OK {
+			t.Fatalf("k2 child %d: %+v", i, g)
+		}
+	}
 	// A second root of the same point is another tree with its own budget.
 	root2 := e.root(t)
 	if got := e.h.AdmitChild(childOf(root2.RunID, "kid", "kid-wf")); !got.OK {
@@ -754,30 +798,19 @@ func TestAdmitChildRefusalsAreBoundedOnTheParent(t *testing.T) {
 	}
 }
 
-func TestTreeSpawnCountFailsClosedOnWhatItCannotSettle(t *testing.T) {
+func TestDirectChildCountCountsOnlyTheParentsChildrenAndFailsClosed(t *testing.T) {
 	k := func(id, parent string) points.AdmissionLink {
 		return points.AdmissionLink{RunID: id, ParentRunID: parent, Known: true}
 	}
-	t.Run("counts descendants, not the root or other trees", func(t *testing.T) {
-		got, err := treeSpawnCount([]points.AdmissionLink{k("r", ""), k("a", "r"), k("b", "a"), k("r2", ""), k("c", "r2")}, "a")
-		if err != nil || got != 2 {
-			t.Fatalf("got %d, %v", got, err)
+	t.Run("counts direct children, not the root, descendants or other trees", func(t *testing.T) {
+		got := directChildCount([]points.AdmissionLink{k("r", ""), k("a", "r"), k("a2", "r"), k("b", "a"), k("r2", ""), k("c", "r2")}, "r")
+		if got != 2 {
+			t.Fatalf("got %d, want 2", got)
 		}
 	})
-	t.Run("an unreadable witness counts against every tree", func(t *testing.T) {
-		got, err := treeSpawnCount([]points.AdmissionLink{k("r", ""), {RunID: "x"}}, "r")
-		if err != nil || got != 1 {
-			t.Fatalf("got %d, %v", got, err)
-		}
-	})
-	t.Run("a missing ancestor is an error", func(t *testing.T) {
-		if _, err := treeSpawnCount([]points.AdmissionLink{k("a", "gone")}, "a"); err == nil {
-			t.Fatal("want an error")
-		}
-	})
-	t.Run("a cycle is an error, not a hang", func(t *testing.T) {
-		if _, err := treeSpawnCount([]points.AdmissionLink{k("a", "b"), k("b", "a")}, "a"); err == nil {
-			t.Fatal("want an error")
+	t.Run("an unreadable witness counts against every parent", func(t *testing.T) {
+		if got := directChildCount([]points.AdmissionLink{k("r", ""), {RunID: "x"}}, "r"); got != 1 {
+			t.Fatalf("got %d, want 1", got)
 		}
 	})
 }

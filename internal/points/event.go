@@ -24,7 +24,7 @@ const (
 	ReasonChildParentClosed       = "parent run is closed"
 	ReasonChildDepth              = "child spawn depth exceeded"
 	ReasonChildSnapshotGone       = "root configuration snapshot unavailable"
-	ReasonChildTotalSpawns        = "child spawn total exceeded"
+	ReasonChildTotalSpawns        = "run spawn total exceeded"
 	ReasonChildRefusalsSuppressed = "further child refusals suppressed"
 	ReasonReportMalformed         = "reported line malformed"
 	ReasonReportChain             = "reported chain did not verify"

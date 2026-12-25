@@ -438,21 +438,16 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 	if parent.Depth+1 > rootCfg.Gateway.Spawn.MaxDepth {
 		return recordRefusal(http.StatusForbidden, points.ReasonChildDepth, currentHash, "")
 	}
-	// Tree-total cap, counted from the control plane's own witnesses under the
-	// admission lock. The count is of admitted children, so it never gives a
-	// slot back: whatever a child later reports, or fails to do, its witness
-	// stands.
+	// Per-run spawn cap: the asking parent's DIRECT children, counted from the
+	// control plane's own witnesses under the admission lock. The count is of
+	// admitted children, so it never gives a slot back: whatever a child later
+	// reports, or fails to do, its witness stands.
 	links, err := points.AdmissionLinks(root, pt.Name)
 	if err != nil {
 		h.host.logger.Error("point witnesses could not be listed", "point", pt.Name, "err", roots.recordedReason(err))
 		return childAuthRefused(http.StatusInternalServerError, "point witnesses could not be listed")
 	}
-	spawned, err := treeSpawnCount(links, req.ParentRunID)
-	if err != nil {
-		h.host.logger.Error("spawn tree could not be resolved", "parent", req.ParentRunID, "err", err)
-		return childAuthRefused(http.StatusInternalServerError, "spawn tree could not be resolved")
-	}
-	if spawned >= rootCfg.Gateway.Spawn.MaxTotalSpawns {
+	if directChildCount(links, req.ParentRunID) >= rootCfg.Gateway.Spawn.MaxTotalSpawns {
 		return recordRefusal(http.StatusForbidden, points.ReasonChildTotalSpawns, currentHash, "")
 	}
 
@@ -535,63 +530,21 @@ func (h *admitHost) AdmitChild(req serve.AdmitChildRequest) serve.AdmitChildResu
 	}
 }
 
-// treeSpawnCount is how many children the tree containing parentRunID has been
-// admitted, the root itself excluded. It finds the tree's root by walking the
-// parent's admission links up, then counts every other run that descends from
-// it. A run whose admission could not be read, or whose ancestry cannot be
-// followed to the root, is counted: an over-count only refuses early, an
-// under-count would let the tree past its cap. An unresolvable root is an
-// error: no count is better than a wrong one.
-func treeSpawnCount(links []points.AdmissionLink, parentRunID string) (int, error) {
-	byRun := make(map[string]points.AdmissionLink, len(links))
-	for _, l := range links {
-		byRun[l.RunID] = l
-	}
-	treeRoot, ok := parentRunID, false
-	for range len(byRun) + 1 {
-		l, found := byRun[treeRoot]
-		if !found || !l.Known {
-			return 0, errors.New("a run in the spawn tree has no readable admission")
-		}
-		if l.ParentRunID == "" {
-			ok = true
-			break
-		}
-		treeRoot = l.ParentRunID
-	}
-	if !ok {
-		return 0, errors.New("the spawn tree's ancestry does not end at a root")
-	}
+// directChildCount is how many children the run parentRunID has been admitted:
+// the witnesses whose first record names it as parent. The cap is per run, so
+// descendants, siblings' children and other trees do not count. It is a count
+// of admissions, never decremented, so a child that later fails still holds
+// its slot. A witness whose admission could not be read may be anyone's child
+// and is counted: an over-count only refuses early, an under-count would let
+// the run past its cap.
+func directChildCount(links []points.AdmissionLink, parentRunID string) int {
 	n := 0
 	for _, l := range links {
-		if l.RunID != treeRoot && descendsFrom(byRun, l, treeRoot) {
+		if !l.Known || l.ParentRunID == parentRunID {
 			n++
 		}
 	}
-	return n, nil
-}
-
-// descendsFrom reports whether l is below treeRoot. It answers true when the
-// ancestry cannot be settled either way (an unreadable or missing link, or a
-// cycle).
-func descendsFrom(byRun map[string]points.AdmissionLink, l points.AdmissionLink, treeRoot string) bool {
-	for range len(byRun) + 1 {
-		if !l.Known {
-			return true
-		}
-		switch l.ParentRunID {
-		case "":
-			return false
-		case treeRoot:
-			return true
-		}
-		next, found := byRun[l.ParentRunID]
-		if !found {
-			return true
-		}
-		l = next
-	}
-	return true
+	return n
 }
 
 // spawnReachable reports whether (role, workflow) is a child the parent may
