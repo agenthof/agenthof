@@ -331,7 +331,7 @@ func TestOpenWitnessExistingChildRefusedBoundToParent(t *testing.T) {
 	if len(evs) != 2 || head.Count != 2 || evs[0].Kind != KindRunAdmitted || evs[1].Kind != KindChildRefused {
 		t.Fatalf("evs=%+v", evs)
 	}
-	if !reflect.DeepEqual(evs[1].Binding, testBinding()) || evs[1].AskedRole != "auditor" || evs[1].AskedWorkflow != "deep-review" {
+	if !reflect.DeepEqual(evs[1].Binding, testBinding()) || evs[1].AskedRole != "auditor" || evs[1].AskedWorkflow != "deep-review" || evs[1].Point != "p1" {
 		t.Errorf("child_refused: %+v", evs[1])
 	}
 }

@@ -133,7 +133,9 @@ type AdmitChildResult struct {
 	ExpiresAt   time.Time
 
 	// Refused: a policy refusal. RecordedOnParent: it was written to the
-	// parent's witness as a child_refused. Reason is a fixed string.
+	// parent's witness as a child_refused; a refusal past the per-parent bound
+	// is answered but not recorded, so this can be false. Reason is a fixed
+	// string.
 	Refused          bool
 	Reason           string
 	RecordedOnParent bool

@@ -183,7 +183,7 @@ func (s *Server) admitChild(w http.ResponseWriter, r *http.Request) {
 		}
 		admitAnswer(w, res.Status, outcome, strings.ToLower(http.StatusText(res.Status)))
 	case res.Refused:
-		s.logger.Warn("child admission refused and recorded", "parent", req.ParentRunID, "recorded", res.RecordedOnParent,
+		s.logger.Warn("child admission refused", "parent", req.ParentRunID, "recorded", res.RecordedOnParent,
 			"status", res.Status, "point_subject", wl.Subject, "point_issuer", wl.Issuer)
 		resp := apiclient.AdmitResponse{Outcome: apiclient.AdmitOutcomeRefused, Reason: res.Reason}
 		if res.RecordedOnParent {

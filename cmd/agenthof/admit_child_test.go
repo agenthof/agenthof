@@ -106,8 +106,8 @@ func (e *admitEnv) wantChildRefused(t *testing.T, got serve.AdmitChildResult, pa
 	}
 	evs := e.witness(t, point, parent)
 	last := evs[len(evs)-1]
-	if last.Kind != points.KindChildRefused || last.Reason != reason {
-		t.Fatalf("parent witness tail %+v, want child_refused %q", last, reason)
+	if last.Kind != points.KindChildRefused || last.Reason != reason || last.Point != point {
+		t.Fatalf("parent witness tail %+v, want child_refused %q from point %q", last, reason, point)
 	}
 	return last
 }
@@ -328,10 +328,12 @@ func TestAdmitChildAgainstTheRootSnapshotNotTheCurrentStructure(t *testing.T) {
 	e.wantChildRefused(t, r, root2.RunID, "p-org", points.ReasonChildNotAllowed, http.StatusForbidden)
 }
 
-func disableKid(t *testing.T, e *admitEnv, verb string) {
+func disableKid(t *testing.T, e *admitEnv, verb string) { disableAgent(t, e, verb, "kid") }
+
+func disableAgent(t *testing.T, e *admitEnv, verb, agent string) {
 	t.Helper()
 	var out bytes.Buffer
-	if code := cmdRegistry([]string{verb, "kid", "--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
+	if code := cmdRegistry([]string{verb, agent, "--config", e.cfgDir, "--control-log", e.ctl, "--as", pointInvoker, "--groups", "ops"}, &out); code != 0 {
 		t.Fatalf("%s: %d\n%s", verb, code, out.String())
 	}
 }
@@ -373,6 +375,20 @@ func TestAdmitChildDisabledAtRootTimeIsRefusedEvenIfReEnabledNow(t *testing.T) {
 	}
 	if e.witnessCount(t) != 1 {
 		t.Fatal("a child witness was written for an agent the root snapshot disabled")
+	}
+}
+
+// A child that is both unreachable and disabled in the root snapshot is told
+// the primary reason, that the spawn is not allowed, not that an agent is
+// disabled: the two disabled checks sit after reachability and depth.
+func TestAdmitChildUnreachableAndRootDisabledIsRefusedAsNotAllowed(t *testing.T) {
+	e := childEnv(t)
+	disableAgent(t, e, "disable", "solo")
+	root := e.root(t)
+	got := e.h.AdmitChild(childOf(root.RunID, "solo-role", "solo-wf"))
+	last := e.wantChildRefused(t, got, root.RunID, "p-org", points.ReasonChildNotAllowed, http.StatusForbidden)
+	if last.Agent != "" {
+		t.Fatalf("child_refused names an agent for a reachability refusal: %+v", last)
 	}
 }
 
@@ -773,8 +789,33 @@ func TestAdmitChildUserPointReEnrolledForAnotherInvokerCannotContinueTheTree(t *
 	creq.Point = identity.Workload{Issuer: admitIssuer, Subject: "client-user"}
 	got := e.h.AdmitChild(creq)
 	wantChildAuthRefused(t, got, http.StatusForbidden)
+	if !strings.Contains(got.LogReason, "enrollment changed") {
+		t.Fatalf("reason %q", got.LogReason)
+	}
 	if len(e.witness(t, "p-user", root.RunID)) != 1 || e.witnessCount(t) != 1 {
 		t.Fatal("the refused request wrote to the old tree")
+	}
+}
+
+// A user-operated point still bound to the invoker its root was admitted for
+// continues its own tree: the enrollment re-check must not over-refuse.
+func TestAdmitChildUserPointWithTheSameBoundInvokerAdmitsAChild(t *testing.T) {
+	e := childEnv(t)
+	req := e.req(t)
+	req.Point.Subject = "client-user"
+	req.Role, req.Workflow = "lead-role", "lead-wf"
+	root := e.h.AdmitRoot(req)
+	if !root.OK {
+		t.Fatalf("root: %+v", root)
+	}
+	creq := childOf(root.RunID, "kid", "kid-wf")
+	creq.Point = identity.Workload{Issuer: admitIssuer, Subject: "client-user"}
+	got := e.h.AdmitChild(creq)
+	if !got.OK || got.Binding.ParentRunID != root.RunID || got.Binding.Invoker.Subject != userInvoker {
+		t.Fatalf("want admitted under the same bound invoker, got %+v", got)
+	}
+	if evs := e.witness(t, "p-user", got.ChildRunID); len(evs) != 1 || evs[0].Kind != points.KindRunAdmitted {
+		t.Fatalf("child witness %+v", evs)
 	}
 }
 

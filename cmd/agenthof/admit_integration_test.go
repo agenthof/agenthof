@@ -699,3 +699,52 @@ func TestAdmitChildJourneyRootSnapshotGoneIsRefusedWithoutAHostPath(t *testing.T
 		t.Fatal("a child witness was created without a root snapshot")
 	}
 }
+
+// A child whose agent the ROOT's snapshot disabled stays refused over HTTP even
+// after the agent is re-enabled in the live install.
+func TestAdmitChildJourneyDisabledAtRootStaysRefusedAfterReEnable(t *testing.T) {
+	s := newChildStack(t)
+	s.cmdRegistry(t, "disable", "kid")
+	root := s.admitRoot(t)
+	s.cmdRegistry(t, "enable", "kid")
+	got := s.admitChild(t, root.RunID, "kid", "kid-wf")
+	last := s.wantRefusedOnParent(t, got, root.RunID, points.ReasonChildAgentDisabled)
+	if last.Agent != "kid" || last.InstallHash != root.ConfigHash {
+		t.Fatalf("child_refused %+v, want agent kid under the root snapshot", last)
+	}
+	if len(s.witnesses(t)) != 1 {
+		t.Fatal("a child witness was created for an agent the root snapshot disabled")
+	}
+}
+
+// The total-spawn cap counts one run's direct children, end to end: a child
+// admits its own children up to the cap while its parent's count is untouched.
+func TestAdmitChildJourneyTotalSpawnCapIsPerRun(t *testing.T) {
+	extra := childExtra()
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_depth: 1", "max_depth: 2", 1)
+	extra["gateway.yaml"] = strings.Replace(extra["gateway.yaml"], "max_total_spawns: 4", "max_total_spawns: 2", 1)
+	extra["roles/admin.yaml"] = "name: admin\nworkflows: [main]\nallowed_groups: [ops]\ncontrol: [apply, enable, disable, point-enroll, point-revoke]\n"
+	s := newAdmitStackWith(t, audPoint, extra)
+	root := s.admitRoot(t)
+
+	a := s.admitChild(t, root.RunID, "kid", "kid-wf")
+	if a.Outcome != apiclient.AdmitOutcomeAdmitted {
+		t.Fatalf("first child: %+v", a)
+	}
+	for i := range 2 {
+		if g := s.admitChild(t, a.RunID, "kid", "kid-wf"); g.Outcome != apiclient.AdmitOutcomeAdmitted {
+			t.Fatalf("grandchild %d: %+v", i, g)
+		}
+	}
+	// The child's own cap is reached and recorded on the child...
+	s.wantRefusedOnParent(t, s.admitChild(t, a.RunID, "kid", "kid-wf"), a.RunID, points.ReasonChildTotalSpawns)
+	// ...while the root has used one of its two, so grandchildren did not
+	// count against it.
+	if b := s.admitChild(t, root.RunID, "kid", "kid-wf"); b.Outcome != apiclient.AdmitOutcomeAdmitted {
+		t.Fatalf("second root child: %+v", b)
+	}
+	s.wantRefusedOnParent(t, s.admitChild(t, root.RunID, "kid", "kid-wf"), root.RunID, points.ReasonChildTotalSpawns)
+	if n := len(s.witnesses(t)); n != 5 {
+		t.Fatalf("want root, two children and two grandchildren, found %d witnesses", n)
+	}
+}

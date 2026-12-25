@@ -390,7 +390,7 @@ func AdmissionLinks(root, point string) ([]AdmissionLink, error) {
 		// under-count an admission, and it removes both the window between a
 		// root's witness being created and its first record being written and
 		// an empty file a crash left behind, either of which would otherwise
-		// count against every tree. A non-empty file with an unreadable first
+		// count against every parent. A non-empty file with an unreadable first
 		// record is still returned: it could be a torn admission.
 		// A file whose size cannot be read is kept, the safe direction.
 		if info, err := ent.Info(); err == nil && info.Size() == 0 {
