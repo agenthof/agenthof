@@ -381,8 +381,10 @@ The governed core is real and runnable today:
   classes kept apart — witnessed (the control plane's own record) and reported
   (the point's ledger as sent). Honest limits: a report is evidence of what the
   point said, not of what it did, and the evidence is hash-chained, not
-  tamper-proof; for a run that spawns, the root run's ledger is reported while its
-  children, and `ask`, are not yet reported (next).
+  tamper-proof. A run that spawns children, and `ask --control-plane`, report
+  every run in the tree, children live as they are admitted and the whole tree on
+  `point report <root-run-id>`; an admitted child that never created a ledger is
+  not reported (a known limit).
   A reported run the control plane witnessed closing can also be anchored
   (`audit anchor --pending`, proof `<run-id>.anchor`; the witness ledger is
   never anchored), and `runs prune` removes a point run's whole set once it is
@@ -467,10 +469,6 @@ The governed core is real and runnable today:
   the command line today; the same two operations over the API, under the same
   default-deny `control:` authorization, and a structured record of what a
   prune removed, are still to come.
-- **Reporting a whole run tree** — a run that spawns children, and `ask`,
-  stream the orchestrator's ledger and every admitted child's back to the control
-  plane that admitted them; today a `run`'s own (root) ledger is reported, including
-  the root of a run that spawns, while its children and `ask` are reported-silent.
 - **More of adopting** — a host that has adopted configuration serving it onward
   to others, admitting a run under an older adopted snapshot by its hash, and a
   maximum age for what a host will adopt. Today an adopted host does not
