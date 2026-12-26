@@ -169,6 +169,45 @@ shows the two classes under their own names and never merges them:
 On the control plane's host, `audit report --point <p> --run <id>` prints the
 same two classes from the local files.
 
+## Anchoring and pruning
+
+Two operator commands on the control plane's host reach a point run's files.
+Neither runs at the point, and neither is available over `serve`.
+
+**Anchoring.** With `anchor_runs: on-demand` beside `anchor: tlog`,
+`agenthof audit anchor --pending` also considers the runs in the points
+namespace. A run is anchored only when the control plane has itself witnessed
+it closing: its reported ledger must be a whole, intact chain ending at the
+run's final event, and the witness ledger's `run_closed` must name exactly that
+line count and chain head. A run the control plane has not closed, or whose
+held copy differs from what it closed, is reported as not anchorable and left
+alone. The proof is written beside the run's files as `<run-id>.anchor`, the
+same shape as for a local run, and the act is recorded on the control ledger
+under the same `anchor` grant. `audit report --point <p> --run <id>` shows the
+proof's verdict. What is anchored is the **reported** ledger. The **witness**
+ledger is never anchored: it is never final, because a late or refused report
+can still be recorded after `run_closed`. Anchoring pins a fingerprint of what
+the point reported; it does not turn a report into a witnessed fact.
+
+**Pruning.** `agenthof runs prune --older-than <duration>` also sweeps the
+points namespace. It is a control-host operator command, authorized against the
+installed roles' `prune` grant like the rest of `runs prune` (Article IV:
+retention is free in core). A point run's whole set (witness ledger, reported
+ledger, and any anchor proof) is removed together, never one file at a time. A
+run is eligible only when **both** hold: the control plane witnessed its
+admission longer ago than the window, and the run can no longer admit
+children. The age is the control plane's recorded admission time, not file
+modification time, so an ingest, a copy or an anchor does not make a run look
+young. A run that spawns is removed with its children, the root last, and only
+once the root's child deadline has passed; a child's witness counts against the
+parent's spawn cap and never gives a slot back, so a run that could still admit
+a child keeps every witness it has. A witness whose first record cannot be
+read as an admission has no recorded time and is aged by file modification
+time, and is also kept while any run at that point can still admit a child. A
+point or run that is busy (an admission or a report in progress) is left for
+the next pass. Pruning removes the evidence: after it, a receipt can no longer
+be checked against what the control plane held.
+
 ## What this does and does not tell you
 
 The ledgers are hash-chained and give **limited, not-tamper-proof evidence**.
@@ -203,6 +242,10 @@ Shipped:
 - A crash-torn reported tail is healed on the next report, once the run has at
   least one receipt.
 - `audit <run-id> --server` reads back the witnessed and reported classes.
+- `audit anchor --pending` anchors a reported run the control plane witnessed
+  closing (proof `<run-id>.anchor`); the witness ledger is never anchored.
+- `runs prune` removes a point run's whole set once it is old enough and can
+  admit no more children.
 
 Reserved, not yet a guarantee:
 

@@ -383,6 +383,10 @@ The governed core is real and runnable today:
   point said, not of what it did, and the evidence is hash-chained, not
   tamper-proof; for a run that spawns, the root run's ledger is reported while its
   children, and `ask`, are not yet reported (next).
+  A reported run the control plane witnessed closing can also be anchored
+  (`audit anchor --pending`, proof `<run-id>.anchor`; the witness ledger is
+  never anchored), and `runs prune` removes a point run's whole set once it is
+  old enough and can admit no more children.
   See [`docs/lifecycle-point-run.md`](docs/lifecycle-point-run.md).
 - **External anchoring of the control-ledger head** — `agenthof audit anchor`
   pins the current head into a transparency log the operator names
