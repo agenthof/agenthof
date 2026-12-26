@@ -17,10 +17,6 @@ import (
 	"github.com/agenthof/agenthof/internal/points"
 )
 
-// maxReportLinesPerRequest bounds how many records one report request may
-// carry; a longer stream is sent in several requests.
-const maxReportLinesPerRequest = 10000
-
 // fromIndexHeader names the 1-based index of the first line in a report body.
 const fromIndexHeader = "Agenthof-From-Index"
 
@@ -106,7 +102,7 @@ func (s *Server) reportPointRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fromIndexHeader+" must be an integer of at least 1", http.StatusBadRequest)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRunBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, apiclient.MaxReportBytesPerRequest))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
@@ -120,7 +116,7 @@ func (s *Server) reportPointRun(w http.ResponseWriter, r *http.Request) {
 	if len(body) > 0 {
 		lines = bytes.Split(bytes.TrimSuffix(body, []byte("\n")), []byte("\n"))
 	}
-	if len(lines) > maxReportLinesPerRequest {
+	if len(lines) > apiclient.MaxReportLinesPerRequest {
 		http.Error(w, "too many lines in one request", http.StatusRequestEntityTooLarge)
 		return
 	}

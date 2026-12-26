@@ -61,13 +61,24 @@ func (c *Client) do(ctx context.Context, method, path string, body any, prepare 
 
 // send performs the request and returns the response whatever its status.
 func (c *Client) send(ctx context.Context, method, path string, body any, prepare ...func(*http.Request)) (*http.Response, error) {
-	var rdr io.Reader
+	var raw []byte
+	contentType := ""
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, err
 		}
-		rdr = bytes.NewReader(b)
+		raw, contentType = b, "application/json"
+	}
+	return c.sendRaw(ctx, method, path, raw, contentType, prepare...)
+}
+
+// sendRaw performs the request with body sent exactly as given (nil sends
+// none) and returns the response whatever its status.
+func (c *Client) sendRaw(ctx context.Context, method, path string, body []byte, contentType string, prepare ...func(*http.Request)) (*http.Response, error) {
+	var rdr io.Reader
+	if body != nil {
+		rdr = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rdr)
 	if err != nil {
@@ -76,7 +87,7 @@ func (c *Client) send(ctx context.Context, method, path string, body any, prepar
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json, text/plain")
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	for _, p := range prepare {
 		p(req)
@@ -755,4 +766,124 @@ func (c *Client) ReadPointRun(ctx context.Context, runID string) (PointRunView, 
 		return PointRunView{}, errors.New("server: malformed answer: incomplete point run")
 	}
 	return v, nil
+}
+
+// MaxReportLinesPerRequest and MaxReportBytesPerRequest bound one report
+// request. The control plane enforces them and a point sizes its batches by
+// them, so both sides read the one definition.
+const (
+	MaxReportLinesPerRequest = 10000
+	MaxReportBytesPerRequest = 1 << 20
+)
+
+// ErrReportRefused is a 422 from the report door: it refused a line. The
+// returned error is a *ReportRefusedError carrying the door's fixed reason;
+// errors.Is matches it against this value.
+var ErrReportRefused = errors.New("server: report refused")
+
+// ReportRefusedError carries the reason the report door gave for refusing a line.
+type ReportRefusedError struct {
+	Reason string
+}
+
+func (e *ReportRefusedError) Error() string {
+	if e.Reason == "" {
+		return ErrReportRefused.Error()
+	}
+	return ErrReportRefused.Error() + ": " + e.Reason
+}
+
+func (e *ReportRefusedError) Is(target error) bool { return target == ErrReportRefused }
+
+// retryable maps a 503 answer to a *RetryableError.
+func retryable(resp *http.Response, body []byte) *RetryableError {
+	re := &RetryableError{Code: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+	if secs, aerr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); aerr == nil && secs > 0 {
+		re.RetryAfter = time.Duration(secs) * time.Second
+	}
+	return re
+}
+
+// pointOnly marks a request as made on the point's own credential alone: any
+// ambient invoker bearer is dropped.
+func pointOnly(pointToken string) func(*http.Request) {
+	return func(r *http.Request) {
+		r.Header.Del("Authorization")
+		r.Header.Set("X-Agenthof-Point-Authorization", "Bearer "+pointToken)
+	}
+}
+
+// Ingest sends a point's reported ledger lines for runID, the first being the
+// 1-based fromIndex. The lines go out byte-for-byte, one per physical line,
+// never re-encoded. 404 is ErrNotFound, 422 a *ReportRefusedError (matching
+// ErrReportRefused), 503 a *RetryableError, anything else a *StatusError.
+func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines [][]byte, pointToken string) (Receipt, error) {
+	body := bytes.Join(lines, []byte("\n"))
+	if len(lines) > 0 {
+		body = append(body, '\n')
+	} else {
+		body = []byte{}
+	}
+	resp, err := c.sendRaw(ctx, http.MethodPost, "/v1/points/runs/"+url.PathEscape(runID)+"/report",
+		body, "application/x-ndjson", pointOnly(pointToken), func(r *http.Request) {
+			r.Header.Set("Agenthof-From-Index", strconv.Itoa(fromIndex))
+		})
+	if err != nil {
+		return Receipt{}, err
+	}
+	rb, err := readBody(resp)
+	if err != nil {
+		return Receipt{}, err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out Receipt
+		if err := json.Unmarshal(rb, &out); err != nil {
+			return Receipt{}, fmt.Errorf("server: malformed report answer: %w", err)
+		}
+		return out, nil
+	case http.StatusNotFound:
+		return Receipt{}, ErrNotFound
+	case http.StatusUnprocessableEntity:
+		var refusal struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(rb, &refusal)
+		return Receipt{}, &ReportRefusedError{Reason: refusal.Reason}
+	case http.StatusServiceUnavailable:
+		return Receipt{}, retryable(resp, rb)
+	default:
+		return Receipt{}, statusError(resp, rb)
+	}
+}
+
+// Cursor reads how many lines of runID's reported ledger the control plane
+// holds and the chain head there, so a point can resume. 404 is ErrNotFound,
+// 503 a *RetryableError, anything else a *StatusError.
+func (c *Client) Cursor(ctx context.Context, runID string, pointToken string) (index int, head string, err error) {
+	resp, err := c.send(ctx, http.MethodGet, "/v1/points/runs/"+url.PathEscape(runID)+"/cursor", nil, pointOnly(pointToken))
+	if err != nil {
+		return 0, "", err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return 0, "", err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out struct {
+			Index int    `json:"index"`
+			Head  string `json:"head"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return 0, "", fmt.Errorf("server: malformed cursor answer: %w", err)
+		}
+		return out.Index, out.Head, nil
+	case http.StatusNotFound:
+		return 0, "", ErrNotFound
+	case http.StatusServiceUnavailable:
+		return 0, "", retryable(resp, body)
+	default:
+		return 0, "", statusError(resp, body)
+	}
 }

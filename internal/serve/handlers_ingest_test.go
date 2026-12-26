@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/investigate"
 	"github.com/agenthof/agenthof/internal/points"
@@ -296,7 +297,7 @@ func TestReportBodyTooLarge413(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	_ = p.admitRun(t, pointRunID, testInvoker).Close()
 	p.resolveAs("p1", false)
-	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("x"), maxRunBody+1))
+	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("x"), apiclient.MaxReportBytesPerRequest+1))
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -306,7 +307,7 @@ func TestReportTooManyLines413(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	_ = p.admitRun(t, pointRunID, testInvoker).Close()
 	p.resolveAs("p1", false)
-	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), maxReportLinesPerRequest+1))
+	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), apiclient.MaxReportLinesPerRequest+1))
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -386,5 +387,21 @@ func TestReportRoutesAbsentWhenAdmitNil(t *testing.T) {
 	resp, _ = ts.do(t, http.MethodGet, "/v1/points/runs/"+pointRunID+"/cursor", goodToken, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("cursor status %d", resp.StatusCode)
+	}
+}
+
+// The report door's request bounds are the apiclient's shared constants, so a
+// point that sizes its batches by them is never refused for size.
+func TestReportCapsAreSharedWithServer(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("x"), apiclient.MaxReportBytesPerRequest))
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		t.Errorf("a body of exactly MaxReportBytesPerRequest was refused as too large")
+	}
+	resp, _ = p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), apiclient.MaxReportLinesPerRequest+1))
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("MaxReportLinesPerRequest+1 lines: status %d", resp.StatusCode)
 	}
 }

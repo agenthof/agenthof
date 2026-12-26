@@ -599,3 +599,12 @@ type PointReportedRunView struct {
 	HeldLines     int    `json:"held_lines"`
 	Reason        string `json:"reason,omitempty"`
 }
+
+// Receipt is the control plane's answer to a report: the receipt it recorded
+// (a zero ThroughIndex when the request added nothing new to receipt).
+type Receipt struct {
+	ThroughIndex    int    `json:"through_index"`
+	HeadAfter       string `json:"head_after,omitempty"`
+	Late            bool   `json:"late,omitempty"`
+	AfterRevocation bool   `json:"after_revocation,omitempty"`
+}

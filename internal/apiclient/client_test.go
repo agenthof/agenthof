@@ -338,3 +338,109 @@ func TestAskResumeAnswerRoundTrip(t *testing.T) {
 		t.Fatalf("status: %+v %v", st, err)
 	}
 }
+
+func TestIngestSendsRawBytesAndFromIndex(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/points/runs/r-1a/report" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Agenthof-From-Index"); got != "1" {
+			t.Errorf("from index = %q", got)
+		}
+		if got := r.Header.Get("X-Agenthof-Point-Authorization"); got != "Bearer pt" {
+			t.Errorf("point auth = %q", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("ambient auth leaked: %q", got)
+		}
+		b, _ := io.ReadAll(r.Body)
+		if string(b) != "lineA\nlineB\n" {
+			t.Errorf("body = %q", b)
+		}
+		_, _ = io.WriteString(w, `{"through_index":2,"head_after":"h2","late":true,"after_revocation":true,"accepted":2,"already_held":0}`)
+	}))
+	defer srv.Close()
+	got, err := New(srv.URL, "ambient", nil).Ingest(context.Background(), "r-1a", 1, [][]byte{[]byte("lineA"), []byte("lineB")}, "pt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Receipt{ThroughIndex: 2, HeadAfter: "h2", Late: true, AfterRevocation: true}
+	if got != want {
+		t.Errorf("receipt = %+v, want %+v", got, want)
+	}
+}
+
+func TestIngestStatusMapping(t *testing.T) {
+	var code int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch code {
+		case 422:
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, `{"through_index":0,"accepted":0,"already_held":0,"reason":"line 2 is not a ledger record"}`)
+		case 503:
+			w.Header().Set("Retry-After", "3")
+			http.Error(w, "busy", code)
+		default:
+			http.Error(w, "x", code)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "t", nil)
+	ingest := func() error {
+		_, err := c.Ingest(context.Background(), "r-1a", 1, [][]byte{[]byte("x")}, "pt")
+		return err
+	}
+	code = 404
+	if err := ingest(); !errors.Is(err, ErrNotFound) {
+		t.Errorf("404 = %v", err)
+	}
+	code = 422
+	err := ingest()
+	var refused *ReportRefusedError
+	if !errors.Is(err, ErrReportRefused) || !errors.As(err, &refused) || refused.Reason != "line 2 is not a ledger record" {
+		t.Errorf("422 = %v", err)
+	}
+	code = 503
+	var re *RetryableError
+	if err := ingest(); !errors.As(err, &re) || re.RetryAfter != 3*time.Second {
+		t.Errorf("503 = %v", err)
+	}
+	code = 500
+	var se *StatusError
+	if err := ingest(); !errors.As(err, &se) || se.Code != 500 {
+		t.Errorf("500 = %v", err)
+	}
+}
+
+func TestCursorReadsIndexAndHead(t *testing.T) {
+	var code int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/points/runs/r-1a/cursor" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-Agenthof-Point-Authorization") != "Bearer pt" || r.Header.Get("Authorization") != "" {
+			t.Errorf("auth headers wrong: %v", r.Header)
+		}
+		if code != 200 {
+			http.Error(w, "x", code)
+			return
+		}
+		_, _ = io.WriteString(w, `{"index":4,"head":"h4"}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "ambient", nil)
+	code = 200
+	idx, head, err := c.Cursor(context.Background(), "r-1a", "pt")
+	if err != nil || idx != 4 || head != "h4" {
+		t.Errorf("cursor = %d %q %v", idx, head, err)
+	}
+	code = 404
+	if _, _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("404 = %v", err)
+	}
+	code = 503
+	var re *RetryableError
+	if _, _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.As(err, &re) {
+		t.Errorf("503 = %v", err)
+	}
+}
