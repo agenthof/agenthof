@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -32,15 +33,27 @@ const reportFinalRetries = 2
 // says what the pause is. A variable so a test can shorten it.
 var reportNoticeAfter = time.Second
 
-// runReporter streams one run's local ledger to the control plane while the
-// run executes, then makes a last attempt when it ends. Reporting never
-// changes the run's own outcome: a failure leaves the lines in the local
-// ledger, which `agenthof point report` drains later.
+// runReporter streams a run tree's local ledgers to the control plane while
+// the tree executes, then makes a last attempt when it ends. It owns the set
+// of run ids still being reported (seeded with the root; children join through
+// add) and a memo of the ids the control plane has closed. Reporting never
+// changes a run's own outcome: a failure leaves the lines in the local
+// ledgers, which `agenthof point report` drains later.
 type runReporter struct {
 	base   string
 	point  func(context.Context) (string, error)
-	runID  string
-	ledger string
+	root   string
+	logDir string
+
+	// drain reports one run id's ledger. A field so a test can replace it.
+	drain func(reqCtx, waitCtx context.Context, runID, ledgerPath string, retries int) (int, bool, error)
+
+	mu     sync.Mutex
+	open   []string
+	seen   map[string]bool // every id ever accepted: open, closed or dropped
+	closed map[string]bool
+	failed bool  // an id was dropped on a definite answer
+	cause  error // the first error that left something unreported
 
 	// stopWaits ends the ticker and the pauses between requests; abortReqs
 	// abandons a request in flight and is used only when one overruns the
@@ -49,18 +62,147 @@ type runReporter struct {
 	// the pass that follows.
 	stopWaits context.CancelFunc
 	abortReqs context.CancelFunc
+	waitCtx   context.Context
+	reqCtx    context.Context
 	wg        sync.WaitGroup
 }
 
-// startRunReporter begins draining the run's ledger on a cadence. Call finish
-// exactly once when the run has ended.
-func startRunReporter(base string, point func(context.Context) (string, error), runID, logDir string) *runReporter {
+// pointFailure marks an error from resolving the point credential, so a pass
+// treats it like an unreachable control plane rather than a verdict on a run.
+type pointFailure struct{ err error }
+
+func (e *pointFailure) Error() string { return e.err.Error() }
+func (e *pointFailure) Unwrap() error { return e.err }
+
+// newTreeReporter builds a reporter for the tree rooted at rootID without
+// starting it. Call start, then finish exactly once when the tree has ended.
+func newTreeReporter(base string, point func(context.Context) (string, error), rootID, logDir string) *runReporter {
 	waitCtx, stopWaits := context.WithCancel(context.Background())
 	reqCtx, abortReqs := context.WithCancel(context.Background())
-	r := &runReporter{base: base, point: point, runID: runID, ledger: filepath.Join(logDir, runID+".jsonl"), stopWaits: stopWaits, abortReqs: abortReqs}
-	r.wg.Add(1)
-	go r.loop(reqCtx, waitCtx)
+	r := &runReporter{
+		base: base, root: rootID, logDir: logDir,
+		open: []string{rootID}, seen: map[string]bool{rootID: true}, closed: map[string]bool{},
+		stopWaits: stopWaits, abortReqs: abortReqs, waitCtx: waitCtx, reqCtx: reqCtx,
+	}
+	r.point = func(ctx context.Context) (string, error) {
+		tok, err := point(ctx)
+		if err != nil {
+			return "", &pointFailure{err}
+		}
+		return tok, nil
+	}
+	r.drain = func(reqCtx, waitCtx context.Context, runID, ledgerPath string, retries int) (int, bool, error) {
+		return drainReportWith(reqCtx, waitCtx, r.base, r.point, runID, ledgerPath, retries)
+	}
 	return r
+}
+
+// startRunReporter begins draining a single run's ledger on a cadence; more
+// run ids join through add. Call finish exactly once when the run has ended.
+func startRunReporter(base string, point func(context.Context) (string, error), runID, logDir string) *runReporter {
+	r := newTreeReporter(base, point, runID, logDir)
+	r.start()
+	return r
+}
+
+func (r *runReporter) start() {
+	r.wg.Add(1)
+	go r.loop(r.reqCtx, r.waitCtx)
+}
+
+// add joins a run id to the tree being reported. It is safe to call from any
+// goroutine, never blocks on a drain, and ignores an id that is malformed or
+// already known.
+func (r *runReporter) add(runID string) {
+	if !localRunID.MatchString(runID) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen[runID] {
+		return
+	}
+	r.seen[runID] = true
+	r.open = append(r.open, runID)
+}
+
+func (r *runReporter) ledgerOf(id string) string { return filepath.Join(r.logDir, id+".jsonl") }
+
+func (r *runReporter) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.open...)
+}
+
+func (r *runReporter) isOpen(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.open, id)
+}
+
+func (r *runReporter) noteCause(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cause == nil {
+		r.cause = err
+	}
+}
+
+func (r *runReporter) reason() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cause == nil {
+		return "unexpected answer"
+	}
+	return reportReason(r.cause)
+}
+
+func (r *runReporter) hadFailure() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failed
+}
+
+// settle takes id out of the open set; closed records that the control plane
+// closed it, otherwise it was dropped on a definite answer.
+func (r *runReporter) settle(id string, closed bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.open = slices.DeleteFunc(r.open, func(o string) bool { return o == id })
+	if closed {
+		r.closed[id] = true
+	} else {
+		r.failed = true
+	}
+}
+
+// pass drains a snapshot of the open ids once and reports whether it was cut
+// short. A ledger not created yet is skipped and stays open. A transport
+// failure, an unresolvable point credential or an ended context abandons the
+// pass with every id still open, to be retried next tick. A definite answer
+// drops only the id it concerns, so its siblings keep reporting. An id the
+// control plane closed leaves the open set and is never drained again.
+func (r *runReporter) pass(reqCtx, waitCtx context.Context, retries int) (aborted bool) {
+	for _, id := range r.snapshot() {
+		if waitCtx.Err() != nil {
+			return true
+		}
+		_, closed, err := r.drain(reqCtx, waitCtx, id, r.ledgerOf(id), retries)
+		switch {
+		case err == nil:
+			if closed {
+				r.settle(id, true)
+			}
+		case errors.Is(err, fs.ErrNotExist):
+		case waitCtx.Err() != nil || retryableReport(waitCtx, err) || errors.As(err, new(*pointFailure)):
+			r.noteCause(err)
+			return true
+		default:
+			r.noteCause(err)
+			r.settle(id, false)
+		}
+	}
+	return false
 }
 
 func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
@@ -78,21 +220,27 @@ func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
 		if waitCtx.Err() != nil {
 			return
 		}
-		_, _, err := drainReportWith(reqCtx, waitCtx, r.base, r.point, r.runID, r.ledger, reportMaxRetries)
-		// A definite refusal will not clear by retrying; the ledger may not
-		// exist yet in the first moments of a run.
-		if err != nil && waitCtx.Err() == nil && !retryableReport(waitCtx, err) && !errors.Is(err, fs.ErrNotExist) {
-			return
-		}
+		r.pass(reqCtx, waitCtx, reportMaxRetries)
 	}
 }
 
+// anyLedger reports whether any open id has a ledger on disk.
+func (r *runReporter) anyLedger() bool {
+	for _, id := range r.snapshot() {
+		if _, err := os.Stat(r.ledgerOf(id)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // finish stops the background drain's ticker and pauses, lets any request it
-// has in flight complete, then makes one bounded final pass. If that pass
-// cannot complete it prints one warning naming the recovery command to stderr.
+// has in flight complete, then makes one bounded final pass over the ids still
+// open; the bound covers the whole pass, not each id. If the tree could not be
+// fully reported it prints one warning naming the recovery command to stderr.
 func (r *runReporter) finish(stderr io.Writer) {
-	// A run that failed before it wrote a ledger has nothing to report.
-	if _, err := os.Stat(r.ledger); err != nil {
+	// A tree that wrote no ledger has nothing to report.
+	if !r.anyLedger() && !r.hadFailure() {
 		r.stopWaits()
 		r.wg.Wait()
 		r.abortReqs()
@@ -108,7 +256,7 @@ func (r *runReporter) finish(stderr io.Writer) {
 		defer close(noticed)
 		select {
 		case <-time.After(reportNoticeAfter):
-			_, _ = fmt.Fprintf(stderr, "run %s: reporting its ledger to the control plane...\n", r.runID)
+			_, _ = fmt.Fprintf(stderr, "run %s: reporting its ledger to the control plane...\n", r.root)
 		case <-stopNotice:
 		}
 	}()
@@ -123,10 +271,10 @@ func (r *runReporter) finish(stderr io.Writer) {
 	}
 	defer r.abortReqs()
 
-	_, _, err := drainReportWith(ctx, ctx, r.base, r.point, r.runID, r.ledger, reportFinalRetries)
+	aborted := r.pass(ctx, ctx, reportFinalRetries)
 	close(stopNotice)
 	<-noticed
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "run %s: WARN: its ledger could not be fully reported to the control plane (%s); run `agenthof point report %s` to send the rest\n", r.runID, reportReason(err), r.runID)
+	if aborted || r.hadFailure() {
+		_, _ = fmt.Fprintf(stderr, "run %s: WARN: its ledger could not be fully reported to the control plane (%s); run `agenthof point report %s` to send the rest\n", r.root, r.reason(), r.root)
 	}
 }
