@@ -959,3 +959,40 @@ func TestPendingStopsWhenTheProofCannotBeWritten(t *testing.T) {
 		}
 	}
 }
+
+// TestAnchorRunMatchesAnchorLedgerOnAFlatLogDir pins anchorRun as the flat
+// log directory form of anchorLedger: the same proof path, the same outcome.
+func TestAnchorRunMatchesAnchorLedgerOnAFlatLogDir(t *testing.T) {
+	open := func(f runsFixture) *anchorSession {
+		t.Helper()
+		var out bytes.Buffer
+		s, code := openAnchorSession(anchorRuns, f.ctl, "dana@example.com", "platform-eng", "", 30*time.Second, &out, io.Discard)
+		if s == nil {
+			t.Fatalf("session: exit %d\n%s", code, out.String())
+		}
+		return s
+	}
+	run := func(direct bool) (runAnchorOutcome, string) {
+		f := newRunsFixture(t)
+		fake := anchortest.NewRekorV1()
+		t.Cleanup(fake.Close)
+		writeIntegrity(t, f.ctl, "anchor: tlog\nanchor_backend:\n  url: "+fake.URL+"\nanchor_runs: on-demand\n")
+		s := open(f)
+		var outcome runAnchorOutcome
+		if direct {
+			outcome, _, _, _ = s.anchorLedger(filepath.Join(f.logDir, f.id+".jsonl"), filepath.Join(f.logDir, f.id+".anchor"), f.id, reasonPaths{dir: f.logDir})
+		} else {
+			outcome, _, _, _ = s.anchorRun(f.logDir, f.id)
+		}
+		proof := sidecar.Path(f.logDir, f.id)
+		if _, err := os.Stat(proof); err != nil {
+			t.Fatalf("no proof at %s: %v", proof, err)
+		}
+		return outcome, filepath.Base(proof)
+	}
+	o1, p1 := run(false)
+	o2, p2 := run(true)
+	if o1 != runAnchored || o1 != o2 || p1 != p2 {
+		t.Fatalf("anchorRun (%d, %s) != anchorLedger (%d, %s)", o1, p1, o2, p2)
+	}
+}

@@ -60,8 +60,8 @@ func classifySubmitFault(err error) runAnchorOutcome {
 // zero head (no record landed, so no head line may claim one). The recorded
 // reason names files relative to the control root and logDir (the proof
 // sidecar write's path), never the host layout.
-func (s *anchorSession) recordFault(code string, err error, tried *control.Anchor, logDir string) ledger.Head {
-	roots := rootsFor(s.controlLog, "", logDir, "")
+func (s *anchorSession) recordFault(code string, err error, tried *control.Anchor, reason reasonPaths) ledger.Head {
+	roots := rootsFor(s.controlLog, "", reason.dir, "")
 	head, appendErr := s.record("error", &control.Reason{Code: code, Message: roots.recordedReason(err)}, tried)
 	if appendErr != nil {
 		_, _ = fmt.Fprintln(s.out, appendErr)
@@ -70,7 +70,20 @@ func (s *anchorSession) recordFault(code string, err error, tried *control.Ancho
 	return head
 }
 
-// anchorRun is the per-run body, steps 7–10: read the finished run's ledger,
+// reasonPaths names the directory that a run's failure lines and recorded
+// fault reasons are written relative to: the one place a reader of the
+// control ledger is told a run lives, never the host layout around it.
+type reasonPaths struct {
+	dir string
+}
+
+// anchorRun anchors a run held flat in logDir: its ledger is <id>.jsonl and
+// its proof sits beside it. See anchorLedger for the body.
+func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, shipped []string, head ledger.Head, submitFault string) {
+	return s.anchorLedger(filepath.Join(logDir, id+".jsonl"), sidecar.Path(logDir, id), id, reasonPaths{dir: logDir})
+}
+
+// anchorLedger is the per-run body, steps 7–10: read the finished run's ledger,
 // submit its final head, write the proof beside it, record the run-scoped
 // success. It prints the per-run failure lines itself and returns the lines to
 // ship on success; head is the control head of the record it appended (the
@@ -80,15 +93,15 @@ func (s *anchorSession) recordFault(code string, err error, tried *control.Ancho
 // submitFault is the Submit error's message when outcome is runSubmitFailed,
 // empty otherwise; the sweep compares it across runs to recognize a systemic
 // refusal the log answers identically for every head.
-func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, shipped []string, head ledger.Head, submitFault string) {
+func (s *anchorSession) anchorLedger(ledgerPath, proofPath, id string, reason reasonPaths) (outcome runAnchorOutcome, shipped []string, head ledger.Head, submitFault string) {
 	out, in := s.out, s.in
 
 	// 7. The run's head. A run ledger has one writer and no repair: only a
 	// whole chain that ends at its final event is anchorable.
-	chain, runHead, err := ledger.ReadVerify(filepath.Join(logDir, id+".jsonl"), ledger.Unlocked)
+	chain, runHead, err := ledger.ReadVerify(ledgerPath, ledger.Unlocked)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		_, _ = fmt.Fprintf(out, "audit anchor: no run %s under %s\n", id, logDir)
+		_, _ = fmt.Fprintf(out, "audit anchor: no run %s under %s\n", id, reason.dir)
 		return runNotAnchorable, nil, ledger.Head{}, ""
 	case err != nil:
 		_, _ = fmt.Fprintf(out, "audit anchor: run %s: %v; a run ledger has no repair — not anchorable\n", id, err)
@@ -104,7 +117,7 @@ func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, 
 	be, err := newAnchorBackend(backendSpec{Kind: in.AnchorBackend.Kind, URL: in.AnchorBackend.URL, Key: s.pub, Credential: in.AnchorBackend.Credential})
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "audit anchor: run %s: %v\n", id, err)
-		return runBackendFailed, nil, s.recordFault(control.CodeAnchorFailed, err, tried, logDir), ""
+		return runBackendFailed, nil, s.recordFault(control.CodeAnchorFailed, err, tried, reason), ""
 	}
 	tried.BackendKind = be.Kind()
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
@@ -117,7 +130,7 @@ func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, 
 		if outcome == runSubmitFailed {
 			fault = err.Error() // the sweep compares this only for runSubmitFailed
 		}
-		return outcome, nil, s.recordFault(control.CodeAnchorFailed, err, tried, logDir), fault
+		return outcome, nil, s.recordFault(control.CodeAnchorFailed, err, tried, reason), fault
 	}
 
 	// 9. The proof beside the run, written atomically.
@@ -126,10 +139,10 @@ func (s *anchorSession) anchorRun(logDir, id string) (outcome runAnchorOutcome, 
 		BackendKind: be.Kind(), Backend: rcpt.Backend, Ref: rcpt.Ref, Proof: rcpt.Proof, BackendKeyID: rcpt.BackendKeyID,
 		AnchoredBy: sidecar.Actor{Subject: s.inv.Subject, Issuer: s.inv.Issuer, Method: s.inv.Method},
 	}
-	if err := sidecar.Append(sidecar.Path(logDir, id), id, rec); err != nil {
+	if err := sidecar.Append(proofPath, id, rec); err != nil {
 		_, _ = fmt.Fprintf(out, "audit anchor: run %s: anchored at %s but the run's proof could NOT be written beside it: %v\n", id, rcpt.Ref, err)
 		tried.Ref = rcpt.Ref // the log's entry exists whatever became of the local copy
-		return runProofNotWritten, nil, s.recordFault(control.CodeIOError, err, tried, logDir), ""
+		return runProofNotWritten, nil, s.recordFault(control.CodeIOError, err, tried, reason), ""
 	}
 
 	// 10. The governance record: run-scoped, and without the proof — that
