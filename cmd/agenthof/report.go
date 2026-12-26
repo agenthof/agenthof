@@ -1,0 +1,237 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/ledger"
+)
+
+// reportBackoff is the first wait before retrying a report request; it doubles
+// on each further attempt up to reportBackoffMax. A variable so a test can
+// shorten it.
+var reportBackoff = 500 * time.Millisecond
+
+const (
+	reportBackoffMax = 10 * time.Second
+	// reportMaxRetries bounds the consecutive retryable failures one drain
+	// tolerates before it gives up and returns the last error.
+	reportMaxRetries = 5
+)
+
+// reportPointResolver builds the point-credential resolver the command uses;
+// a variable so a test can supply a fixed token.
+var reportPointResolver = func() func(context.Context) (string, error) {
+	return pointBearer(boundedHTTPClient())
+}
+
+// localRunID is the shape of every run id the host mints; the id names a
+// ledger file, so nothing else is accepted.
+var localRunID = regexp.MustCompile(`^r-[0-9a-f]+$`)
+
+// drainReport carries a run's local ledger up to the control plane's report
+// door: one pass from the position the control plane holds to the end of the
+// local ledger as read now. It returns how many lines were accepted.
+//
+// It resumes from the control plane's own cursor (held index and chain head),
+// never from a local guess, and refuses to post when the local chain does not
+// reproduce the head the control plane holds at that index. A retryable
+// answer or a network failure is retried with bounded backoff, re-reading the
+// cursor first; a refusal, a missing run or any other status stops the drain
+// at once, because repeating them cannot succeed. The point authenticates with
+// its own token, resolved afresh for every request.
+func drainReport(ctx context.Context, base string, point func(context.Context) (string, error), runID, ledgerPath string) (int, error) {
+	client := apiclient.New(base, "", nil)
+	sent := 0
+	var lastErr error
+	for attempt := 0; attempt <= reportMaxRetries; attempt++ {
+		if attempt > 0 {
+			if err := sleepCtx(ctx, retryDelay(attempt, lastErr)); err != nil {
+				return sent, err
+			}
+		}
+		n, err := drainOnce(ctx, client, point, runID, ledgerPath)
+		sent += n
+		if err == nil {
+			return sent, nil
+		}
+		if !retryableReport(ctx, err) {
+			return sent, err
+		}
+		lastErr = err
+	}
+	return sent, lastErr
+}
+
+// drainOnce is one pass: cursor, verify the local chain against it, post.
+func drainOnce(ctx context.Context, client *apiclient.Client, point func(context.Context) (string, error), runID, ledgerPath string) (int, error) {
+	tok, err := point(ctx)
+	if err != nil {
+		return 0, err
+	}
+	index, head, err := client.Cursor(ctx, runID, tok)
+	if err != nil {
+		return 0, err
+	}
+	recs, lhead, err := ledger.ReadVerify(ledgerPath, ledger.Unlocked)
+	if err != nil {
+		return 0, fmt.Errorf("local ledger: %w", err)
+	}
+	if index > len(recs) {
+		return 0, fmt.Errorf("the control plane holds %d lines but the local ledger has %d; it holds something this point did not write", index, len(recs))
+	}
+	if index > 0 {
+		var local string
+		if index == len(recs) {
+			local = lhead.Hash
+		} else {
+			var link struct {
+				Prev string `json:"prev"`
+			}
+			if err := json.Unmarshal(recs[index].Raw, &link); err != nil {
+				return 0, fmt.Errorf("local ledger: line %d: %w", index+1, err)
+			}
+			local = link.Prev
+		}
+		if local != head {
+			return 0, fmt.Errorf("the local ledger does not reproduce the head the control plane holds at line %d; it holds something this point did not write", index)
+		}
+	}
+	sent := 0
+	for index < len(recs) {
+		batch, lines := nextBatch(recs[index:])
+		if tok, err = point(ctx); err != nil {
+			return sent, err
+		}
+		rc, err := client.Ingest(ctx, runID, index+1, lines, tok)
+		if err != nil {
+			return sent, err
+		}
+		if rc.ThroughIndex < index+1 || rc.ThroughIndex > index+batch {
+			return sent, fmt.Errorf("the control plane receipted through line %d for a request of lines %d-%d", rc.ThroughIndex, index+1, index+batch)
+		}
+		sent += rc.ThroughIndex - index
+		index = rc.ThroughIndex
+	}
+	return sent, nil
+}
+
+// nextBatch takes the leading records that fit one request under both caps
+// (always at least one, so an oversize line reaches the door to be refused
+// there rather than stalling the drain).
+func nextBatch(recs []ledger.Record) (int, [][]byte) {
+	var lines [][]byte
+	size := 0
+	for _, r := range recs {
+		if len(lines) >= apiclient.MaxReportLinesPerRequest {
+			break
+		}
+		if len(lines) > 0 && size+len(r.Raw)+1 > apiclient.MaxReportBytesPerRequest {
+			break
+		}
+		lines = append(lines, r.Raw)
+		size += len(r.Raw) + 1
+	}
+	return len(lines), lines
+}
+
+// retryableReport reports whether err is worth another pass: a 503 or a
+// transport failure, never a cancelled context or a definite answer.
+func retryableReport(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var re *apiclient.RetryableError
+	if errors.As(err, &re) {
+		return true
+	}
+	var se *apiclient.StatusError
+	if errors.Is(err, apiclient.ErrNotFound) || errors.Is(err, apiclient.ErrReportRefused) ||
+		errors.Is(err, apiclient.ErrUnauthorized) || errors.As(err, &se) {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+func retryDelay(attempt int, last error) time.Duration {
+	d := reportBackoff << (attempt - 1)
+	var re *apiclient.RetryableError
+	if errors.As(last, &re) && re.RetryAfter > d {
+		d = re.RetryAfter
+	}
+	return min(d, reportBackoffMax)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+const pointReportUsage = "point report: usage: agenthof point report <run-id> [--control-plane <url>] [--log-dir <dir>]"
+
+// cmdPointReport is `point report <run-id>`: drain the run's local ledger to
+// the control plane once, up to the end of the ledger as it is now. It is the
+// same drain a run performs inline, so a run whose process already exited can
+// be reported later.
+func cmdPointReport(argv []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("point report", flag.ContinueOnError)
+	cpFlag := fs.String("control-plane", "", "control plane base URL (env AGENTHOF_CONTROL_PLANE); needs the point credential (AGENTHOF_POINT_ISSUER, AGENTHOF_POINT_TOKEN_URL, AGENTHOF_POINT_CLIENT_ID, AGENTHOF_POINT_CLIENT_SECRET, AGENTHOF_POINT_SCOPE)")
+	logDir := fs.String("log-dir", ".agenthof/runs", "run log directory")
+	fs.SetOutput(stderr)
+	// The run id comes first; flags may follow it.
+	var runID string
+	if len(argv) > 0 && len(argv[0]) > 0 && argv[0][0] != '-' {
+		runID, argv = argv[0], argv[1:]
+	}
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+	if runID == "" && fs.NArg() == 1 {
+		runID = fs.Arg(0)
+	} else if fs.NArg() > 0 {
+		_, _ = fmt.Fprintln(stderr, pointReportUsage)
+		return 2
+	}
+	if !localRunID.MatchString(runID) {
+		_, _ = fmt.Fprintln(stderr, pointReportUsage)
+		return 2
+	}
+	base := controlPlaneBase(*cpFlag)
+	if base == "" {
+		_, _ = fmt.Fprintln(stderr, "point report: needs --control-plane or AGENTHOF_CONTROL_PLANE")
+		return 2
+	}
+	ledgerPath := filepath.Join(*logDir, runID+".jsonl")
+	if _, err := os.Stat(ledgerPath); err != nil {
+		_, _ = fmt.Fprintf(stderr, "point report: no local ledger for %s in %s\n", runID, *logDir)
+		return 1
+	}
+	sent, err := drainReport(context.Background(), base, reportPointResolver(), runID, ledgerPath)
+	if err != nil {
+		var sb bytes.Buffer
+		_, _ = fmt.Fprintf(&sb, "point report: %v (sent %d line(s) before stopping)\n", err, sent)
+		_, _ = fmt.Fprintf(&sb, "hint: re-run `agenthof point report %s` to resume from where the control plane stopped; a refusal or a mismatch will not clear by retrying\n", runID)
+		_, _ = stderr.Write(sb.Bytes())
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "reported %d line(s) of run %s to the control plane\n", sent, runID)
+	return 0
+}

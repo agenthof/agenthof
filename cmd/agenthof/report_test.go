@@ -1,0 +1,292 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/ledger"
+)
+
+// writeLocalLedger writes n chained records to <dir>/<runID>.jsonl and returns
+// the path and a headAt(k) giving the chain head after k lines.
+func writeLocalLedger(t *testing.T, dir, runID string, n int) (string, func(int) string) {
+	t.Helper()
+	path := filepath.Join(dir, runID+".jsonl")
+	c, err := ledger.Create(path, ledger.Unlocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heads := []string{c.Prev()}
+	for i := 1; i <= n; i++ {
+		line, _ := json.Marshal(map[string]any{"prev": c.Prev(), "kind": "step", "n": i})
+		if err := c.Append(line); err != nil {
+			t.Fatal(err)
+		}
+		heads = append(heads, c.Prev())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path, func(k int) string { return heads[k] }
+}
+
+// doorStub is a stand-in for the report door and cursor.
+type doorStub struct {
+	mu       sync.Mutex
+	held     int
+	head     string
+	headAt   func(int) string
+	tokens   []string
+	posts    []int // lines per POST
+	postCnt  int
+	maxBytes int
+	// failures: status to answer for the first len(fail) POSTs.
+	fail []int
+	// cursorStatus, when non-zero, answers every cursor with it.
+	cursorStatus int
+}
+
+func (d *doorStub) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.tokens = append(d.tokens, r.Header.Get("X-Agenthof-Point-Authorization")+"|"+r.Header.Get("Authorization"))
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/cursor"):
+			if d.cursorStatus != 0 {
+				w.WriteHeader(d.cursorStatus)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"index": d.held, "head": d.head})
+		case strings.HasSuffix(r.URL.Path, "/report"):
+			d.postCnt++
+			if len(d.fail) > 0 {
+				code := d.fail[0]
+				d.fail = d.fail[1:]
+				w.WriteHeader(code)
+				if code == 422 {
+					_, _ = w.Write([]byte(`{"reason":"bad line"}`))
+				}
+				return
+			}
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			body := buf.Bytes()
+			if len(body) > d.maxBytes {
+				d.maxBytes = len(body)
+			}
+			n := bytes.Count(body, []byte("\n"))
+			from, _ := strconv.Atoi(r.Header.Get("Agenthof-From-Index"))
+			if from != d.held+1 {
+				w.WriteHeader(409)
+				return
+			}
+			d.posts = append(d.posts, n)
+			d.held += n
+			d.head = d.headAt(d.held)
+			_ = json.NewEncoder(w).Encode(map[string]any{"through_index": d.held, "head_after": d.head})
+		}
+	})
+}
+
+func fastBackoff(t *testing.T) {
+	t.Helper()
+	old := reportBackoff
+	reportBackoff = time.Millisecond
+	t.Cleanup(func() { reportBackoff = old })
+}
+
+func pointTok(tok string) func(context.Context) (string, error) {
+	return func(context.Context) (string, error) { return tok, nil }
+}
+
+func newDoor(t *testing.T, headAt func(int) string, held int) (*doorStub, *httptest.Server) {
+	d := &doorStub{held: held, head: headAt(held), headAt: headAt}
+	ts := httptest.NewServer(d.handler())
+	t.Cleanup(ts.Close)
+	return d, ts
+}
+
+func TestDrainSendsFromCursor(t *testing.T) {
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 5)
+	d, ts := newDoor(t, headAt, 2)
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 3 {
+		t.Fatalf("sent %d err %v", sent, err)
+	}
+	if d.held != 5 || d.head != headAt(5) {
+		t.Fatalf("door holds %d %s", d.held, d.head)
+	}
+}
+
+func TestDrainIsIdempotentFromCursor(t *testing.T) {
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 4)
+	d, ts := newDoor(t, headAt, 4)
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 0 || d.postCnt != 0 {
+		t.Fatalf("sent %d posts %d err %v", sent, d.postCnt, err)
+	}
+	// A fresh run with nothing local past a zero cursor is also a no-op.
+	path0, headAt0 := writeLocalLedger(t, t.TempDir(), "r-bb", 0)
+	d0, ts0 := newDoor(t, headAt0, 0)
+	if sent, err := drainReport(context.Background(), ts0.URL, pointTok("pt"), "r-bb", path0); err != nil || sent != 0 || d0.postCnt != 0 {
+		t.Fatalf("empty: sent %d err %v", sent, err)
+	}
+}
+
+func TestDrainRetriesOnlyRetryable(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 3)
+
+	d, ts := newDoor(t, headAt, 0)
+	d.fail = []int{503}
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 3 || d.postCnt != 2 {
+		t.Fatalf("503 then ok: sent %d posts %d err %v", sent, d.postCnt, err)
+	}
+
+	for _, tc := range []struct {
+		code int
+		is   func(error) bool
+	}{
+		{422, func(e error) bool { return errors.Is(e, apiclient.ErrReportRefused) }},
+		{500, func(e error) bool { var se *apiclient.StatusError; return errors.As(e, &se) }},
+	} {
+		d, ts := newDoor(t, headAt, 0)
+		d.fail = []int{tc.code, tc.code, tc.code}
+		_, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+		if err == nil || !tc.is(err) || d.postCnt != 1 {
+			t.Fatalf("%d: err %v posts %d (want one post, typed error)", tc.code, err, d.postCnt)
+		}
+	}
+
+	d404, ts404 := newDoor(t, headAt, 0)
+	d404.cursorStatus = 404
+	_, err = drainReport(context.Background(), ts404.URL, pointTok("pt"), "r-aa", path)
+	if !errors.Is(err, apiclient.ErrNotFound) || d404.postCnt != 0 || len(d404.tokens) != 1 {
+		t.Fatalf("404: err %v requests %d", err, len(d404.tokens))
+	}
+
+	// A door that keeps answering 503 is given up on, with the retryable error.
+	dd, tsd := newDoor(t, headAt, 0)
+	dd.fail = make([]int, 50)
+	for i := range dd.fail {
+		dd.fail[i] = 503
+	}
+	_, err = drainReport(context.Background(), tsd.URL, pointTok("pt"), "r-aa", path)
+	var re *apiclient.RetryableError
+	if !errors.As(err, &re) || dd.postCnt > 10 {
+		t.Fatalf("persistent 503: err %v posts %d", err, dd.postCnt)
+	}
+}
+
+func TestDrainRefusesOnCursorHeadMismatch(t *testing.T) {
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 5)
+	d, ts := newDoor(t, headAt, 2)
+	d.head = "sha256:not-what-the-point-wrote"
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err == nil || sent != 0 || d.postCnt != 0 || !strings.Contains(err.Error(), "does not reproduce") {
+		t.Fatalf("sent %d posts %d err %v", sent, d.postCnt, err)
+	}
+	// A cursor beyond the local ledger is also refused before any post.
+	d2, ts2 := newDoor(t, headAt, 3)
+	d2.held, d2.head = 9, headAt(3)
+	if _, err := drainReport(context.Background(), ts2.URL, pointTok("pt"), "r-aa", path); err == nil || d2.postCnt != 0 {
+		t.Fatalf("beyond local: err %v posts %d", err, d2.postCnt)
+	}
+}
+
+func TestDrainBatchesRespectCaps(t *testing.T) {
+	n := apiclient.MaxReportLinesPerRequest*2 + 7
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", n)
+	d, ts := newDoor(t, headAt, 0)
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != n {
+		t.Fatalf("sent %d err %v", sent, err)
+	}
+	if len(d.posts) < 3 {
+		t.Fatalf("posts %v", d.posts)
+	}
+	for _, c := range d.posts {
+		if c > apiclient.MaxReportLinesPerRequest {
+			t.Fatalf("batch of %d lines over the cap", c)
+		}
+	}
+	if d.maxBytes > apiclient.MaxReportBytesPerRequest {
+		t.Fatalf("a request of %d bytes is over the cap", d.maxBytes)
+	}
+}
+
+func TestDrainSendsPointTokenNotInvoker(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "invoker-jwt")
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 3)
+	d, ts := newDoor(t, headAt, 0)
+	d.fail = []int{503}
+	fastBackoff(t)
+	n := 0
+	resolve := func(context.Context) (string, error) { n++; return fmt.Sprintf("pt-%d", n), nil }
+	if _, err := drainReport(context.Background(), ts.URL, resolve, "r-aa", path); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.tokens) < 4 || n < 2 {
+		t.Fatalf("requests %d, token resolutions %d", len(d.tokens), n)
+	}
+	for _, got := range d.tokens {
+		if !strings.HasPrefix(got, "Bearer pt-") || !strings.HasSuffix(got, "|") || strings.Contains(got, "invoker-jwt") {
+			t.Fatalf("request carried %q, want the point token alone", got)
+		}
+	}
+}
+
+func TestPointReportCommandDrainsAndReportsExit(t *testing.T) {
+	dir := t.TempDir()
+	path, headAt := writeLocalLedger(t, dir, "r-aa", 4)
+	_ = path
+	d, ts := newDoor(t, headAt, 1)
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
+	restore := reportPointResolver
+	reportPointResolver = func() func(context.Context) (string, error) { return pointTok("pt") }
+	t.Cleanup(func() { reportPointResolver = restore })
+
+	var out, errb bytes.Buffer
+	code := cmdPointReport([]string{"r-aa", "--control-plane", ts.URL, "--log-dir", dir}, &out, &errb)
+	if code != 0 || !strings.Contains(out.String(), "3 line") || d.held != 4 {
+		t.Fatalf("exit %d out %q err %q held %d", code, out.String(), errb.String(), d.held)
+	}
+
+	// A terminal refusal exits non-zero with the reason and a hint.
+	d2, ts2 := newDoor(t, headAt, 0)
+	d2.fail = []int{422}
+	out.Reset()
+	errb.Reset()
+	code = cmdPointReport([]string{"r-aa", "--control-plane", ts2.URL, "--log-dir", dir}, &out, &errb)
+	if code == 0 || !strings.Contains(errb.String(), "bad line") || !strings.Contains(errb.String(), "hint") {
+		t.Fatalf("exit %d err %q", code, errb.String())
+	}
+
+	// Usage mistakes: no run id, a path-shaped id, no control plane.
+	for _, args := range [][]string{{}, {"../x", "--control-plane", ts.URL}, {"r-aa", "--log-dir", dir}} {
+		errb.Reset()
+		if c := cmdPointReport(args, &out, &errb); c != 2 {
+			t.Fatalf("%v: exit %d", args, c)
+		}
+	}
+	// No such local ledger.
+	if c := cmdPointReport([]string{"r-bb", "--control-plane", ts.URL, "--log-dir", dir}, &out, &errb); c != 1 {
+		t.Fatalf("missing ledger: exit %d", c)
+	}
+	_ = os.Stdout
+}

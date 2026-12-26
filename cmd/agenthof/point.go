@@ -16,7 +16,7 @@ import (
 // pointAppend records the success event; a variable so a test can fail it.
 var pointAppend = control.Append
 
-const pointUsage = "point: usage: agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] | agenthof point revoke --name <name>  [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>]"
+const pointUsage = "point: usage: agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] | agenthof point revoke --name <name>  [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>] | agenthof point report <run-id> [--control-plane <url>] [--log-dir <dir>]"
 
 // cmdPoint is `point enroll` and `point revoke`: authorize the invoker against
 // the installed roles and record the enrollment or revocation of one
@@ -24,6 +24,9 @@ const pointUsage = "point: usage: agenthof point enroll --name <name> --issuer <
 // writes no file; the ledger is the only thing it changes. It asks for no
 // consent step because an enrollment grants no capability to disclose.
 func cmdPoint(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) > 0 && argv[0] == "report" {
+		return cmdPointReport(argv[1:], stdout, stderr)
+	}
 	if len(argv) < 1 || (argv[0] != "enroll" && argv[0] != "revoke") {
 		_, _ = fmt.Fprintln(stderr, pointUsage)
 		return 2
