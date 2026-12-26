@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -629,4 +630,116 @@ func TestIngestRefusesNonCanonicalTopLevelKeyWithoutCreatingFile(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	assertVerifies(t, root)
+}
+
+func appendTorn(t *testing.T, root string, b []byte) {
+	t.Helper()
+	f, err := os.OpenFile(ReportedPath(root, vPoint, vRun), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+}
+
+func TestIngestHealsATornReportedTail(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		from int
+	}{{"forward append", 3}, {"empty request", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			b := ingAdmit(t, root)
+			lines, head := chainLines(t, b, "", started(), stepped())
+			ingest(t, root, false, 1, lines, ingNow)
+			path := ReportedPath(root, vPoint, vRun)
+			clean, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A crash left half of the next record behind, never receipted.
+			appendTorn(t, root, []byte(`{"prev":"`+head[:10]))
+			more, _ := chainLines(t, b, head, engine.Event{Type: "step_started", Step: "t"})
+			var send [][]byte
+			if tc.name == "forward append" {
+				send = more
+			}
+			r := ingest(t, root, false, tc.from, send, ingNow)
+			if r.Refused {
+				t.Fatalf("refused: %s", r.Reason)
+			}
+			want := append([]byte{}, clean...)
+			if send != nil {
+				want = append(want, append(append([]byte{}, more[0]...), '\n')...)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("held bytes = %q, want %q (%v)", got, want, err)
+			}
+			assertVerifies(t, root)
+		})
+	}
+}
+
+func TestIngestRefusesWhenTruncatedTailMissesTheReceipt(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started(), stepped())
+	ingest(t, root, false, 1, lines, ingNow)
+	// Same length and chain-consistent, but not the bytes the witness receipted,
+	// then a torn fragment.
+	other, _ := chainLines(t, b, "", started(), engine.Event{Type: "step_started", Step: "other"})
+	path := ReportedPath(root, vPoint, vRun)
+	held := append(bytes.Join(other, []byte("\n")), '\n')
+	held = append(held, []byte(`{"prev":"x`)...)
+	if err := os.WriteFile(path, held, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ingest(root, vPoint, false, vRun, 3, nil, ingNow); err == nil {
+		t.Fatal("a torn tail whose prefix misses the receipt was healed")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, held) {
+		t.Fatalf("file changed on a refused heal: %q", got)
+	}
+}
+
+func TestIngestTornTailWithoutReceiptStaysFailClosed(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started())
+	path := ReportedPath(root, vPoint, vRun)
+	held := append(append([]byte{}, lines[0]...), []byte("\n{\"prev\":\"x")...)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, held, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ingest(root, vPoint, false, vRun, 1, lines, ingNow); err == nil {
+		t.Fatal("torn tail with no receipt was healed")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, held) {
+		t.Fatalf("file changed: %q", got)
+	}
+}
+
+func TestIngestHeldShorterThanReceiptStillFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started(), stepped(), engine.Event{Type: "step_started", Step: "t"})
+	ingest(t, root, false, 1, lines, ingNow)
+	// Shorter than the receipt AND torn: the heal must not paper over it.
+	held := append(append([]byte{}, lines[0]...), []byte("\n{\"prev\":\"x")...)
+	path := ReportedPath(root, vPoint, vRun)
+	if err := os.WriteFile(path, held, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ingest(root, vPoint, false, vRun, 4, nil, ingNow); err == nil {
+		t.Fatal("held shorter than receipt accepted")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, held) {
+		t.Fatalf("file changed: %q", got)
+	}
 }

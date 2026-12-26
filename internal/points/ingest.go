@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"time"
 
@@ -89,6 +90,9 @@ func Ingest(root, point string, revoked bool, runID string, fromIndex int, lines
 	}
 
 	path := ReportedPath(root, point, runID)
+	if err := healTornTail(path, runID, last); err != nil {
+		return res, err
+	}
 	heldCount, err := countLines(path)
 	if err != nil {
 		return res, err
@@ -222,6 +226,49 @@ func (st *reportedState) close() {
 	if st.chain != nil {
 		_ = st.chain.Close()
 	}
+}
+
+// healTornTail cuts an incomplete final fragment off the reported ledger so the
+// next append continues from the last whole record. The caller holds the
+// run's witness lock, so no other writer touches the file.
+//
+// Why this removes no evidence: a torn tail is a final write a crash left
+// partial, so no receipt can cover it, and the control plane never witnessed
+// or acknowledged those bytes. Only the bytes after the last whole record are
+// cut; every whole record keeps its exact bytes.
+//
+// It acts only when the run already has a receipt AND the whole records before
+// the fragment reproduce that receipt's head at its index, checked BEFORE
+// anything is cut. A ledger that is shorter than a receipt covers, or whose
+// prefix disagrees with it, is the opposite case (acknowledged data is
+// missing or changed) and is left byte-for-byte untouched, for the open path
+// to refuse. Without a receipt there is nothing to check a cut against, so a
+// torn ledger also stays as it is.
+func healTornTail(path, runID string, last Receipt) error {
+	if last.ThroughIndex == 0 {
+		return nil
+	}
+	recs, _, err := ledger.ReadVerify(path, ledger.Unlocked)
+	var te *ledger.TornError
+	if !errors.As(err, &te) {
+		return nil // clean, absent, or broken: nothing here to heal
+	}
+	if len(recs) < last.ThroughIndex {
+		return nil
+	}
+	sum := sha256.Sum256(recs[last.ThroughIndex-1].Raw)
+	if hex.EncodeToString(sum[:]) != last.HeadAfter {
+		return nil
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if err := ledger.TruncateTornTail(path, te.Offset); err != nil {
+		return fmt.Errorf("healing torn reported ledger: %w", err)
+	}
+	slog.Warn("truncated a torn tail from a reported ledger", "run_id", runID, "bytes", st.Size()-te.Offset)
+	return nil
 }
 
 // openReported opens the reported ledger for append. A pure forward append
