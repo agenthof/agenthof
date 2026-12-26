@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,12 +82,12 @@ func wantSet(t *testing.T, root, point, id string, present bool) {
 func TestPrunePointRunRemovesTheWholeSet(t *testing.T) {
 	root := t.TempDir()
 	old := pruneNow.Add(-90 * 24 * time.Hour)
-	pointRun(t, root, "p1", "r-old", "", 0, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a1", "", 0, old, old.Add(time.Hour), old)
 	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
 	if err != nil || n != 1 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	wantSet(t, root, "p1", "r-old", false)
+	wantSet(t, root, "p1", "r-00000000000000a1", false)
 	// The point's own files survive.
 	if !exists(points.PointDir(root, "p1")) {
 		t.Fatal("the point directory must survive")
@@ -97,63 +99,63 @@ func TestPruneKeysOnAdmissionTimeNotMtime(t *testing.T) {
 	old := pruneNow.Add(-90 * 24 * time.Hour)
 	recent := pruneNow.Add(-24 * time.Hour)
 	// A: admitted long ago, files touched just now.
-	pointRun(t, root, "p1", "r-a", "", 0, old, old.Add(time.Hour), pruneNow)
+	pointRun(t, root, "p1", "r-00000000000000a2", "", 0, old, old.Add(time.Hour), pruneNow)
 	// B: admitted recently, files carry an old mtime.
-	pointRun(t, root, "p1", "r-b", "", 0, recent, recent.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a3", "", 0, recent, recent.Add(time.Hour), old)
 	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
 	if err != nil || n != 1 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	wantSet(t, root, "p1", "r-a", false)
-	wantSet(t, root, "p1", "r-b", true)
+	wantSet(t, root, "p1", "r-00000000000000a2", false)
+	wantSet(t, root, "p1", "r-00000000000000a3", true)
 }
 
 func TestPruneWaitsForChildDeadline(t *testing.T) {
 	root := t.TempDir()
 	old := pruneNow.Add(-90 * 24 * time.Hour)
 	// Admitted long ago, but a child can still be admitted under it.
-	pointRun(t, root, "p1", "r-open", "", 0, old, pruneNow.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a4", "", 0, old, pruneNow.Add(time.Hour), old)
 	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
 	if err != nil || n != 0 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	wantSet(t, root, "p1", "r-open", true)
+	wantSet(t, root, "p1", "r-00000000000000a4", true)
 	// Once the deadline has passed it goes.
 	n, err = prunePointRunsAt(root, pruneCutoff(), pruneNow.Add(2*time.Hour))
 	if err != nil || n != 1 {
 		t.Fatalf("after the deadline: n=%d err=%v", n, err)
 	}
-	wantSet(t, root, "p1", "r-open", false)
+	wantSet(t, root, "p1", "r-00000000000000a4", false)
 }
 
 func TestPrunePointTreePrunesChildrenWithRoot(t *testing.T) {
 	root := t.TempDir()
 	old := pruneNow.Add(-90 * 24 * time.Hour)
 	recent := pruneNow.Add(-time.Hour)
-	pointRun(t, root, "p1", "r-root", "", 0, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a5", "", 0, old, old.Add(time.Hour), old)
 	// Children are admitted later than the root, even after the cutoff, and
 	// go with it.
-	pointRun(t, root, "p1", "r-kid", "r-root", 1, recent, old.Add(time.Hour), recent)
-	pointRun(t, root, "p1", "r-grandkid", "r-kid", 2, recent, old.Add(time.Hour), recent)
+	pointRun(t, root, "p1", "r-00000000000000a6", "r-00000000000000a5", 1, recent, old.Add(time.Hour), recent)
+	pointRun(t, root, "p1", "r-00000000000000a7", "r-00000000000000a6", 2, recent, old.Add(time.Hour), recent)
 	// An unrelated recent tree stays.
-	pointRun(t, root, "p1", "r-other", "", 0, recent, recent.Add(time.Hour), recent)
+	pointRun(t, root, "p1", "r-00000000000000a8", "", 0, recent, recent.Add(time.Hour), recent)
 	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
 	if err != nil || n != 3 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	for _, id := range []string{"r-root", "r-kid", "r-grandkid"} {
+	for _, id := range []string{"r-00000000000000a5", "r-00000000000000a6", "r-00000000000000a7"} {
 		wantSet(t, root, "p1", id, false)
 	}
-	wantSet(t, root, "p1", "r-other", true)
+	wantSet(t, root, "p1", "r-00000000000000a8", true)
 }
 
 func TestPruneTreeKeepsRootWhileADescendantIsBusy(t *testing.T) {
 	root := t.TempDir()
 	old := pruneNow.Add(-90 * 24 * time.Hour)
-	pointRun(t, root, "p1", "r-root", "", 0, old, old.Add(time.Hour), old)
-	pointRun(t, root, "p1", "r-kid", "r-root", 1, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a5", "", 0, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a6", "r-00000000000000a5", 1, old, old.Add(time.Hour), old)
 	// An open handle on the child's witness is what ingest holds.
-	w, err := points.OpenWitnessExisting(root, "p1", "r-kid")
+	w, err := points.OpenWitnessExisting(root, "p1", "r-00000000000000a6")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +163,8 @@ func TestPruneTreeKeepsRootWhileADescendantIsBusy(t *testing.T) {
 	if err != nil || n != 0 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	wantSet(t, root, "p1", "r-root", true)
-	wantSet(t, root, "p1", "r-kid", true)
+	wantSet(t, root, "p1", "r-00000000000000a5", true)
+	wantSet(t, root, "p1", "r-00000000000000a6", true)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -170,14 +172,14 @@ func TestPruneTreeKeepsRootWhileADescendantIsBusy(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Fatalf("after release: n=%d err=%v", n, err)
 	}
-	wantSet(t, root, "p1", "r-root", false)
-	wantSet(t, root, "p1", "r-kid", false)
+	wantSet(t, root, "p1", "r-00000000000000a5", false)
+	wantSet(t, root, "p1", "r-00000000000000a6", false)
 }
 
 func TestPruneBusyAdmissionLockSkipsThePoint(t *testing.T) {
 	root := t.TempDir()
 	old := pruneNow.Add(-90 * 24 * time.Hour)
-	pointRun(t, root, "p1", "r-old", "", 0, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000a1", "", 0, old, old.Add(time.Hour), old)
 	unlock, err := ledger.LockFile(filepath.Join(points.PointDir(root, "p1"), "admission.lock"))
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +189,7 @@ func TestPruneBusyAdmissionLockSkipsThePoint(t *testing.T) {
 	if perr != nil || n != 0 {
 		t.Fatalf("n=%d err=%v", n, perr)
 	}
-	wantSet(t, root, "p1", "r-old", true)
+	wantSet(t, root, "p1", "r-00000000000000a1", true)
 }
 
 func TestPruneTornWitnessKeyedOnMtime(t *testing.T) {
@@ -215,15 +217,15 @@ func TestPruneTornWitnessKeyedOnMtime(t *testing.T) {
 			}
 		}
 	}
-	mk("r-empty-old", "", old)
-	mk("r-torn-old", `{"prev":"","kind":"run_adm`, old)
-	mk("r-empty-fresh", "", pruneNow)
-	mk("r-torn-fresh", `{"prev":"","kind":"run_adm`, pruneNow)
+	mk("r-00000000000000b1", "", old)
+	mk("r-00000000000000b2", `{"prev":"","kind":"run_adm`, old)
+	mk("r-00000000000000b3", "", pruneNow)
+	mk("r-00000000000000b4", `{"prev":"","kind":"run_adm`, pruneNow)
 	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
 	if err != nil || n != 2 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	for id, want := range map[string]bool{"r-empty-old": false, "r-torn-old": false, "r-empty-fresh": true, "r-torn-fresh": true} {
+	for id, want := range map[string]bool{"r-00000000000000b1": false, "r-00000000000000b2": false, "r-00000000000000b3": true, "r-00000000000000b4": true} {
 		if got := exists(points.WitnessPath(root, "p1", id)); got != want {
 			t.Errorf("%s witness present=%v want %v", id, got, want)
 		}
@@ -237,30 +239,30 @@ func TestPruneOrphanReportedAndProofCleaned(t *testing.T) {
 	root := t.TempDir()
 	old := pruneNow.Add(-90 * 24 * time.Hour)
 	recent := pruneNow.Add(-time.Hour)
-	pointRun(t, root, "p1", "r-live", "", 0, recent, recent.Add(time.Hour), recent)
+	pointRun(t, root, "p1", "r-00000000000000c1", "", 0, recent, recent.Add(time.Hour), recent)
 	// A run whose witness is already gone but whose reported ledger, proof and
 	// a proof temp remain, as after a crash between removals.
-	pointRun(t, root, "p1", "r-gone", "", 0, old, old.Add(time.Hour), old)
-	tmp := filepath.Join(points.PointDir(root, "p1"), "r-gone.anchor.tmp-123")
-	liveTmp := filepath.Join(points.PointDir(root, "p1"), "r-live.anchor.tmp-456")
+	pointRun(t, root, "p1", "r-00000000000000c2", "", 0, old, old.Add(time.Hour), old)
+	tmp := filepath.Join(points.PointDir(root, "p1"), "r-00000000000000c2.anchor.tmp-123")
+	liveTmp := filepath.Join(points.PointDir(root, "p1"), "r-00000000000000c1.anchor.tmp-456")
 	for _, p := range []string{tmp, liveTmp} {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Remove(points.WitnessPath(root, "p1", "r-gone")); err != nil {
+	if err := os.Remove(points.WitnessPath(root, "p1", "r-00000000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
 	if err != nil || n != 0 {
 		t.Fatalf("n=%d err=%v (stragglers are not runs)", n, err)
 	}
-	for _, p := range []string{points.ReportedPath(root, "p1", "r-gone"), points.AnchorPath(root, "p1", "r-gone"), tmp} {
+	for _, p := range []string{points.ReportedPath(root, "p1", "r-00000000000000c2"), points.AnchorPath(root, "p1", "r-00000000000000c2"), tmp} {
 		if exists(p) {
 			t.Errorf("%s must be cleaned", p)
 		}
 	}
-	wantSet(t, root, "p1", "r-live", true)
+	wantSet(t, root, "p1", "r-00000000000000c1", true)
 	if !exists(liveTmp) {
 		t.Error("a live run's proof temp must stay")
 	}
@@ -277,5 +279,181 @@ func TestPruneNoPointsDirUnchanged(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(root, "points")); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("pruning must not create points/: %v", serr)
+	}
+}
+
+const (
+	idTornParent = "r-00000000000000d1"
+	idTornChild  = "r-00000000000000d2"
+	idUnterm     = "r-00000000000000d3"
+	idOdd        = "-odd name"
+)
+
+// plantWitness writes a witness file of the given bytes with a set mtime.
+func plantWitness(t *testing.T, root, point, id, content string, mtime time.Time) {
+	t.Helper()
+	p := points.WitnessPath(root, point, id)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unterminated is a complete run_admitted record with no trailing newline: it
+// decodes, but the chain cannot be verified.
+func unterminated(id string, at time.Time) string {
+	return `{"prev":"","kind":"run_admitted","time":"` + at.Format(time.RFC3339) + `","binding":{"invoker":{"subject":"dana@example.com"},"role":"analyst","workflow":"report","run_id":"` + id + `"}}`
+}
+
+func TestPruneUnverifiableFirstRecordIsKeyedOnMtimeNotAnError(t *testing.T) {
+	root := t.TempDir()
+	old := pruneNow.Add(-90 * 24 * time.Hour)
+	plantWitness(t, root, "p1", idUnterm, unterminated(idUnterm, old), old)
+	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if exists(points.WitnessPath(root, "p1", idUnterm)) {
+		t.Fatal("the witness must be pruned by mtime")
+	}
+	// A fresh one is kept.
+	plantWitness(t, root, "p1", idUnterm, unterminated(idUnterm, old), pruneNow)
+	n, err = prunePointRunsAt(root, pruneCutoff(), pruneNow)
+	if err != nil || n != 0 || !exists(points.WitnessPath(root, "p1", idUnterm)) {
+		t.Fatalf("fresh: n=%d err=%v", n, err)
+	}
+}
+
+func TestPruneKeepsATornChildWhileAParentCanStillAdmit(t *testing.T) {
+	root := t.TempDir()
+	cutoff := pruneNow.Add(-4 * time.Minute)
+	parentAt := pruneNow.Add(-6 * time.Minute)
+	// The parent's deadline is still open; its torn child is older than the cutoff.
+	pointRun(t, root, "p1", idTornParent, "", 0, pruneNow.Add(-time.Minute), pruneNow.Add(5*time.Minute), pruneNow)
+	plantWitness(t, root, "p1", idTornChild, `{"prev":"","kind":"run_adm`, parentAt.Add(time.Minute))
+	// A zero-length witness is not cap-counted and goes on mtime alone.
+	plantWitness(t, root, "p1", "r-00000000000000d4", "", parentAt)
+	n, err := prunePointRunsAt(root, cutoff, pruneNow)
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if !exists(points.WitnessPath(root, "p1", idTornChild)) {
+		t.Fatal("a torn child must stay while the parent can still admit")
+	}
+	if exists(points.WitnessPath(root, "p1", "r-00000000000000d4")) {
+		t.Fatal("a zero-length witness is keyed on mtime alone")
+	}
+	// Once no deadline is open the torn child goes.
+	n, err = prunePointRunsAt(root, cutoff, pruneNow.Add(time.Hour))
+	if err != nil || n < 1 || exists(points.WitnessPath(root, "p1", idTornChild)) {
+		t.Fatalf("after the deadline: n=%d err=%v", n, err)
+	}
+}
+
+func TestPruneTouchesOnlyRunShapedFiles(t *testing.T) {
+	root := t.TempDir()
+	old := pruneNow.Add(-90 * 24 * time.Hour)
+	plantWitness(t, root, "p1", idOdd, "keep me\n", old)
+	pd := points.PointDir(root, "p1")
+	var kept []string
+	for _, n := range []string{"backup.anchor", "point.ledger.anchor", "point.ledger"} {
+		p := filepath.Join(pd, n)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kept = append(kept, p)
+	}
+	rp := filepath.Join(pd, "reported", "notes.jsonl")
+	if err := os.MkdirAll(filepath.Dir(rp), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rp, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kept = append(kept, rp, points.WitnessPath(root, "p1", idOdd))
+	if n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow); err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	for _, p := range kept {
+		if !exists(p) {
+			t.Errorf("%s must be left alone", p)
+		}
+	}
+}
+
+// pointsWiring seeds an old finished tree and a recent run under the control
+// root and returns the control log path and ids.
+func pointsWiring(t *testing.T) (ctl, root string) {
+	t.Helper()
+	ctl = applied(t, writeSample(t))
+	root = filepath.Dir(ctl)
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	recent := time.Now().Add(-time.Hour)
+	pointRun(t, root, "p1", "r-00000000000000e1", "", 0, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000e2", "r-00000000000000e1", 1, old, old.Add(time.Hour), old)
+	pointRun(t, root, "p1", "r-00000000000000e3", "", 0, recent, recent.Add(time.Hour), recent)
+	return ctl, root
+}
+
+func TestRunsPruneDrivesThePointsPrune(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	ctl, root := pointsWiring(t)
+	var out bytes.Buffer
+	code := cmdRuns(pruneArgs(ctl, "--older-than", "180d", "--log-dir", t.TempDir(), "--artifact-dir", filepath.Join(t.TempDir(), "none")), &out)
+	if code != 0 || !strings.Contains(out.String(), "pruned 2 run(s) and 0 artifact(s) older than 180d") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	wantSet(t, root, "p1", "r-00000000000000e1", false)
+	wantSet(t, root, "p1", "r-00000000000000e2", false)
+	wantSet(t, root, "p1", "r-00000000000000e3", true)
+	if e := lastControlEvent(t, ctl); e.Outcome != "success" || e.Detail != "pruned 2 run(s) and 0 artifact(s) older than 180d" {
+		t.Fatalf("recorded: %+v", e)
+	}
+}
+
+func TestRunsPrunePointFailureStillPrunesArtifactsAndRecordsNoHostPath(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	ctl, root := pointsWiring(t)
+	// Make one run unprunable: its reported ledger is a non-empty directory.
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	pointRun(t, root, "p1", "r-00000000000000e4", "", 0, old, old.Add(time.Hour), old)
+	rp := points.ReportedPath(root, "p1", "r-00000000000000e4")
+	if err := os.Remove(rp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rp, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	artifactDir := t.TempDir()
+	art := filepath.Join(artifactDir, strings.Repeat("a", 64))
+	if err := os.WriteFile(art, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(art, old, old); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code := cmdRuns(pruneArgs(ctl, "--older-than", "180d", "--log-dir", t.TempDir(), "--artifact-dir", artifactDir), &out)
+	if code != 1 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if exists(art) {
+		t.Fatal("artifact retention must still run")
+	}
+	wantSet(t, root, "p1", "r-00000000000000e1", false)
+	e := lastControlEvent(t, ctl)
+	if e.Outcome != "error" || e.Reason == nil {
+		t.Fatalf("recorded: %+v", e)
+	}
+	if strings.Contains(e.Reason.Message, root) || strings.Contains(e.Detail, root) {
+		t.Fatalf("recorded reason leaks a host path: %q / %q", e.Reason.Message, e.Detail)
+	}
+	if !strings.Contains(e.Detail, "pruned 2 run(s) and 1 artifact(s)") {
+		t.Fatalf("detail: %q", e.Detail)
 	}
 }

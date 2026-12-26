@@ -11,12 +11,13 @@ import (
 
 	"github.com/agenthof/agenthof/internal/ledger"
 	"github.com/agenthof/agenthof/internal/points"
+	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
 // prunePointRuns removes the per-run sets of finished point runs from the
 // control plane's points namespace, which sits beside the control ledger. A
 // run's set is its witness ledger, its reported ledger and its anchor proof;
-// they go together or not at all. It returns the number of runs removed.
+// they are removed as one unit, the witness last. It returns the number of runs removed.
 //
 // The key is the witnessed admission time, not file modification time: the
 // control plane wrote the witness, so its recorded time says when the run was
@@ -27,16 +28,18 @@ import (
 // files and never gives a slot back, so a run that can still admit a child
 // keeps every witness it has.
 //
-// A witness whose first record cannot be read as an admission (torn, or
-// zero-length) has no admission time and is keyed on its modification time,
-// in that case only; it is removed on its own, never with a tree.
+// A witness whose first record cannot be verified as an admission (torn,
+// broken, or zero-length) has no admission time and is keyed on its
+// modification time, in that case only; it is removed on its own, never with
+// a tree. A non-empty one counts against its parent's spawn cap, so it is
+// also kept while any run in the point can still admit a child.
 //
 // Per point the admission lock is held, as child admission holds it, and per
 // run the witness lock, as ingest holds it; a point or run whose lock is busy
 // is left for a later pass. Within a run the reported ledger and the proof go
 // first and the witness last, because the witness carries the run's identity:
-// a crash part-way leaves a witness that the next pass retries. A tree whose
-// descendant could not be removed keeps its root. A reported ledger or proof
+// a crash part-way leaves a witness that the next pass retries. A root whose
+// descendant could not be removed survives (other descendants may be gone). A reported ledger or proof
 // whose witness is already gone is cleaned in a final pass per point; those
 // stragglers are not runs and are not counted.
 //
@@ -71,12 +74,8 @@ func prunePointRunsAt(root string, cutoff, now time.Time) (int, error) {
 }
 
 func prunePoint(root, point string, cutoff, now time.Time) (int, error) {
-	links, err := points.AdmissionLinks(root, point)
-	if err != nil {
-		if errors.Is(err, points.ErrBadName) {
-			return 0, nil // not a point directory
-		}
-		return 0, err
+	if _, err := points.AdmissionLinks(root, point); err != nil && errors.Is(err, points.ErrBadName) {
+		return 0, nil // not a point directory
 	}
 	unlock, err := ledger.LockFile(filepath.Join(points.PointDir(root, point), "admission.lock"))
 	if err != nil {
@@ -86,17 +85,39 @@ func prunePoint(root, point string, cutoff, now time.Time) (int, error) {
 		return 0, err
 	}
 	defer unlock()
+	// Listed under the lock, so the set cannot change between the read and
+	// the removals.
+	links, err := points.AdmissionLinks(root, point)
+	if err != nil {
+		return 0, err
+	}
 
+	// Read each witness's admission once. A witness whose first record cannot
+	// be verified as an admission (torn, broken, not run_admitted) has no
+	// usable admission time and is handled by modification time below.
+	adm := map[string]points.WitnessEvent{}
 	known := map[string]bool{}
-	children := map[string][]string{}
+	var timeless []string
+	openDeadline := false
 	for _, l := range links {
+		var evs []points.WitnessEvent
 		if l.Known {
-			known[l.RunID] = true
+			evs, _, _ = points.ReadWitness(root, point, l.RunID)
+		}
+		if len(evs) == 0 || evs[0].Kind != points.KindRunAdmitted || evs[0].Binding.RunID != l.RunID {
+			timeless = append(timeless, l.RunID)
+			continue
+		}
+		adm[l.RunID] = evs[0]
+		known[l.RunID] = true
+		if !evs[0].ChildDeadline.Before(now) {
+			openDeadline = true
 		}
 	}
-	for _, l := range links {
-		if l.Known && l.ParentRunID != "" && known[l.ParentRunID] {
-			children[l.ParentRunID] = append(children[l.ParentRunID], l.RunID)
+	children := map[string][]string{}
+	for id, e := range adm {
+		if p := e.Binding.ParentRunID; p != "" && known[p] {
+			children[p] = append(children[p], id)
 		}
 	}
 
@@ -114,8 +135,9 @@ func prunePoint(root, point string, cutoff, now time.Time) (int, error) {
 		}
 		return gone
 	}
-	// removeTree removes the descendants first and the root last, and keeps
-	// a node whose descendant remains so the tree stays whole for a retry.
+	// removeTree removes the descendants first and the root last. A root whose
+	// descendant remains (busy, or failed to go) is kept, so it survives to be
+	// retried; siblings and other descendants may already be gone.
 	var removeTree func(id string) bool
 	removeTree = func(id string) bool {
 		all := true
@@ -126,53 +148,41 @@ func prunePoint(root, point string, cutoff, now time.Time) (int, error) {
 		}
 		return all && removeRun(id)
 	}
-
-	for _, l := range links {
-		if !l.Known {
-			continue
-		}
-		if l.ParentRunID != "" && known[l.ParentRunID] {
+	for id, e := range adm {
+		if p := e.Binding.ParentRunID; p != "" && known[p] {
 			continue // reached through its parent
 		}
-		evs, _, rerr := points.ReadWitness(root, point, l.RunID)
-		if len(evs) == 0 || evs[0].Kind != points.KindRunAdmitted {
-			if rerr != nil {
-				errs = append(errs, fmt.Errorf("run %s: %w", l.RunID, rerr))
-			}
-			continue
+		if e.Time.Before(cutoff) && e.ChildDeadline.Before(now) {
+			removeTree(id)
 		}
-		adm := evs[0]
-		if !adm.Time.Before(cutoff) || !adm.ChildDeadline.Before(now) {
-			continue
-		}
-		removeTree(l.RunID)
 	}
 
-	// Witnesses with no admission time: unreadable first records, and the
-	// zero-length files AdmissionLinks leaves out.
+	// Witnesses with no admission time, keyed on modification time. The
+	// zero-length files AdmissionLinks leaves out join them. A zero-length
+	// file is never counted against a parent's spawn cap; a non-empty one is,
+	// so while any run in the point can still admit a child it is kept.
 	linked := map[string]bool{}
 	for _, l := range links {
 		linked[l.RunID] = true
-	}
-	var timeless []string
-	for _, l := range links {
-		if !l.Known {
-			timeless = append(timeless, l.RunID)
-		}
 	}
 	wents, werr := os.ReadDir(filepath.Dir(points.WitnessPath(root, point, "x")))
 	if werr != nil && !errors.Is(werr, fs.ErrNotExist) {
 		errs = append(errs, werr)
 	}
 	for _, e := range wents {
-		id, ok := strings.CutSuffix(e.Name(), ".jsonl")
-		if ok && !e.IsDir() && !linked[id] && !strings.HasPrefix(id, ".") {
+		if id, ok := strings.CutSuffix(e.Name(), ".jsonl"); ok && !e.IsDir() && !linked[id] {
 			timeless = append(timeless, id)
 		}
 	}
 	for _, id := range timeless {
+		if !sidecar.RunIDRE.MatchString(id) {
+			continue
+		}
 		info, serr := os.Lstat(points.WitnessPath(root, point, id))
 		if serr != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if info.Size() > 0 && openDeadline {
 			continue
 		}
 		removeRun(id)
@@ -257,7 +267,7 @@ func pruneOrphans(root, point string) error {
 	if ents, err := os.ReadDir(rdir); err == nil {
 		for _, e := range ents {
 			id, ok := strings.CutSuffix(e.Name(), ".jsonl")
-			if ok && !e.IsDir() && !strings.HasPrefix(id, ".") && witnessGone(id) {
+			if ok && !e.IsDir() && sidecar.RunIDRE.MatchString(id) && witnessGone(id) {
 				if err := removeIfPresent(filepath.Join(rdir, e.Name())); err != nil {
 					errs = append(errs, err)
 				}
@@ -283,7 +293,7 @@ func pruneOrphans(root, point string) error {
 				continue
 			}
 		}
-		if id == "" || strings.HasPrefix(id, ".") || !witnessGone(id) {
+		if !sidecar.RunIDRE.MatchString(id) || !witnessGone(id) {
 			continue
 		}
 		if err := removeIfPresent(filepath.Join(pdir, name)); err != nil {

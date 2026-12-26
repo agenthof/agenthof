@@ -2190,9 +2190,6 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 	// ledger, keyed on the witnessed admission time, not file age.
 	pointRuns, pointErr := prunePointRuns(*controlLog, dur)
 	runsPruned += pointRuns
-	if pointErr != nil {
-		return ioError(pointErr, fmt.Sprintf("pruned %d run(s) older than %s before the error", runsPruned, *olderThan))
-	}
 	// The printed line and the recorded detail are one format string, so
 	// they cannot disagree; <olderThan> is the flag's own text.
 	summary := func(artifacts int) string {
@@ -2219,6 +2216,11 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 		return ioError(statErr, summary(0))
 	}
 
+	// A point-run failure comes after the artifact sweep, so one unprunable
+	// witness never switches artifact retention off.
+	if pointErr != nil {
+		return ioError(pointErr, summary(artifactsPruned))
+	}
 	line := summary(artifactsPruned)
 	_, _ = fmt.Fprintln(out, line)
 	return record("success", nil, line, 0)
