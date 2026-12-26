@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/agenthof/agenthof/internal/apiclient"
 )
 
 // reportInterval is how often a running control-plane run carries its new
@@ -36,7 +38,7 @@ var reportNoticeAfter = time.Second
 // runReporter streams a run tree's local ledgers to the control plane while
 // the tree executes, then makes a last attempt when it ends. It owns the set
 // of run ids still being reported (seeded with the root; children join through
-// add) and a memo of the ids the control plane has closed. Reporting never
+// add); an id the control plane closed leaves it. Reporting never
 // changes a run's own outcome: a failure leaves the lines in the local
 // ledgers, which `agenthof point report` drains later.
 type runReporter struct {
@@ -48,12 +50,10 @@ type runReporter struct {
 	// drain reports one run id's ledger. A field so a test can replace it.
 	drain func(reqCtx, waitCtx context.Context, runID, ledgerPath string, retries int) (int, bool, error)
 
-	mu     sync.Mutex
-	open   []string
-	seen   map[string]bool // every id ever accepted: open, closed or dropped
-	closed map[string]bool
-	failed bool  // an id was dropped on a definite answer
-	cause  error // the first error that left something unreported
+	mu      sync.Mutex
+	open    []string        // ids still being reported
+	dropped []string        // ids a live pass gave up on; the final pass tries them once more
+	seen    map[string]bool // every id ever accepted
 
 	// stopWaits ends the ticker and the pauses between requests; abortReqs
 	// abandons a request in flight and is used only when one overruns the
@@ -81,7 +81,7 @@ func newTreeReporter(base string, point func(context.Context) (string, error), r
 	reqCtx, abortReqs := context.WithCancel(context.Background())
 	r := &runReporter{
 		base: base, root: rootID, logDir: logDir,
-		open: []string{rootID}, seen: map[string]bool{rootID: true}, closed: map[string]bool{},
+		open: []string{rootID}, seen: map[string]bool{rootID: true},
 		stopWaits: stopWaits, abortReqs: abortReqs, waitCtx: waitCtx, reqCtx: reqCtx,
 	}
 	r.point = func(ctx context.Context) (string, error) {
@@ -128,81 +128,72 @@ func (r *runReporter) add(runID string) {
 
 func (r *runReporter) ledgerOf(id string) string { return filepath.Join(r.logDir, id+".jsonl") }
 
-func (r *runReporter) snapshot() []string {
+func (r *runReporter) snapshot(withDropped bool) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]string(nil), r.open...)
-}
-
-func (r *runReporter) isOpen(id string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Contains(r.open, id)
-}
-
-func (r *runReporter) noteCause(err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cause == nil {
-		r.cause = err
+	ids := append([]string(nil), r.open...)
+	if withDropped {
+		ids = append(ids, r.dropped...)
 	}
+	return ids
 }
 
-func (r *runReporter) reason() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cause == nil {
-		return "unexpected answer"
-	}
-	return reportReason(r.cause)
-}
-
-func (r *runReporter) hadFailure() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.failed
-}
-
-// settle takes id out of the open set; closed records that the control plane
-// closed it, otherwise it was dropped on a definite answer.
-func (r *runReporter) settle(id string, closed bool) {
+// settle takes id out of the open and dropped sets. A live pass that gave up
+// on the id parks it in dropped; an id the control plane closed is gone for
+// good and is never drained again.
+func (r *runReporter) settle(id string, park bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.open = slices.DeleteFunc(r.open, func(o string) bool { return o == id })
-	if closed {
-		r.closed[id] = true
-	} else {
-		r.failed = true
+	r.dropped = slices.DeleteFunc(r.dropped, func(o string) bool { return o == id })
+	if park {
+		r.dropped = append(r.dropped, id)
 	}
 }
 
-// pass drains a snapshot of the open ids once and reports whether it was cut
-// short. A ledger not created yet is skipped and stays open. A transport
-// failure, an unresolvable point credential or an ended context abandons the
-// pass with every id still open, to be retried next tick. A definite answer
-// drops only the id it concerns, so its siblings keep reporting. An id the
-// control plane closed leaves the open set and is never drained again.
-func (r *runReporter) pass(reqCtx, waitCtx context.Context, retries int) (aborted bool) {
-	for _, id := range r.snapshot() {
-		if waitCtx.Err() != nil {
-			return true
+// passResult is what a pass could not finish: abort is the error that cut it
+// short (every id still pending), drop the first definite answer that left an
+// id unreported.
+type passResult struct{ abort, drop error }
+
+func (p passResult) aborted() bool { return p.abort != nil }
+
+// pass drains the pending ids once and reports what it could not finish. A
+// ledger not created yet is skipped and stays pending. A transport failure, a
+// rejected or unresolvable point credential, or an ended context abandons the
+// pass with every id still pending, to be retried next tick. A definite answer
+// about one run leaves its siblings reporting: a live pass parks the id, and
+// the final pass (final=true), which also retries the parked ids once, records
+// it. An id the control plane closed is never drained again.
+func (r *runReporter) pass(reqCtx, waitCtx context.Context, retries int, final bool) (res passResult) {
+	for _, id := range r.snapshot(final) {
+		if err := waitCtx.Err(); err != nil {
+			res.abort = err
+			return res
 		}
 		_, closed, err := r.drain(reqCtx, waitCtx, id, r.ledgerOf(id), retries)
 		switch {
 		case err == nil:
-			if closed {
+			if closed || final {
+				r.settle(id, false)
+			}
+		case errors.As(err, new(*pointFailure)):
+			res.abort = err
+			return res
+		case errors.Is(err, fs.ErrNotExist):
+		case waitCtx.Err() != nil || retryableReport(waitCtx, err) || errors.Is(err, apiclient.ErrUnauthorized):
+			res.abort = err
+			return res
+		default:
+			if res.drop == nil {
+				res.drop = err
+			}
+			if !final {
 				r.settle(id, true)
 			}
-		case errors.Is(err, fs.ErrNotExist):
-		case waitCtx.Err() != nil || retryableReport(waitCtx, err) || errors.As(err, new(*pointFailure)):
-			r.noteCause(err)
-			return true
-		default:
-			r.noteCause(err)
-			r.settle(id, false)
 		}
 	}
-	return false
+	return res
 }
 
 func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
@@ -220,13 +211,13 @@ func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
 		if waitCtx.Err() != nil {
 			return
 		}
-		r.pass(reqCtx, waitCtx, reportMaxRetries)
+		r.pass(reqCtx, waitCtx, reportMaxRetries, false)
 	}
 }
 
-// anyLedger reports whether any open id has a ledger on disk.
+// anyLedger reports whether any pending id has a ledger on disk.
 func (r *runReporter) anyLedger() bool {
-	for _, id := range r.snapshot() {
+	for _, id := range r.snapshot(true) {
 		if _, err := os.Stat(r.ledgerOf(id)); err == nil {
 			return true
 		}
@@ -235,12 +226,12 @@ func (r *runReporter) anyLedger() bool {
 }
 
 // finish stops the background drain's ticker and pauses, lets any request it
-// has in flight complete, then makes one bounded final pass over the ids still
-// open; the bound covers the whole pass, not each id. If the tree could not be
+// has in flight complete, then makes one bounded final pass over every id not yet closed
+// (those a live pass gave up on included); the bound covers the whole pass, not each id. If the tree could not be
 // fully reported it prints one warning naming the recovery command to stderr.
 func (r *runReporter) finish(stderr io.Writer) {
 	// A tree that wrote no ledger has nothing to report.
-	if !r.anyLedger() && !r.hadFailure() {
+	if !r.anyLedger() {
 		r.stopWaits()
 		r.wg.Wait()
 		r.abortReqs()
@@ -271,10 +262,20 @@ func (r *runReporter) finish(stderr io.Writer) {
 	}
 	defer r.abortReqs()
 
-	aborted := r.pass(ctx, ctx, reportFinalRetries)
+	res := r.pass(ctx, ctx, reportFinalRetries, true)
 	close(stopNotice)
 	<-noticed
-	if aborted || r.hadFailure() {
-		_, _ = fmt.Fprintf(stderr, "run %s: WARN: its ledger could not be fully reported to the control plane (%s); run `agenthof point report %s` to send the rest\n", r.root, r.reason(), r.root)
+	if cause := cmpOr(res.abort, res.drop); cause != nil {
+		_, _ = fmt.Fprintf(stderr, "run %s: WARN: its ledger could not be fully reported to the control plane (%s); run `agenthof point report %s` to send the rest\n", r.root, reportReason(cause), r.root)
 	}
+}
+
+// cmpOr returns the first non-nil error.
+func cmpOr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }
