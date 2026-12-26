@@ -2206,14 +2206,14 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 	if _, statErr := os.Stat(*artifactDir); statErr == nil {
 		artifacts, err := artifact.NewStore(*artifactDir)
 		if err != nil {
-			return ioError(err, summary(0))
+			return ioError(errors.Join(err, pointErr), summary(0))
 		}
 		artifactsPruned, err = artifacts.Prune(dur)
 		if err != nil {
-			return ioError(err, summary(0))
+			return ioError(errors.Join(err, pointErr), summary(0))
 		}
 	} else if !os.IsNotExist(statErr) {
-		return ioError(statErr, summary(0))
+		return ioError(errors.Join(statErr, pointErr), summary(0))
 	}
 
 	// A point-run failure comes after the artifact sweep, so one unprunable

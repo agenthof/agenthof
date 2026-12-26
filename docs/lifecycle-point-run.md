@@ -179,9 +179,10 @@ Neither runs at the point, and neither is available over `serve`.
 namespace. A run is anchored only when the control plane has itself witnessed
 it closing: its reported ledger must be a whole, intact chain ending at the
 run's final event, and the witness ledger's `run_closed` must name exactly that
-line count and chain head. A run the control plane has not closed, or whose
-held copy differs from what it closed, is reported as not anchorable and left
-alone. The proof is written beside the run's files as `<run-id>.anchor`, the
+line count and chain head. A run the control plane has not closed is not a
+candidate and is passed over without a word; a closed run whose held copy
+differs from what it closed is reported as not anchorable and left alone. Only
+`--pending` considers point runs: `audit anchor --run` does not take one. The proof is written beside the run's files as `<run-id>.anchor`, the
 same shape as for a local run, and the act is recorded on the control ledger
 under the same `anchor` grant. `audit report --point <p> --run <id>` shows the
 proof's verdict. What is anchored is the **reported** ledger. The **witness**

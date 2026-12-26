@@ -24,10 +24,10 @@ exists points/p1/reported/r-00000000000000a1.jsonl
 # 1. The sweep anchors the three closed runs; the open one is not a candidate. The proof
 # sits beside the point's ledgers; the witness is never anchored.
 exec agenthof audit anchor --control-log control.jsonl --pending --as dana@example.com --groups platform-eng --log-dir logs
-stdout 'anchored run r-00000000000000a1: events=3 sha256=[0-9a-f]{64}'
-stdout 'anchored run r-00000000000000b1: events=3 sha256=[0-9a-f]{64}'
-stdout 'anchored run r-00000000000000b2: events=3 sha256=[0-9a-f]{64}'
-! stdout 'anchored run r-00000000000000a2'
+stdout 'anchored reported ledger of run r-00000000000000a1 at point p1: events=3 sha256=[0-9a-f]{64}'
+stdout 'anchored reported ledger of run r-00000000000000b1 at point p1: events=3 sha256=[0-9a-f]{64}'
+stdout 'anchored reported ledger of run r-00000000000000b2 at point p1: events=3 sha256=[0-9a-f]{64}'
+! stdout 'anchored reported ledger of run r-00000000000000a2'
 ! stdout r-00000000000000a2
 stdout '^pending: 3 anchored, 0 skipped \(not anchorable\), 0 remaining$'
 rekor requests 3
@@ -41,7 +41,8 @@ exists points/p1/r-00000000000000b2.anchor
 # 2. The proof reads back through audit report, which accepts it.
 exec agenthof audit report --point p1 --run r-00000000000000a1 --control-root .
 stdout 'ledger anchor: '
-! stdout 'not anchored'
+stdout 'the reported ledger only; the witnessed record is not anchored'
+! stdout 'ledger anchor: not anchored'
 
 # 3. A second sweep has nothing left to file.
 exec agenthof audit anchor --control-log control.jsonl --pending --as dana@example.com --groups platform-eng --log-dir logs

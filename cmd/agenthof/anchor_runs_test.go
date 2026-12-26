@@ -1050,7 +1050,7 @@ func TestAnchorPendingAnchorsAPointRun(t *testing.T) {
 	if code != 0 || b.count() != 2 {
 		t.Fatalf("exit %d submits %d\n%s", code, b.count(), out)
 	}
-	if !strings.Contains(out, "anchored run "+pid+": events=3 sha256=") || !strings.Contains(out, "pending: 2 anchored, 0 skipped (not anchorable), 0 remaining\n") {
+	if !strings.Contains(out, "anchored reported ledger of run "+pid+" at point p1: events=3 sha256=") || !strings.Contains(out, "pending: 2 anchored, 0 skipped (not anchorable), 0 remaining\n") {
 		t.Fatalf("stdout:\n%s", out)
 	}
 	proof := points.AnchorPath(root, "p1", pid)
@@ -1072,7 +1072,7 @@ func TestAnchorPendingAnchorsAPointRun(t *testing.T) {
 	}
 	// audit report reads the proof back from its points location
 	var rep bytes.Buffer
-	if code := cmdAuditReport([]string{"--point", "p1", "--run", pid, "--control-root", root}, &rep); code != 0 || !strings.Contains(rep.String(), "ledger anchor: ") || strings.Contains(rep.String(), "not anchored") {
+	if code := cmdAuditReport([]string{"--point", "p1", "--run", pid, "--control-root", root}, &rep); code != 0 || !strings.Contains(rep.String(), "ledger anchor: ") || !strings.Contains(rep.String(), "the reported ledger only; the witnessed record is not anchored\n") || strings.Contains(rep.String(), "ledger anchor: not anchored") {
 		t.Fatalf("audit report: exit %d\n%s", code, rep.String())
 	}
 	raw, err := os.ReadFile(proof)
@@ -1136,5 +1136,121 @@ func TestAnchorPendingNoPointsDirUnchanged(t *testing.T) {
 		!strings.Contains(out, "\npending: 1 anchored, 0 skipped (not anchorable), 0 remaining\n") ||
 		!strings.HasSuffix(out, controlHeadLine(t, f.ctl)) {
 		t.Fatalf("stdout:\n%s", out)
+	}
+}
+
+// proofRecords is how many records the point run's proof holds.
+func proofRecords(t *testing.T, root, pt, id string) int {
+	t.Helper()
+	recs, _, err := sidecar.Read(points.AnchorPath(root, pt, id))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	return len(recs)
+}
+
+// Two sweeps can hold the same stale candidate (their --log-dir differs, so
+// their locks do): the second finds the proof the first filed under the run's
+// witness lock and files nothing.
+func TestAnchorPointRunDoesNotFileAHeadTwice(t *testing.T) {
+	f := newRunsFixture(t)
+	b := useRunsBackend(t)
+	root := filepath.Dir(f.ctl)
+	pid := "r-00000000000000b1"
+	f.pointRun(t, "p1", pid)
+	var out bytes.Buffer
+	s, code := openAnchorSession(anchorRuns, f.ctl, "dana@example.com", "platform-eng", "", 30*time.Second, &out, io.Discard)
+	if s == nil {
+		t.Fatalf("session: exit %d\n%s", code, out.String())
+	}
+	ref := points.RunRef{Point: "p1", RunID: pid}
+	o1, _, _ := s.anchorPointRun(ref)
+	before := out.Len()
+	o2, shipped, _ := s.anchorPointRun(ref)
+	if o1 != runAnchored || o2 != runNotAnchorable || len(shipped) != 0 {
+		t.Fatalf("outcomes %d %d shipped %v", o1, o2, shipped)
+	}
+	if b.count() != 1 || proofRecords(t, root, "p1", pid) != 1 {
+		t.Fatalf("submits %d, proof records %d; want 1 and 1", b.count(), proofRecords(t, root, "p1", pid))
+	}
+	if out.Len() != before {
+		t.Fatalf("the already-anchored run was reported on: %q", out.String()[before:])
+	}
+}
+
+// A witness-closed run whose held reported ledger is not the chain the control
+// plane closed is skipped: nothing is submitted and no proof is written.
+func TestAnchorPointRunSkipsAReportedLedgerThatIsNotWhatWasClosed(t *testing.T) {
+	f := newRunsFixture(t)
+	b := useRunsBackend(t)
+	root := filepath.Dir(f.ctl)
+	pid := "r-00000000000000b1"
+	f.pointRun(t, "p1", pid)
+	bd := engine.Binding{Invoker: identity.Static("dana@example.com"), Role: "r", Workflow: "w", RunID: pid}
+	var data []byte
+	head := ""
+	for _, e := range []engine.Event{
+		{Type: "workflow_started", ConfigHash: "cfg-abc"},
+		{Type: "step_started", Step: "other"},
+		{Type: "workflow_finished", Status: "succeeded"},
+	} {
+		e.Binding, e.Prev = bd, head
+		raw, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		head = hex.EncodeToString(sum[:])
+		data = append(append(data, raw...), '\n')
+	}
+	if err := os.WriteFile(points.ReportedPath(root, "p1", pid), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	s, code := openAnchorSession(anchorRuns, f.ctl, "dana@example.com", "platform-eng", "", 30*time.Second, &out, io.Discard)
+	if s == nil {
+		t.Fatalf("session: exit %d\n%s", code, out.String())
+	}
+	o, shipped, _ := s.anchorPointRun(points.RunRef{Point: "p1", RunID: pid})
+	if o != runNotAnchorable || len(shipped) != 0 || b.count() != 0 || proofRecords(t, root, "p1", pid) != 0 {
+		t.Fatalf("outcome %d shipped %v submits %d proof records %d\n%s", o, shipped, b.count(), proofRecords(t, root, "p1", pid), out.String())
+	}
+	if !strings.Contains(out.String(), "is not what the control plane closed") {
+		t.Fatalf("no reason printed:\n%s", out.String())
+	}
+}
+
+// --log-dir may be the control root itself, which holds the points namespace
+// beside the control ledger: every point run is still anchored once, and
+// pruned once, and the control ledger is left alone.
+func TestAnchorPendingAndPruneWithLogDirAtTheControlRoot(t *testing.T) {
+	f := newRunsFixture(t)
+	b := useRunsBackend(t)
+	root := filepath.Dir(f.ctl)
+	pid := "r-00000000000000b1"
+	f.pointRun(t, "p1", pid)
+	args := []string{"--control-log", f.ctl, "--as", "dana@example.com", "--groups", "platform-eng", "--log-dir", root, "--pending"}
+	code, out, _ := anchorCmd(args)
+	if code != 0 || b.count() != 1 || proofRecords(t, root, "p1", pid) != 1 || !strings.Contains(out, "pending: 1 anchored, 0 skipped (not anchorable), 0 remaining\n") {
+		t.Fatalf("anchor: exit %d submits %d proofs %d\n%s", code, b.count(), proofRecords(t, root, "p1", pid), out)
+	}
+
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	oldID := "r-00000000000000e1"
+	pointRun(t, root, "p2", oldID, "", 0, old, old.Add(time.Hour), old)
+	var pout bytes.Buffer
+	pc := cmdRuns(pruneArgs(f.ctl, "--older-than", "180d", "--log-dir", root, "--artifact-dir", filepath.Join(t.TempDir(), "none")), &pout)
+	if pc != 0 || !strings.Contains(pout.String(), "pruned 1 run(s) and 0 artifact(s) older than 180d") {
+		t.Fatalf("prune: exit %d\n%s", pc, pout.String())
+	}
+	wantSet(t, root, "p2", oldID, false)
+	if w, r, a := setPresent(root, "p1", pid); !w || !r || !a {
+		t.Fatalf("the recent run's set was touched: %v %v %v", w, r, a)
+	}
+	if _, err := os.Stat(f.ctl); err != nil {
+		t.Fatalf("control ledger: %v", err)
 	}
 }

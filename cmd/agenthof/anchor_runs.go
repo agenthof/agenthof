@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -59,8 +60,8 @@ func classifySubmitFault(err error) runAnchorOutcome {
 // recordFault appends one anchor error record naming what was tried and
 // returns the head it produced; an append failure is printed and yields the
 // zero head (no record landed, so no head line may claim one). The recorded
-// reason names files relative to the control root and logDir (the proof
-// sidecar write's path), never the host layout.
+// reason names files relative to the control root and reasonPaths' directory
+// (the proof write's path), never the host layout.
 func (s *anchorSession) recordFault(code string, err error, tried *control.Anchor, reason reasonPaths) ledger.Head {
 	roots := rootsFor(s.controlLog, "", reason.dir, "")
 	head, appendErr := s.record("error", &control.Reason{Code: code, Message: roots.recordedReason(err)}, tried)
@@ -180,7 +181,17 @@ func (s *anchorSession) anchorPointRun(ref points.RunRef) (outcome runAnchorOutc
 		_, _ = fmt.Fprintf(s.out, "audit anchor: run %s at point %s: %s; not anchorable\n", ref.RunID, ref.Point, why)
 		return runNotAnchorable, nil, ""
 	}
+	// Another sweep may have filed this run's head since the candidate list was
+	// read; its lock is on a different log directory, but the witness lock held
+	// here is common to both. A proof already there is not filed again.
+	if _, err := os.Lstat(proofPath); err == nil {
+		return runNotAnchorable, nil, ""
+	}
 	outcome, shipped, _, submitFault = s.anchorLedger(ledgerPath, proofPath, ref.RunID, reasonPaths{dir: points.PointDir(root, ref.Point)})
+	if outcome == runAnchored && len(shipped) > 0 {
+		// A point run has two ledgers; the anchor covers the reported one.
+		shipped[0] = strings.Replace(shipped[0], "anchored run "+ref.RunID, "anchored reported ledger of run "+ref.RunID+" at point "+ref.Point, 1)
+	}
 	return outcome, shipped, submitFault
 }
 
@@ -216,8 +227,10 @@ func (s *anchorSession) anchorRuns(o runAnchorOpts) int {
 
 // anchorPending is the sweep, run under the run-anchoring lock: every run
 // under logDir that has no sidecar yet is a candidate, taken in name order
-// and filed through anchorRun, so each run is filed once — a run with a
-// sidecar is never a candidate again, whatever the cron's interval.
+// and filed through anchorRun, and then every closed point run beside the
+// control ledger that has no proof yet, filed through anchorPointRun, so each
+// run is filed once — a run with a sidecar or proof is never a candidate
+// again, whatever the cron's interval.
 //
 //   - runAnchored is counted and its lines are printed as they land;
 //   - runNotAnchorable (unterminated, torn, gone) is reported by the body,
@@ -255,7 +268,8 @@ func (s *anchorSession) anchorPending(logDir string, limit int) int {
 	}
 
 	// The points namespace beside the control ledger follows the flat log
-	// directory, under the same limit: a full log directory cannot starve it.
+	// directory under the same limit, so a flat directory that yields as many
+	// candidates as the limit allows delays the point runs to a later pass.
 	refs, perr := points.AnchorCandidates(filepath.Dir(s.controlLog))
 	if perr != nil {
 		_, _ = fmt.Fprintf(out, "audit anchor: points: %v\n", perr)

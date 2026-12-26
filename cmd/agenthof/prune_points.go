@@ -50,6 +50,9 @@ func prunePointRuns(controlLog string, dur time.Duration) (int, error) {
 	return prunePointRunsAt(filepath.Dir(controlLog), now.Add(-dur), now)
 }
 
+// readWitness is the witness read the prune takes each admission from.
+var readWitness = points.ReadWitness
+
 func prunePointRunsAt(root string, cutoff, now time.Time) (int, error) {
 	ents, err := os.ReadDir(filepath.Join(root, "points"))
 	if err != nil {
@@ -98,11 +101,23 @@ func prunePoint(root, point string, cutoff, now time.Time) (int, error) {
 	adm := map[string]points.WitnessEvent{}
 	known := map[string]bool{}
 	var timeless []string
+	var errs []error
 	openDeadline := false
 	for _, l := range links {
 		var evs []points.WitnessEvent
 		if l.Known {
-			evs, _, _ = points.ReadWitness(root, point, l.RunID)
+			var rerr error
+			evs, _, rerr = readWitness(root, point, l.RunID)
+			var torn *ledger.TornError
+			var broken *ledger.ChainBrokenError
+			if rerr != nil && !errors.As(rerr, &torn) && !errors.As(rerr, &broken) {
+				// Not a verdict on the file: the read itself failed. Keep the
+				// witness, say so, and let it hold the spawn cap as an admission
+				// that may still be open.
+				errs = append(errs, fmt.Errorf("run %s: %w", l.RunID, rerr))
+				openDeadline = true
+				continue
+			}
 		}
 		if len(evs) == 0 || evs[0].Kind != points.KindRunAdmitted || evs[0].Binding.RunID != l.RunID {
 			timeless = append(timeless, l.RunID)
@@ -121,7 +136,6 @@ func prunePoint(root, point string, cutoff, now time.Time) (int, error) {
 		}
 	}
 
-	var errs []error
 	pruned := 0
 	// removeRun removes one run's set under its witness lock and reports
 	// whether the run is gone.

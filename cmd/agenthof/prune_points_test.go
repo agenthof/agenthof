@@ -457,3 +457,66 @@ func TestRunsPrunePointFailureStillPrunesArtifactsAndRecordsNoHostPath(t *testin
 		t.Fatalf("detail: %q", e.Detail)
 	}
 }
+
+// A witness whose admission was readable when listed but whose ledger then
+// fails to read for any reason other than a torn tail or a broken chain (a
+// transient I/O fault) is neither pruned nor treated as having no admission
+// time: it is kept, the failure is recorded, and it still protects the spawn
+// cap, so a non-empty timeless witness is kept beside it.
+func TestPruneKeepsAWitnessThatFailsToReadAndRecordsIt(t *testing.T) {
+	root := t.TempDir()
+	old := pruneNow.Add(-90 * 24 * time.Hour)
+	pointRun(t, root, "p1", idTornParent, "", 0, old, old, old)
+	plantWitness(t, root, "p1", idTornChild, `{"prev":"","kind":"run_adm`, old)
+	real := readWitness
+	readWitness = func(r, p, id string) ([]points.WitnessEvent, ledger.Head, error) {
+		if id == idTornParent {
+			return nil, ledger.Head{}, errors.New("read ledger: transient fault")
+		}
+		return real(r, p, id)
+	}
+	t.Cleanup(func() { readWitness = real })
+	n, err := prunePointRunsAt(root, pruneCutoff(), pruneNow)
+	if n != 0 || err == nil || !strings.Contains(err.Error(), idTornParent) {
+		t.Fatalf("n=%d err=%v, want nothing pruned and the failure recorded", n, err)
+	}
+	wantSet(t, root, "p1", idTornParent, true)
+	if !exists(points.WitnessPath(root, "p1", idTornChild)) {
+		t.Fatal("an unreadable witness must still protect the spawn cap")
+	}
+	// Once it reads again the whole tree goes on its admission time.
+	readWitness = real
+	if n, err = prunePointRunsAt(root, pruneCutoff(), pruneNow); err != nil || n < 1 || exists(points.WitnessPath(root, "p1", idTornParent)) {
+		t.Fatalf("after recovery: n=%d err=%v", n, err)
+	}
+}
+
+// An artifact failure and a point failure in one pass are both surfaced and
+// recorded: the artifact exit does not drop the point error.
+func TestRunsPruneArtifactFailureStillReportsThePointFailure(t *testing.T) {
+	t.Setenv("AGENTHOF_TOKEN", "")
+	ctl, root := pointsWiring(t)
+	old := time.Now().Add(-400 * 24 * time.Hour)
+	bad := "r-00000000000000e4"
+	pointRun(t, root, "p1", bad, "", 0, old, old.Add(time.Hour), old)
+	rp := points.ReportedPath(root, "p1", bad)
+	if err := os.Remove(rp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rp, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notADir := filepath.Join(t.TempDir(), "artifacts")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code := cmdRuns(pruneArgs(ctl, "--older-than", "180d", "--log-dir", t.TempDir(), "--artifact-dir", notADir), &out)
+	if code != 1 || !strings.Contains(out.String(), bad) {
+		t.Fatalf("exit %d, the point failure is not printed\n%s", code, out.String())
+	}
+	e := lastControlEvent(t, ctl)
+	if e.Outcome != "error" || e.Reason == nil || !strings.Contains(e.Reason.Message, bad) || strings.Contains(e.Reason.Message, root) {
+		t.Fatalf("recorded: %+v", e)
+	}
+}
