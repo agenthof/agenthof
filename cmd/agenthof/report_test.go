@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,6 +69,21 @@ type doorStub struct {
 	// non-zero, else normally.
 	script []int
 	bodies [][]byte
+	// closed is whether the door has closed the run; closeOnEmpty makes an
+	// empty request close it, as the real door does for a held terminal tail.
+	closed       bool
+	closeOnEmpty bool
+	emptyPosts   int
+	// commitThenZero makes the first request with lines commit them but answer
+	// as the door does to a resend of what it already holds (through_index 0).
+	commitThenZero bool
+	postTimes      []time.Time
+	// postDelay holds each request before it commits, as a busy door does;
+	// postStarted (when set) is signalled as one arrives, and cancelledPosts
+	// counts requests whose client gave up before they finished.
+	postDelay      time.Duration
+	postStarted    chan struct{}
+	cancelledPosts int
 }
 
 func (d *doorStub) handler() http.Handler {
@@ -81,9 +97,24 @@ func (d *doorStub) handler() http.Handler {
 				w.WriteHeader(d.cursorStatus)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"index": d.held, "head": d.head})
+			_ = json.NewEncoder(w).Encode(map[string]any{"index": d.held, "head": d.head, "closed": d.closed})
 		case strings.HasSuffix(r.URL.Path, "/report"):
 			d.postCnt++
+			if d.postStarted != nil {
+				select {
+				case d.postStarted <- struct{}{}:
+				default:
+				}
+			}
+			if d.postDelay > 0 {
+				// Read the body first so the server notices a client that leaves.
+				b, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				time.Sleep(d.postDelay)
+				if r.Context().Err() != nil {
+					d.cancelledPosts++
+				}
+			}
 			if k := d.postCnt - 1; k < len(d.script) && d.script[k] != 0 {
 				w.WriteHeader(d.script[k])
 				return
@@ -110,9 +141,23 @@ func (d *doorStub) handler() http.Handler {
 				w.WriteHeader(409)
 				return
 			}
+			d.postTimes = append(d.postTimes, time.Now())
+			if n == 0 {
+				d.emptyPosts++
+				if d.closeOnEmpty {
+					d.closed = true
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"through_index": d.held, "head_after": d.head, "closed": d.closed})
+				return
+			}
 			d.posts = append(d.posts, n)
 			d.held += n
 			d.head = d.headAt(d.held)
+			if d.commitThenZero {
+				d.commitThenZero = false
+				_ = json.NewEncoder(w).Encode(map[string]any{"through_index": 0, "already_held": n})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"through_index": d.held, "head_after": d.head})
 		}
 	})
@@ -122,7 +167,9 @@ func fastBackoff(t *testing.T) {
 	t.Helper()
 	old := reportBackoff
 	reportBackoff = time.Millisecond
-	t.Cleanup(func() { reportBackoff = old })
+	oldY := reportBatchYield
+	reportBatchYield = 0
+	t.Cleanup(func() { reportBackoff, reportBatchYield = old, oldY })
 }
 
 func pointTok(tok string) func(context.Context) (string, error) {
@@ -227,6 +274,7 @@ func TestDrainRefusesOnCursorHeadMismatch(t *testing.T) {
 }
 
 func TestDrainBatchesRespectCaps(t *testing.T) {
+	fastBackoff(t)
 	n := apiclient.MaxReportLinesPerRequest*2 + 7
 	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", n)
 	d, ts := newDoor(t, headAt, 0)
@@ -363,5 +411,123 @@ func TestDrainRetryBudgetResetsOnProgress(t *testing.T) {
 	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
 	if err != nil || sent != 30 {
 		t.Fatalf("sent %d err %v after %d posts", sent, err, d.postCnt)
+	}
+}
+
+// writeTypedLedger writes one chained record per type, each an event of that
+// type, and returns the path and the chain head after k lines.
+func writeTypedLedger(t *testing.T, dir, runID string, types ...string) (string, func(int) string) {
+	t.Helper()
+	path := filepath.Join(dir, runID+".jsonl")
+	c, err := ledger.Create(path, ledger.Unlocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heads := []string{c.Prev()}
+	for _, ty := range types {
+		line, _ := json.Marshal(map[string]any{"prev": c.Prev(), "type": ty})
+		if err := c.Append(line); err != nil {
+			t.Fatal(err)
+		}
+		heads = append(heads, c.Prev())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path, func(k int) string { return heads[k] }
+}
+
+func TestDrainNoNewReceiptIsNotAnError(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 4)
+	d, ts := newDoor(t, headAt, 0)
+	d.commitThenZero = true
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil {
+		t.Fatalf("a 200 that receipts nothing new must succeed: sent %d err %v", sent, err)
+	}
+	if d.held != 4 || d.postCnt != 1 {
+		t.Fatalf("held %d after %d posts", d.held, d.postCnt)
+	}
+}
+
+func TestDrainClosesAHeldTerminalLedgerWithAnEmptyRequest(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeTypedLedger(t, t.TempDir(), "r-aa", "workflow_started", "step_started", "workflow_finished")
+	d, ts := newDoor(t, headAt, 3) // every line held, no receipt or close yet
+	d.closeOnEmpty = true
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 0 {
+		t.Fatalf("sent %d err %v", sent, err)
+	}
+	if d.emptyPosts != 1 || !d.closed || len(d.posts) != 0 {
+		t.Fatalf("empty posts %d closed %v line posts %v", d.emptyPosts, d.closed, d.posts)
+	}
+	// Already closed: nothing is sent.
+	d2, ts2 := newDoor(t, headAt, 3)
+	d2.closed = true
+	if _, err := drainReport(context.Background(), ts2.URL, pointTok("pt"), "r-aa", path); err != nil || d2.postCnt != 0 {
+		t.Fatalf("closed run: err %v posts %d", err, d2.postCnt)
+	}
+	// A lone run_refused is terminal too.
+	pathR, headR := writeTypedLedger(t, t.TempDir(), "r-bb", "run_refused")
+	d3, ts3 := newDoor(t, headR, 1)
+	d3.closeOnEmpty = true
+	if _, err := drainReport(context.Background(), ts3.URL, pointTok("pt"), "r-bb", pathR); err != nil || d3.emptyPosts != 1 {
+		t.Fatalf("refused run: err %v empty posts %d", err, d3.emptyPosts)
+	}
+}
+
+func TestDrainLeavesANonTerminalHeldLedgerAlone(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeTypedLedger(t, t.TempDir(), "r-aa", "workflow_started", "step_started")
+	d, ts := newDoor(t, headAt, 2)
+	if sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path); err != nil || sent != 0 || d.postCnt != 0 {
+		t.Fatalf("sent %d err %v posts %d", sent, err, d.postCnt)
+	}
+}
+
+func TestDrainCapsBatchesAndYieldsBetweenThem(t *testing.T) {
+	fastBackoff(t)
+	reportBatchYield = 20 * time.Millisecond
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 600)
+	d, ts := newDoor(t, headAt, 0)
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 600 {
+		t.Fatalf("sent %d err %v", sent, err)
+	}
+	if fmt.Sprint(d.posts) != "[250 250 100]" {
+		t.Fatalf("batches %v", d.posts)
+	}
+	for i := 1; i < len(d.postTimes); i++ {
+		if gap := d.postTimes[i].Sub(d.postTimes[i-1]); gap < 20*time.Millisecond {
+			t.Fatalf("batches %d and %d were %s apart", i-1, i, gap)
+		}
+	}
+}
+
+func TestDrainTreatsGatewayErrorsAsRetryable(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 3)
+	for _, code := range []int{502, 503, 504} {
+		d, ts := newDoor(t, headAt, 0)
+		d.fail = []int{code}
+		if sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path); err != nil || sent != 3 || d.postCnt != 2 {
+			t.Fatalf("%d: sent %d err %v posts %d", code, sent, err, d.postCnt)
+		}
+	}
+}
+
+func TestReportReasonIsAFixedClass(t *testing.T) {
+	for err, want := range map[error]string{
+		&apiclient.RetryableError{Code: 503, Body: "/secret/path"}: "control plane unreachable or busy",
+		&apiclient.ReportRefusedError{Reason: "x"}:                 "refused by the control plane",
+		fmt.Errorf("%w: at /secret/path", errLedgerDisagrees):      "local ledger and control plane disagree",
+		errors.New("/secret/path boom"):                            "unexpected answer",
+	} {
+		got := reportReason(err)
+		if got != want || strings.Contains(got, "/secret") {
+			t.Errorf("reportReason(%v) = %q, want %q", err, got, want)
+		}
 	}
 }

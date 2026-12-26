@@ -422,6 +422,28 @@ func Cursor(root, point, runID string) (held int, head string, err error) {
 	return len(recs), h.Hash, nil
 }
 
+// RunStatus is where the control plane stands on a run, read from its witness
+// ledger: the highest line index it has receipted and whether it has closed the
+// run. A torn witness tail is a write in flight and is not counted.
+func RunStatus(root, point, runID string) (receipted int, closed bool, err error) {
+	wevs, _, rerr := ReadWitness(root, point, runID)
+	if rerr != nil {
+		var te *ledger.TornError
+		if !errors.As(rerr, &te) {
+			return 0, false, fmt.Errorf("reading witness ledger: %w", rerr)
+		}
+	}
+	for _, e := range wevs {
+		switch e.Kind {
+		case KindReportReceived:
+			receipted = max(receipted, e.ThroughIndex)
+		case KindRunClosed:
+			closed = true
+		}
+	}
+	return receipted, closed, nil
+}
+
 // countLines counts the newline-terminated lines in path (0 when absent).
 func countLines(path string) (int, error) {
 	f, err := os.Open(path)

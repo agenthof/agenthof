@@ -138,6 +138,9 @@ agenthof point report <run-id> [--control-plane <url>]
 This does the same drain as the live reporter: ask the cursor, verify, send
 the rest. It resumes from where the control plane stopped, so it is safe to run
 again, and a refusal or a mismatch is reported rather than retried forever.
+If the control plane already holds every line but was interrupted before it
+receipted the last of them and closed the run, the command asks it to finish
+that, so a run is not left open once its whole ledger is held.
 
 If a crash left the control plane's copy of the reported ledger ending in a
 partial line, the report door cuts that fragment off, under the run's own
@@ -157,7 +160,7 @@ shows the two classes under their own names and never merges them:
 
 - **Witnessed**: the witness ledger's integrity, the admission, each receipt,
   each refusal, and whether the run closed. The exit code follows this class
-  alone (intact and closed is `0`; a broken chain is `1`; the others use the
+  alone (intact and complete is `0`; a broken chain is `1`; the others use the
   codes `audit` documents).
 - **Reported**: the point's ledger as the control plane holds it, with the
   usual completeness verdict. It never drives the exit code, because it is the
@@ -182,7 +185,7 @@ The ledgers are hash-chained and give **limited, not-tamper-proof evidence**.
   **incomplete**; a point the control plane does not hear from is **silent**.
   Neither can be told apart from a point that crashed or lost its connection,
   and neither is called tampering.
-- Refusals past a documented bound per run are counted, not each recorded.
+- Refusals past a documented bound per run are withheld, and one record marks that some were; how many were withheld is not recoverable once the run's ledger is reopened.
 - Both ledgers are ordinary files on the control plane's host: a consistent
   rewrite of them there is not detected by the chain alone.
 - The control plane writes no secret or artifact body into its own record, and
@@ -192,17 +195,20 @@ The ledgers are hash-chained and give **limited, not-tamper-proof evidence**.
 
 Shipped:
 
-- A single `run --control-plane` is admitted centrally, executes locally, and
-  streams its own ledger back with receipts, closing on its terminal line.
+- A `run --control-plane` is admitted centrally, executes locally, and streams
+  its own ledger back with receipts, closing on its terminal line. For a run
+  that spawns, that is the root run's ledger; its children are reserved (below).
 - `point report <run-id>` recovers a run whose live reporting did not finish.
 - A reporting outage is non-fatal; the local ledger is the forward buffer.
-- A crash-torn reported tail is healed on the next report.
+- A crash-torn reported tail is healed on the next report, once the run has at
+  least one receipt.
 - `audit <run-id> --server` reads back the witnessed and reported classes.
 
 Reserved, not yet a guarantee:
 
-- **Runs that spawn.** A child run is still admitted by the control plane
-  first-hand, but its ledger is not streamed back yet: the children of a run
-  stay *reported-silent* for now. `ask --control-plane` likewise admits but
+- **Spawned children.** The root run's ledger of a spawning run is reported
+  today. A child run is still admitted by the control plane first-hand, but its
+  own ledger is not streamed back yet: the children of a run stay
+  *reported-silent* for now. `ask --control-plane` likewise admits but
   does not yet report. Reporting a whole run tree is a later step.
 - A crash-torn tail on the *witness* ledger is not healed by this path.

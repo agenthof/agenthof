@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/ledger"
 )
 
@@ -28,7 +29,24 @@ const (
 	// reportMaxRetries bounds the consecutive retryable failures one drain
 	// tolerates before it gives up and returns the last error.
 	reportMaxRetries = 5
+	// reportBatchLines caps the lines in one posted batch, well under the wire
+	// cap: the control plane holds the run's lock for the whole request, so a
+	// shorter batch keeps a concurrent admission of a child of the same run
+	// from waiting out its lock timeout.
+	reportBatchLines = 250
+	// reportNoAdvanceMax bounds consecutive answers that receipt nothing new
+	// before the drain concludes the cursor and the door disagree.
+	reportNoAdvanceMax = 3
 )
+
+// reportBatchYield is the pause between two back-to-back batches of one pass,
+// so a request waiting on the run's lock can take it. A variable so a test can
+// shorten it.
+var reportBatchYield = 100 * time.Millisecond
+
+// errLedgerDisagrees marks a drain stopped because the local ledger and the
+// control plane's held ledger do not agree; retrying cannot clear it.
+var errLedgerDisagrees = errors.New("local ledger and control plane disagree")
 
 // reportPointResolver builds the point-credential resolver the command uses;
 // a variable so a test can supply a fixed token.
@@ -51,17 +69,30 @@ var localRunID = regexp.MustCompile(`^r-[0-9a-f]+$`)
 // cursor first; a refusal, a missing run or any other status stops the drain
 // at once, because repeating them cannot succeed. The point authenticates with
 // its own token, resolved afresh for every request.
+//
+// When the local ledger ends in its terminal record and the control plane has
+// not closed the run, the drain posts an empty request, which the door answers
+// by receipting what it holds and closing the run: a pass interrupted after
+// the last line was held but before its receipt still completes.
 func drainReport(ctx context.Context, base string, point func(context.Context) (string, error), runID, ledgerPath string) (int, error) {
+	return drainReportWith(ctx, ctx, base, point, runID, ledgerPath, reportMaxRetries)
+}
+
+// drainReportWith is drainReport with the requests' context (reqCtx) apart
+// from the context that ends the waits between them (waitCtx), and a bound on
+// consecutive retryable failures. Cancelling waitCtx stops the drain at its
+// next wait without abandoning a request in flight.
+func drainReportWith(reqCtx, waitCtx context.Context, base string, point func(context.Context) (string, error), runID, ledgerPath string, retries int) (int, error) {
 	client := apiclient.New(base, "", nil)
 	sent := 0
 	var lastErr error
-	for attempt := 0; attempt <= reportMaxRetries; attempt++ {
+	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
-			if err := sleepCtx(ctx, retryDelay(attempt, lastErr)); err != nil {
+			if err := sleepCtx(waitCtx, retryDelay(attempt, lastErr)); err != nil {
 				return sent, err
 			}
 		}
-		n, err := drainOnce(ctx, client, point, runID, ledgerPath)
+		n, err := drainOnce(reqCtx, waitCtx, client, point, runID, ledgerPath)
 		sent += n
 		if n > 0 {
 			// Progress was made: the budget counts consecutive failures.
@@ -70,7 +101,7 @@ func drainReport(ctx context.Context, base string, point func(context.Context) (
 		if err == nil {
 			return sent, nil
 		}
-		if !retryableReport(ctx, err) {
+		if !retryableReport(waitCtx, err) {
 			return sent, err
 		}
 		lastErr = err
@@ -79,61 +110,134 @@ func drainReport(ctx context.Context, base string, point func(context.Context) (
 }
 
 // drainOnce is one pass: cursor, verify the local chain against it, post.
-func drainOnce(ctx context.Context, client *apiclient.Client, point func(context.Context) (string, error), runID, ledgerPath string) (int, error) {
-	// The token is resolved for the cursor and again before each post, so a
-	// long pass never presents one that has aged out.
-	tok, err := point(ctx)
-	if err != nil {
-		return 0, err
-	}
-	index, head, err := client.Cursor(ctx, runID, tok)
-	if err != nil {
-		return 0, err
-	}
-	recs, lhead, err := ledger.ReadVerify(ledgerPath, ledger.Unlocked)
-	var torn *ledger.TornError
-	if err != nil && !errors.As(err, &torn) {
-		return 0, fmt.Errorf("local ledger: %w", err)
-	}
-	// A torn final line is a write in progress or a crash: the verified
-	// prefix is sent and the rest follows once the line is complete.
-	if index > len(recs) {
-		return 0, fmt.Errorf("the control plane holds %d lines but the verified local ledger has only %d; it may hold something this point did not write", index, len(recs))
-	}
-	if index > 0 {
-		var local string
-		if index == len(recs) {
-			local = lhead.Hash
-		} else {
-			var link struct {
-				Prev string `json:"prev"`
-			}
-			if err := json.Unmarshal(recs[index].Raw, &link); err != nil {
-				return 0, fmt.Errorf("local ledger: line %d: %w", index+1, err)
-			}
-			local = link.Prev
-		}
-		if local != head {
-			return 0, fmt.Errorf("the local ledger does not reproduce the head the control plane holds at line %d; it holds something this point did not write", index)
-		}
-	}
+func drainOnce(ctx, waitCtx context.Context, client *apiclient.Client, point func(context.Context) (string, error), runID, ledgerPath string) (int, error) {
 	sent := 0
-	for index < len(recs) {
-		batch, lines := nextBatch(recs[index:])
-		if tok, err = point(ctx); err != nil {
-			return sent, err
-		}
-		rc, err := client.Ingest(ctx, runID, index+1, lines, tok)
+	for noAdvance := 0; ; {
+		// The token is resolved for the cursor and again before each post, so a
+		// long pass never presents one that has aged out.
+		tok, err := point(ctx)
 		if err != nil {
 			return sent, err
 		}
-		if rc.ThroughIndex < index+1 || rc.ThroughIndex > index+batch {
-			return sent, fmt.Errorf("the control plane receipted through line %d for a request of lines %d-%d", rc.ThroughIndex, index+1, index+batch)
+		cur, err := client.Cursor(ctx, runID, tok)
+		if err != nil {
+			return sent, err
 		}
-		sent += rc.ThroughIndex - index
-		index = rc.ThroughIndex
+		recs, lhead, err := ledger.ReadVerify(ledgerPath, ledger.Unlocked)
+		var torn *ledger.TornError
+		if err != nil && !errors.As(err, &torn) {
+			return sent, fmt.Errorf("local ledger: %w", err)
+		}
+		// A torn final line is a write in progress or a crash: the verified
+		// prefix is sent and the rest follows once the line is complete.
+		index := cur.Index
+		if index > len(recs) {
+			return sent, fmt.Errorf("%w: the control plane holds %d lines but the verified local ledger has only %d; it may hold something this point did not write", errLedgerDisagrees, index, len(recs))
+		}
+		if index > 0 {
+			var local string
+			if index == len(recs) {
+				local = lhead.Hash
+			} else {
+				var link struct {
+					Prev string `json:"prev"`
+				}
+				if err := json.Unmarshal(recs[index].Raw, &link); err != nil {
+					return sent, fmt.Errorf("local ledger: line %d: %w", index+1, err)
+				}
+				local = link.Prev
+			}
+			if local != cur.Head {
+				return sent, fmt.Errorf("%w: the local ledger does not reproduce the head the control plane holds at line %d; it holds something this point did not write", errLedgerDisagrees, index)
+			}
+		}
+		closed := cur.Closed
+		stalled := false
+		first := true
+		for index < len(recs) {
+			if !first {
+				if err := sleepCtx(waitCtx, reportBatchYield); err != nil {
+					return sent, err
+				}
+			}
+			first = false
+			batch, lines := nextBatch(recs[index:])
+			if tok, err = point(ctx); err != nil {
+				return sent, err
+			}
+			rc, err := client.Ingest(ctx, runID, index+1, lines, tok)
+			if err != nil {
+				return sent, err
+			}
+			if rc.ThroughIndex == 0 {
+				// Every posted line was already held and receipted (a request of
+				// this run already in flight committed them): nothing new, not a
+				// failure. Read the cursor again and carry on from there.
+				stalled = true
+				break
+			}
+			if rc.ThroughIndex < index+1 || rc.ThroughIndex > index+batch {
+				return sent, fmt.Errorf("the control plane receipted through line %d for a request of lines %d-%d", rc.ThroughIndex, index+1, index+batch)
+			}
+			sent += rc.ThroughIndex - index
+			index = rc.ThroughIndex
+			closed = closed || rc.Closed
+		}
+		if stalled {
+			if noAdvance++; noAdvance >= reportNoAdvanceMax {
+				return sent, fmt.Errorf("%w: the control plane reports the posted lines already held but its cursor does not advance", errLedgerDisagrees)
+			}
+			continue
+		}
+		if index == len(recs) && !closed && endsTerminal(recs) {
+			if err := closeRun(ctx, client, point, runID, len(recs)); err != nil {
+				return sent, err
+			}
+		}
+		return sent, nil
 	}
-	return sent, nil
+}
+
+// closeRun drives the door's receipt and close for a ledger whose lines are
+// all held: one request with no lines, at the index after the last, then a
+// look at the cursor to confirm the run is closed.
+func closeRun(ctx context.Context, client *apiclient.Client, point func(context.Context) (string, error), runID string, held int) error {
+	tok, err := point(ctx)
+	if err != nil {
+		return err
+	}
+	rc, err := client.Ingest(ctx, runID, held+1, nil, tok)
+	if err != nil {
+		return err
+	}
+	if rc.Closed {
+		return nil
+	}
+	if tok, err = point(ctx); err != nil {
+		return err
+	}
+	cur, err := client.Cursor(ctx, runID, tok)
+	if err != nil {
+		return err
+	}
+	if !cur.Closed {
+		return fmt.Errorf("%w: the control plane holds the whole ledger but has not closed the run", errLedgerDisagrees)
+	}
+	return nil
+}
+
+// endsTerminal reports whether the last verified local record is one the door
+// treats as the end of a run: workflow_finished, or a run_refused that is the
+// whole ledger.
+func endsTerminal(recs []ledger.Record) bool {
+	if len(recs) == 0 {
+		return false
+	}
+	var e engine.Event
+	if json.Unmarshal(recs[len(recs)-1].Raw, &e) != nil {
+		return false
+	}
+	return e.Type == "workflow_finished" || (len(recs) == 1 && e.Type == "run_refused")
 }
 
 // nextBatch takes the leading records that fit one request under both caps
@@ -143,7 +247,7 @@ func nextBatch(recs []ledger.Record) (int, [][]byte) {
 	var lines [][]byte
 	size := 0
 	for _, r := range recs {
-		if len(lines) >= apiclient.MaxReportLinesPerRequest {
+		if len(lines) >= min(reportBatchLines, apiclient.MaxReportLinesPerRequest) {
 			break
 		}
 		if len(lines) > 0 && size+len(r.Raw)+1 > apiclient.MaxReportBytesPerRequest {
@@ -172,6 +276,25 @@ func retryableReport(ctx context.Context, err error) bool {
 	}
 	var ne net.Error
 	return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// reportReason is the short fixed class of a failed drain, for the operator's
+// warning: never the error's own text, which may name a host or a path.
+func reportReason(err error) string {
+	var re *apiclient.RetryableError
+	switch {
+	case errors.Is(err, errLedgerDisagrees):
+		return "local ledger and control plane disagree"
+	case errors.Is(err, apiclient.ErrReportRefused), errors.Is(err, apiclient.ErrUnauthorized), errors.Is(err, apiclient.ErrNotFound):
+		return "refused by the control plane"
+	case errors.As(err, &re), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "control plane unreachable or busy"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "control plane unreachable or busy"
+	}
+	return "unexpected answer"
 }
 
 func retryDelay(attempt int, last error) time.Duration {

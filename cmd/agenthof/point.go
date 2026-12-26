@@ -18,11 +18,13 @@ var pointAppend = control.Append
 
 const pointUsage = "point: usage: agenthof point enroll --name <name> --issuer <iss> --subject <sub> --class org-operated|user-operated [--invoker-issuer <iss> --invoker-subject <sub>] | agenthof point revoke --name <name>  [--control-log <path>] [--as <user>] [--groups <a,b>] [--token <jwt>] | agenthof point report <run-id> [--control-plane <url>] [--log-dir <dir>]"
 
-// cmdPoint is `point enroll` and `point revoke`: authorize the invoker against
-// the installed roles and record the enrollment or revocation of one
-// execution point in the control ledger. It installs no configuration and
-// writes no file; the ledger is the only thing it changes. It asks for no
-// consent step because an enrollment grants no capability to disclose.
+// cmdPoint is the `point` command family. `point enroll` and `point revoke`
+// authorize the invoker against the installed roles and record the enrollment
+// or revocation of one execution point in the control ledger; they install no
+// configuration and write no file, and ask for no consent step because an
+// enrollment grants no capability to disclose. `point report` is dispatched
+// first to cmdPointReport: it carries a run's local ledger to the control
+// plane and touches no control ledger of this host.
 func cmdPoint(argv []string, stdout, stderr io.Writer) int {
 	if len(argv) > 0 && argv[0] == "report" {
 		return cmdPointReport(argv[1:], stdout, stderr)

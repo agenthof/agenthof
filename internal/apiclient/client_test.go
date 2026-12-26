@@ -364,7 +364,7 @@ func TestIngestSendsRawBytesAndFromIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Receipt{ThroughIndex: 2, HeadAfter: "h2", Late: true, AfterRevocation: true}
+	want := Receipt{ThroughIndex: 2, HeadAfter: "h2", Late: true, AfterRevocation: true, Accepted: 2}
 	if got != want {
 		t.Errorf("receipt = %+v, want %+v", got, want)
 	}
@@ -425,22 +425,25 @@ func TestCursorReadsIndexAndHead(t *testing.T) {
 			http.Error(w, "x", code)
 			return
 		}
-		_, _ = io.WriteString(w, `{"index":4,"head":"h4"}`)
+		_, _ = io.WriteString(w, `{"index":4,"head":"h4","receipted":3,"closed":true}`)
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "ambient", nil)
 	code = 200
-	idx, head, err := c.Cursor(context.Background(), "r-1a", "pt")
-	if err != nil || idx != 4 || head != "h4" {
-		t.Errorf("cursor = %d %q %v", idx, head, err)
+	cur, err := c.Cursor(context.Background(), "r-1a", "pt")
+	if err != nil || cur.Index != 4 || cur.Head != "h4" || cur.Receipted != 3 || !cur.Closed {
+		t.Errorf("cursor = %+v %v", cur, err)
 	}
 	code = 404
-	if _, _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.Is(err, ErrNotFound) {
+	if _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("404 = %v", err)
 	}
 	code = 503
 	var re *RetryableError
-	if _, _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.As(err, &re) {
-		t.Errorf("503 = %v", err)
+	for _, c503 := range []int{502, 503, 504} {
+		code = c503
+		if _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.As(err, &re) {
+			t.Errorf("%d = %v", c503, err)
+		}
 	}
 }

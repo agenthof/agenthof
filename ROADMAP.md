@@ -377,11 +377,12 @@ The governed core is real and runnable today:
   each batch into its own witness ledger; the run closes on its terminal line.
   `agenthof point report <run-id>` recovers a run whose reporting did not finish,
   an outage never changes the run's outcome, and a crash-torn tail of the reported
-  copy heals on the next report. `audit <run-id> --server` reads it back as two
+  copy heals on the next report once the run has at least one receipt. `audit <run-id> --server` reads it back as two
   classes kept apart — witnessed (the control plane's own record) and reported
   (the point's ledger as sent). Honest limits: a report is evidence of what the
   point said, not of what it did, and the evidence is hash-chained, not
-  tamper-proof; a run that spawns children, and `ask`, are not yet reported (next).
+  tamper-proof; for a run that spawns, the root run's ledger is reported while its
+  children, and `ask`, are not yet reported (next).
   See [`docs/lifecycle-point-run.md`](docs/lifecycle-point-run.md).
 - **External anchoring of the control-ledger head** — `agenthof audit anchor`
   pins the current head into a transparency log the operator names
@@ -464,8 +465,8 @@ The governed core is real and runnable today:
   prune removed, are still to come.
 - **Reporting a whole run tree** — a run that spawns children, and `ask`,
   stream the orchestrator's ledger and every admitted child's back to the control
-  plane that admitted them; today only a single `run`'s own ledger is reported and
-  its children are reported-silent.
+  plane that admitted them; today a `run`'s own (root) ledger is reported, including
+  the root of a run that spawns, while its children and `ask` are reported-silent.
 - **More of adopting** — a host that has adopted configuration serving it onward
   to others, admitting a run under an older adopted snapshot by its hash, and a
   maximum age for what a host will adopt. Today an adopted host does not

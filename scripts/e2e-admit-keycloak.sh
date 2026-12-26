@@ -23,6 +23,12 @@
 #   (b) `run --control-plane` is admitted (the witness holds run_admitted
 #       naming the point and the adopted hash) and the engine then runs the
 #       run locally under that admitted id;
+#   (b2) the reported run read back is clean: `audit --server` exits 0 and the
+#       witness holds report_received and run_closed;
+#   (b3) a run whose control plane is killed once it has admitted it still
+#       succeeds, reads as not clean until `point report` carries the rest to
+#       the restarted control plane, then audits clean, with the control
+#       plane's copy byte-identical to the local ledger;
 #   (c) a child of a spawn-capable root is admitted carrying only the point
 #       token, and its witness links to the parent at depth 1;
 #   (d) the audience guard holds with the extra audience present: the invoker
@@ -159,26 +165,33 @@ CPARGS=(--config "$WORK/cpcfg" --control-log "$CP/control.jsonl" --as ci --group
 "$AH" point enroll --name p-org --issuer "$POINT_ISS" --subject "$POINT_SUB" --class org-operated \
 	--control-log "$CP/control.jsonl" --as ci --groups platform-eng >"$WORK/enroll.out" 2>&1 || { cat "$WORK/enroll.out"; fail "point enroll failed"; }
 
-AGENTHOF_POINT_AUDIENCE="$POINT_AUD" "$AH" serve --addr 127.0.0.1:0 --addr-file "$WORK/serve.addr" \
-	--control-log "$CP/control.jsonl" --log-dir "$CP/runs" --artifact-dir "$CP/artifacts" \
-	>"$WORK/serve.out" 2>"$WORK/serve.err" &
-PIDS+=($!)
-for i in $(seq 1 60); do
-	[ -s "$WORK/serve.addr" ] && break
-	[ "$i" = 60 ] && fail "serve never reported its address"
-	sleep 0.5
-done
-CPURL="http://$(cat "$WORK/serve.addr")"
-for i in $(seq 1 30); do
-	curl -fsS "$CPURL/healthz" >/dev/null 2>&1 && break
-	[ "$i" = 30 ] && fail "serve never became healthy"
-	sleep 0.5
-done
+# start_cp: serve the control plane on an ephemeral port; sets CPURL and CPPID.
+start_cp() {
+	rm -f "$WORK/serve.addr"
+	AGENTHOF_POINT_AUDIENCE="$POINT_AUD" "$AH" serve --addr 127.0.0.1:0 --addr-file "$WORK/serve.addr" \
+		--control-log "$CP/control.jsonl" --log-dir "$CP/runs" --artifact-dir "$CP/artifacts" \
+		>>"$WORK/serve.out" 2>>"$WORK/serve.err" &
+	CPPID=$!
+	PIDS+=("$CPPID")
+	for i in $(seq 1 60); do
+		[ -s "$WORK/serve.addr" ] && break
+		[ "$i" = 60 ] && fail "serve never reported its address"
+		sleep 0.5
+	done
+	CPURL="http://$(cat "$WORK/serve.addr")"
+	for i in $(seq 1 30); do
+		curl -fsS "$CPURL/healthz" >/dev/null 2>&1 && break
+		[ "$i" = 30 ] && fail "serve never became healthy"
+		sleep 0.5
+	done
+}
+start_cp
 HASH="$(curl -fsS "$CPURL/v1/config/hash" -H "Authorization: Bearer $INVOKER" | jq -r '.hash')" || fail "the invoker cannot read the config hash"
 [ -n "$HASH" ] && [ "$HASH" != null ] || fail "no config hash"
 
 # --- the execution point: adopts the control plane's signed snapshot (so it
 # pins the key and holds an adopted install), then runs under the control plane.
+cp "$CP/signing.pub" "$EDGE/verify.pub" # pin the control plane's public key
 "$AH" config adopt --server "$CPURL" --server-token "$INVOKER" --control-log "$EDGE/control.jsonl" --as dana@example.com >"$WORK/adopt.out" 2>&1 || { cat "$WORK/adopt.out"; fail "adopt failed"; }
 export AGENTHOF_POINT_ISSUER="$ISS"
 export AGENTHOF_POINT_TOKEN_URL="$TOKEN_URL"
@@ -199,6 +212,46 @@ jq -e --arg h "$HASH" 'select(.kind=="run_admitted" and .config_hash==$h and .po
 [ -f "$WORK/logs/$RUNID.jsonl" ] || fail "the engine did not run under the admitted id at the point"
 jq -e 'select(.type=="workflow_started")' "$WORK/logs/$RUNID.jsonl" >/dev/null || fail "the point's run ledger has no workflow_started"
 [ ! -e "$CP/runs/$RUNID.jsonl" ] || fail "the control plane holds the run's ledger; the engine must run at the point"
+
+# (b2) the run was reported and closed: the control plane's own read-back of it
+# is clean, so `audit --server` exits 0 (an open or incomplete run does not).
+"$AH" audit "$RUNID" --server "$CPURL" --token "$INVOKER" >"$WORK/audit.out" 2>&1 || { cat "$WORK/audit.out"; fail "audit --server did not exit 0 for a reported run"; }
+jq -e 'select(.kind=="run_closed")' "$W" >/dev/null || fail "the witness holds no run_closed for the reported run"
+jq -e 'select(.kind=="report_received")' "$W" >/dev/null || fail "the witness holds no report_received for the reported run"
+
+# (b3) recovery after an outage: a run whose control plane dies once it has
+# admitted it and begun is not lost. The local ledger is the buffer; once the control
+# plane is back, `point report` carries what is missing and closes the run.
+WATCH_BEFORE="$(ls "$WORK/logs" | sort)"
+(
+	for _ in $(seq 1 600); do
+		# A new local ledger means the run was admitted and has begun.
+		if [ "$(ls "$WORK/logs" | sort)" != "$WATCH_BEFORE" ]; then
+			kill -9 "$CPPID" >/dev/null 2>&1 || true
+			exit 0
+		fi
+		sleep 0.02
+	done
+) &
+WATCHER=$!
+PIDS+=("$WATCHER")
+RUN2="$("$AH" run software-engineer fix-bug --input "e2e keycloak outage" --token "$INVOKER" --control-plane "$CPURL" \
+	--control-log "$EDGE/control.jsonl" --log-dir "$WORK/logs" --artifact-dir "$WORK/artifacts" 2>"$WORK/run2.err")" || { echo "$RUN2"; cat "$WORK/run2.err"; fail "a run must survive its control plane going away"; }
+grep -q 'finished: succeeded' <<<"$RUN2" || fail "the run did not succeed through the outage"
+RUNID2="$(sed -n 's/^run \(r-[a-f0-9]*\) finished.*/\1/p' <<<"$RUN2")"
+[ -n "$RUNID2" ] || fail "no run id for the outage run"
+wait "$WATCHER" >/dev/null 2>&1 || true
+kill -0 "$CPPID" >/dev/null 2>&1 && fail "the outage was not induced; the control plane was still up"
+start_cp
+"$AH" audit "$RUNID2" --server "$CPURL" --token "$INVOKER" >"$WORK/audit2.out" 2>&1 && fail "an unreported run audited clean before recovery"
+"$AH" point report "$RUNID2" --control-plane "$CPURL" --log-dir "$WORK/logs" >"$WORK/report2.out" 2>&1 || { cat "$WORK/report2.out"; fail "point report did not recover the run"; }
+"$AH" audit "$RUNID2" --server "$CPURL" --token "$INVOKER" >"$WORK/audit2.out" 2>&1 || { cat "$WORK/audit2.out"; fail "audit --server did not exit 0 after recovery"; }
+W2="$CP/points/p-org/witness/$RUNID2.jsonl"
+jq -e 'select(.kind=="run_closed")' "$W2" >/dev/null || fail "the recovered run was not closed"
+# The control plane now holds exactly the bytes the point wrote.
+cmp -s "$WORK/logs/$RUNID2.jsonl" "$CP/points/p-org/reported/$RUNID2.jsonl" || fail "the control plane's copy of the recovered run differs from the local ledger"
+# A second pass has nothing to send and exits 0.
+"$AH" point report "$RUNID2" --control-plane "$CPURL" --log-dir "$WORK/logs" >"$WORK/report3.out" 2>&1 || { cat "$WORK/report3.out"; fail "a second point report failed"; }
 
 # (c) child admission with the point token only.
 admit() { # INVOKER POINT ROLE WORKFLOW -> status, body in $WORK/admit.body

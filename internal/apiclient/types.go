@@ -536,6 +536,9 @@ type AdmitResponse struct {
 	// enabled-state for the decision.
 	Depth       int    `json:"depth,omitempty"`
 	InstallHash string `json:"install_hash,omitempty"`
+	// RetryAfter is the server's Retry-After hint on a 503, zero when absent.
+	// It is read from the response header, never from the body.
+	RetryAfter time.Duration `json:"-"`
 }
 
 // AdmitChildRequest is the JSON body of POST /v1/admit/child: the parent run
@@ -601,10 +604,25 @@ type PointReportedRunView struct {
 }
 
 // Receipt is the control plane's answer to a report: the receipt it recorded
-// (a zero ThroughIndex when the request added nothing new to receipt).
+// (a zero ThroughIndex when the request added nothing new to receipt, which is
+// a success: every line posted was already held and receipted), how many lines
+// the request newly added or found already held, and whether it closed the run.
 type Receipt struct {
 	ThroughIndex    int    `json:"through_index"`
 	HeadAfter       string `json:"head_after,omitempty"`
 	Late            bool   `json:"late,omitempty"`
 	AfterRevocation bool   `json:"after_revocation,omitempty"`
+	Accepted        int    `json:"accepted,omitempty"`
+	AlreadyHeld     int    `json:"already_held,omitempty"`
+	Closed          bool   `json:"closed,omitempty"`
+}
+
+// CursorState is where the control plane stands on a run's reported ledger:
+// the held line count and chain head, the highest line it has receipted, and
+// whether it has closed the run.
+type CursorState struct {
+	Index     int    `json:"index"`
+	Head      string `json:"head"`
+	Receipted int    `json:"receipted,omitempty"`
+	Closed    bool   `json:"closed,omitempty"`
 }

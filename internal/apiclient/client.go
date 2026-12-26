@@ -713,6 +713,9 @@ func decodeAdmit(resp *http.Response) (AdmitResponse, error) {
 		(out.Outcome == AdmitOutcomeAdmitted && (!validAdmittedRunID(out.RunID) || out.ConfigHash == "")) {
 		return AdmitResponse{}, fmt.Errorf("server: admission answer %q does not fit status %d", out.Outcome, resp.StatusCode)
 	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		out.RetryAfter = retryable(resp, body).RetryAfter
+	}
 	return out, nil
 }
 
@@ -850,40 +853,38 @@ func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines 
 		}
 		_ = json.Unmarshal(rb, &refusal)
 		return Receipt{}, &ReportRefusedError{Reason: refusal.Reason}
-	case http.StatusServiceUnavailable:
+	case http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
 		return Receipt{}, retryable(resp, rb)
 	default:
 		return Receipt{}, statusError(resp, rb)
 	}
 }
 
-// Cursor reads how many lines of runID's reported ledger the control plane
-// holds and the chain head there, so a point can resume. 404 is ErrNotFound,
-// 503 a *RetryableError, anything else a *StatusError.
-func (c *Client) Cursor(ctx context.Context, runID string, pointToken string) (index int, head string, err error) {
+// Cursor reads where the control plane stands on runID's reported ledger: how
+// many lines it holds and the chain head there (so a point can resume), the
+// highest line it has receipted, and whether it has closed the run. 404 is
+// ErrNotFound, 503/502/504 a *RetryableError, anything else a *StatusError.
+func (c *Client) Cursor(ctx context.Context, runID string, pointToken string) (CursorState, error) {
 	resp, err := c.send(ctx, http.MethodGet, "/v1/points/runs/"+url.PathEscape(runID)+"/cursor", nil, pointOnly(pointToken))
 	if err != nil {
-		return 0, "", err
+		return CursorState{}, err
 	}
 	body, err := readBody(resp)
 	if err != nil {
-		return 0, "", err
+		return CursorState{}, err
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
-		var out struct {
-			Index int    `json:"index"`
-			Head  string `json:"head"`
-		}
+		var out CursorState
 		if err := json.Unmarshal(body, &out); err != nil {
-			return 0, "", fmt.Errorf("server: malformed cursor answer: %w", err)
+			return CursorState{}, fmt.Errorf("server: malformed cursor answer: %w", err)
 		}
-		return out.Index, out.Head, nil
+		return out, nil
 	case http.StatusNotFound:
-		return 0, "", ErrNotFound
-	case http.StatusServiceUnavailable:
-		return 0, "", retryable(resp, body)
+		return CursorState{}, ErrNotFound
+	case http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return CursorState{}, retryable(resp, body)
 	default:
-		return 0, "", statusError(resp, body)
+		return CursorState{}, statusError(resp, body)
 	}
 }

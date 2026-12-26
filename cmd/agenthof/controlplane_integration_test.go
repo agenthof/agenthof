@@ -46,6 +46,8 @@ type cpStack struct {
 	// would; admission and reads are unaffected.
 	downReports *atomic.Bool
 	seen        *seenAuth
+	// stderr is everything the last run wrote to stderr, operator log included.
+	stderr string
 }
 
 // seenAuth records the credential headers of every report-door request: the
@@ -161,8 +163,9 @@ func (s *cpStack) run(t *testing.T, logs, input string, extra ...string) (int, s
 	t.Helper()
 	args := append([]string{"lead-role", "lead-wf", "--input", input, "--token", s.invoker, "--control-plane", s.url,
 		"--control-log", s.ptCtl, "--log-dir", logs, "--artifact-dir", t.TempDir()}, extra...)
-	var out bytes.Buffer
-	code := cmdRun(args, &out, io.Discard)
+	var out, errb bytes.Buffer
+	code := cmdRun(args, &out, &errb)
+	s.stderr = errb.String()
 	return code, out.String()
 }
 
@@ -431,6 +434,53 @@ func TestControlPlaneReportedRunReadsBackCompleteThroughTheGatedPath(t *testing.
 	}
 	if code, out := s.audit(t, id); code != 0 {
 		t.Fatalf("audit exit %d\n%s", code, out)
+	}
+	// A healthy run reports without a warning or a pause notice on stderr.
+	if strings.Contains(s.stderr, "could not be fully reported") || strings.Contains(s.stderr, "reporting its ledger") {
+		t.Fatalf("a healthy run warned about reporting:\n%s", s.stderr)
+	}
+}
+
+// A crash (or a failed answer) after the last line was held but before its
+// receipt and the close leaves the control plane holding every line while the
+// run stays open. The cursor then equals the local ledger, so the drain has no
+// line to send; it must still drive the door's receipt and close.
+func TestControlPlaneHeldButUnreceiptedRunIsClosedByPointReport(t *testing.T) {
+	fastReporting(t)
+	reportFinalTimeout = 300 * time.Millisecond
+	cfg, _ := writeSpawnSample(t)
+	s := newCPStack(t, cfg)
+	s.downReports.Store(true)
+	id, logs := s.runSpawning(t)
+	s.downReports.Store(false)
+
+	local := mustRead(t, filepath.Join(logs, id+".jsonl"))
+	held := points.ReportedPath(s.root(), cpPointName, id)
+	if err := os.MkdirAll(filepath.Dir(held), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(held, local, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v := s.readRun(t, id); v.Witnessed.Closed {
+		t.Fatalf("the run must be open before recovery: %+v", v.Witnessed)
+	}
+	if code, _ := s.audit(t, id); code == 0 {
+		t.Fatal("an open run must not audit clean")
+	}
+
+	code, out, errb := s.pointReport(t, id, logs)
+	if code != 0 {
+		t.Fatalf("point report exit %d\n%s%s", code, out, errb)
+	}
+	if v := s.readRun(t, id); !v.Witnessed.Closed || v.Witnessed.Verdict != apiclient.CompletenessComplete {
+		t.Fatalf("after point report: %+v", v.Witnessed)
+	}
+	if code, out := s.audit(t, id); code != 0 {
+		t.Fatalf("audit after point report: exit %d\n%s", code, out)
+	}
+	if s.reportedBytes(t, id) != string(local) {
+		t.Fatal("closing the run altered the held ledger")
 	}
 }
 
