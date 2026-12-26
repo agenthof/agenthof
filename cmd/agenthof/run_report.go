@@ -78,7 +78,7 @@ func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
 		if waitCtx.Err() != nil {
 			return
 		}
-		_, err := drainReportWith(reqCtx, waitCtx, r.base, r.point, r.runID, r.ledger, reportMaxRetries)
+		_, _, err := drainReportWith(reqCtx, waitCtx, r.base, r.point, r.runID, r.ledger, reportMaxRetries)
 		// A definite refusal will not clear by retrying; the ledger may not
 		// exist yet in the first moments of a run.
 		if err != nil && waitCtx.Err() == nil && !retryableReport(waitCtx, err) && !errors.Is(err, fs.ErrNotExist) {
@@ -123,7 +123,7 @@ func (r *runReporter) finish(stderr io.Writer) {
 	}
 	defer r.abortReqs()
 
-	_, err := drainReportWith(ctx, ctx, r.base, r.point, r.runID, r.ledger, reportFinalRetries)
+	_, _, err := drainReportWith(ctx, ctx, r.base, r.point, r.runID, r.ledger, reportFinalRetries)
 	close(stopNotice)
 	<-noticed
 	if err != nil {

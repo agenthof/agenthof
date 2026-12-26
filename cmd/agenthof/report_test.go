@@ -531,3 +531,36 @@ func TestReportReasonIsAFixedClass(t *testing.T) {
 		}
 	}
 }
+
+func TestDrainReportClosedReportsRunClosed(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeTypedLedger(t, t.TempDir(), "r-aa", "workflow_started", "step_started", "workflow_finished")
+	d, ts := newDoor(t, headAt, 0)
+	d.closeOnEmpty = true
+	sent, closed, err := drainReportClosed(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 3 || !closed {
+		t.Fatalf("sent %d closed %v err %v", sent, closed, err)
+	}
+	if !d.closed {
+		t.Fatal("the control plane did not close the run")
+	}
+	// A run the control plane already holds closed is reported closed without a post.
+	d2, ts2 := newDoor(t, headAt, 3)
+	d2.closed = true
+	if sent, closed, err := drainReportClosed(context.Background(), ts2.URL, pointTok("pt"), "r-aa", path); err != nil || sent != 0 || !closed || d2.postCnt != 0 {
+		t.Fatalf("already closed: sent %d closed %v err %v posts %d", sent, closed, err, d2.postCnt)
+	}
+}
+
+func TestDrainReportClosedMidRunNotClosed(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeTypedLedger(t, t.TempDir(), "r-aa", "workflow_started", "step_started")
+	d, ts := newDoor(t, headAt, 0)
+	sent, closed, err := drainReportClosed(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 2 || closed {
+		t.Fatalf("sent %d closed %v err %v", sent, closed, err)
+	}
+	if d.closed || d.emptyPosts != 0 {
+		t.Fatalf("a non-terminal ledger must not be closed: closed %v empty posts %d", d.closed, d.emptyPosts)
+	}
+}
