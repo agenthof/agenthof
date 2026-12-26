@@ -388,6 +388,9 @@ func cmdPointReport(argv []string, stdout, stderr io.Writer) int {
 		_, _ = stderr.Write(sb.Bytes())
 		return 1
 	}
+	if te == nil && len(perRun) == 0 {
+		return 0
+	}
 	ids := make([]string, 0, len(perRun))
 	total := 0
 	for id, n := range perRun {
@@ -472,7 +475,7 @@ func drainTree(ctx context.Context, base string, point func(context.Context) (st
 			continue
 		}
 		te.Failures = append(te.Failures, treeFailure{ID: id, Sent: n, Err: err})
-		if credErr || retryableReport(ctx, err) || ctx.Err() != nil {
+		if credErr || retryableReport(ctx, err) || errors.Is(err, apiclient.ErrUnauthorized) || ctx.Err() != nil {
 			te.Aborted = true
 			break
 		}

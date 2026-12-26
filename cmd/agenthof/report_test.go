@@ -702,12 +702,11 @@ func TestDrainTreeAbortsOnUnreachableAndSkipsMissingLedger(t *testing.T) {
 	fastBackoff(t)
 	dir := t.TempDir()
 	h1 := writeTreeLedger(t, dir, "r-a1", "", 2)
-	h2 := writeTreeLedger(t, dir, "r-b2", "r-a1", 2)
+	writeTreeLedger(t, dir, "r-b2", "r-a1", 2)
 	writeTreeLedger(t, dir, "r-c3", "r-a1", 1)
 	if err := os.Remove(filepath.Join(dir, "r-b2.jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	_ = h2
 	d1 := &doorStub{head: h1(0), headAt: h1}
 	ts := treeDoor(t, map[string]*doorStub{"r-a1": d1})
 	// r-b2 has no ledger (skipped); r-c3's door answers 404 -> definite, recorded.
@@ -721,5 +720,25 @@ func TestDrainTreeAbortsOnUnreachableAndSkipsMissingLedger(t *testing.T) {
 	perRun, err = drainTree(context.Background(), ts.URL, pointTok("pt"), "r-a1", dir)
 	if !errors.As(err, &te) || !te.Aborted || len(te.Failures) != 1 || len(perRun) != 0 {
 		t.Fatalf("perRun %v err %v", perRun, err)
+	}
+}
+
+func TestDrainTreeAbortsOnUnauthorized(t *testing.T) {
+	fastBackoff(t)
+	dir := t.TempDir()
+	h1 := writeTreeLedger(t, dir, "r-a1", "", 2)
+	h2 := writeTreeLedger(t, dir, "r-b2", "r-a1", 2)
+	h3 := writeTreeLedger(t, dir, "r-c3", "r-a1", 2)
+	d1 := &doorStub{head: h1(0), headAt: h1, cursorStatus: 401}
+	d2 := &doorStub{head: h2(0), headAt: h2}
+	d3 := &doorStub{head: h3(0), headAt: h3}
+	ts := treeDoor(t, map[string]*doorStub{"r-a1": d1, "r-b2": d2, "r-c3": d3})
+	perRun, err := drainTree(context.Background(), ts.URL, pointTok("pt"), "r-a1", dir)
+	var te *treeDrainError
+	if !errors.As(err, &te) || !te.Aborted || len(te.Failures) != 1 || len(perRun) != 0 {
+		t.Fatalf("perRun %v err %v", perRun, err)
+	}
+	if len(d2.tokens) != 0 || len(d3.tokens) != 0 {
+		t.Fatalf("later runs were attempted: %d %d", len(d2.tokens), len(d3.tokens))
 	}
 }
