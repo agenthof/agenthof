@@ -2186,6 +2186,13 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 		// pruneRuns errors only before its delete loop: nothing was removed.
 		return ioError(err, "")
 	}
+	// The control plane's point runs: a separate namespace beside the control
+	// ledger, keyed on the witnessed admission time, not file age.
+	pointRuns, pointErr := prunePointRuns(*controlLog, dur)
+	runsPruned += pointRuns
+	if pointErr != nil {
+		return ioError(pointErr, fmt.Sprintf("pruned %d run(s) older than %s before the error", runsPruned, *olderThan))
+	}
 	// The printed line and the recorded detail are one format string, so
 	// they cannot disagree; <olderThan> is the flag's own text.
 	summary := func(artifacts int) string {
