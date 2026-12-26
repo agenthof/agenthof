@@ -264,6 +264,9 @@ See [`docs/demo.md`](docs/demo.md) for the full walkthrough.
 - [`docs/lifecycle-spawn.md`](docs/lifecycle-spawn.md) — the life of a spawn:
   a governed child run under the same human, in compartments of its own,
   bounded and linked to its parent.
+- [`docs/lifecycle-point-run.md`](docs/lifecycle-point-run.md) — the life of a
+  run at an execution point: admitted centrally, run locally, its ledger
+  streamed back with receipts, and read back as witnessed and reported.
 - [`docs/lifecycle-enroll.md`](docs/lifecycle-enroll.md) — the life of an
   enrolled agent: a signed third-party card verified, disclosed, consented to,
   and written as a spawn-only agent that runs only contained.
