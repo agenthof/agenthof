@@ -432,7 +432,7 @@ func TestReportHealsATornTailAndLogsTheCut(t *testing.T) {
 	}
 }
 
-func TestCursorReportsReceiptedAndClosed(t *testing.T) {
+func TestCursorReportsClosed(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	_ = p.admitRun(t, pointRunID, testInvoker).Close()
 	p.resolveAs("p1", false)
@@ -442,7 +442,7 @@ func TestCursorReportsReceiptedAndClosed(t *testing.T) {
 	}
 	resp, body := p.cursor(t, pointRunID)
 	var c cursorResponse
-	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &c) != nil || c.Index != 2 || c.Receipted != 2 || c.Closed {
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &c) != nil || c.Index != 2 || c.Closed {
 		t.Fatalf("open run cursor: %d %s", resp.StatusCode, body)
 	}
 }

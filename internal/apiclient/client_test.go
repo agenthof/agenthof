@@ -425,13 +425,13 @@ func TestCursorReadsIndexAndHead(t *testing.T) {
 			http.Error(w, "x", code)
 			return
 		}
-		_, _ = io.WriteString(w, `{"index":4,"head":"h4","receipted":3,"closed":true}`)
+		_, _ = io.WriteString(w, `{"index":4,"head":"h4","closed":true}`)
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "ambient", nil)
 	code = 200
 	cur, err := c.Cursor(context.Background(), "r-1a", "pt")
-	if err != nil || cur.Index != 4 || cur.Head != "h4" || cur.Receipted != 3 || !cur.Closed {
+	if err != nil || cur.Index != 4 || cur.Head != "h4" || !cur.Closed {
 		t.Errorf("cursor = %+v %v", cur, err)
 	}
 	code = 404

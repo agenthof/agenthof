@@ -39,10 +39,9 @@ type reportResponse struct {
 type cursorResponse struct {
 	Index int    `json:"index"`
 	Head  string `json:"head"`
-	// Receipted is the highest line the control plane has receipted; Closed is
-	// whether it has closed the run. Both read the witness ledger.
-	Receipted int  `json:"receipted"`
-	Closed    bool `json:"closed"`
+	// Closed is whether the control plane has closed the run, read from the
+	// witness ledger.
+	Closed bool `json:"closed"`
 }
 
 // pointForRun runs the checks the report and cursor doors share, after the
@@ -190,11 +189,11 @@ func (s *Server) pointRunCursor(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	receipted, closed, err := points.RunStatus(root, name, id)
+	closed, err := points.RunClosed(root, name, id)
 	if err != nil {
 		s.logger.Error("cursor read failed", "run", id, "stage", "witness")
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, cursorResponse{Index: held, Head: head, Receipted: receipted, Closed: closed})
+	writeJSON(w, http.StatusOK, cursorResponse{Index: held, Head: head, Closed: closed})
 }

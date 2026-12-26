@@ -34,8 +34,9 @@ const (
 	// shorter batch keeps a concurrent admission of a child of the same run
 	// from waiting out its lock timeout.
 	reportBatchLines = 250
-	// reportNoAdvanceMax bounds consecutive answers that receipt nothing new
-	// before the drain concludes the cursor and the door disagree.
+	// reportNoAdvanceMax bounds the answers within one pass that receipt
+	// nothing new (the count is not reset by progress in between) before the
+	// drain concludes the cursor and the door disagree.
 	reportNoAdvanceMax = 3
 )
 

@@ -89,3 +89,26 @@ func TestFinishWithNoLedgerSaysNothing(t *testing.T) {
 		t.Fatalf("stderr %q, posts %d", stderr.String(), d.postCnt)
 	}
 }
+
+func TestNoticeCoversTheWaitForASlowInFlightRequest(t *testing.T) {
+	fastBackoff(t)
+	oi, on := reportInterval, reportNoticeAfter
+	reportInterval, reportNoticeAfter = 5*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { reportInterval, reportNoticeAfter = oi, on })
+	dir := t.TempDir()
+	_, headAt := writeLocalLedger(t, dir, "r-aa", 3)
+	d, ts := newDoor(t, headAt, 0)
+	d.postDelay = 300 * time.Millisecond
+	d.postStarted = make(chan struct{}, 1)
+	r := startRunReporter(ts.URL, pointTok("pt"), "r-aa", dir)
+	select {
+	case <-d.postStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reporter never posted")
+	}
+	var stderr bytes.Buffer
+	r.finish(&stderr)
+	if !strings.Contains(stderr.String(), "reporting its ledger to the control plane") {
+		t.Fatalf("no notice while waiting on the in-flight request: %q", stderr.String())
+	}
+}

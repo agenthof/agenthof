@@ -618,11 +618,9 @@ type Receipt struct {
 }
 
 // CursorState is where the control plane stands on a run's reported ledger:
-// the held line count and chain head, the highest line it has receipted, and
-// whether it has closed the run.
+// the held line count and chain head, and whether it has closed the run.
 type CursorState struct {
-	Index     int    `json:"index"`
-	Head      string `json:"head"`
-	Receipted int    `json:"receipted,omitempty"`
-	Closed    bool   `json:"closed,omitempty"`
+	Index  int    `json:"index"`
+	Head   string `json:"head"`
+	Closed bool   `json:"closed,omitempty"`
 }

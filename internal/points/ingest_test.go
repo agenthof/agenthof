@@ -832,25 +832,25 @@ func TestIngestHealsATornTailWithNUL(t *testing.T) {
 	assertVerifies(t, root)
 }
 
-func TestRunStatusReportsReceiptAndClose(t *testing.T) {
+func TestRunClosedReportsTheClose(t *testing.T) {
 	root := t.TempDir()
 	b := ingAdmit(t, root)
-	if rc, closed, err := RunStatus(root, vPoint, vRun); err != nil || rc != 0 || closed {
-		t.Fatalf("fresh run: %d %v %v", rc, closed, err)
+	if closed, err := RunClosed(root, vPoint, vRun); err != nil || closed {
+		t.Fatalf("fresh run: %v %v", closed, err)
 	}
 	l1, h1 := chainLines(t, b, "", started())
 	ingest(t, root, false, 1, l1, ingNow)
-	if rc, closed, err := RunStatus(root, vPoint, vRun); err != nil || rc != 1 || closed {
-		t.Fatalf("after a non-terminal receipt: %d %v %v", rc, closed, err)
+	if closed, err := RunClosed(root, vPoint, vRun); err != nil || closed {
+		t.Fatalf("after a non-terminal receipt: %v %v", closed, err)
 	}
-	// Lines held past the last receipt with a terminal tail: not receipted, not closed.
+	// Lines held past the last receipt with a terminal tail: not closed.
 	tail, _ := chainLines(t, b, h1, stepped(), finished())
 	appendHeld(t, root, tail)
-	if rc, closed, err := RunStatus(root, vPoint, vRun); err != nil || rc != 1 || closed {
-		t.Fatalf("unreceipted tail: %d %v %v", rc, closed, err)
+	if closed, err := RunClosed(root, vPoint, vRun); err != nil || closed {
+		t.Fatalf("unreceipted tail: %v %v", closed, err)
 	}
 	ingest(t, root, false, 4, nil, ingNow)
-	if rc, closed, err := RunStatus(root, vPoint, vRun); err != nil || rc != 3 || !closed {
-		t.Fatalf("after the empty request: %d %v %v", rc, closed, err)
+	if closed, err := RunClosed(root, vPoint, vRun); err != nil || !closed {
+		t.Fatalf("after the empty request: %v %v", closed, err)
 	}
 }

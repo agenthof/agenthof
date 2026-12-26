@@ -861,8 +861,8 @@ func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines 
 }
 
 // Cursor reads where the control plane stands on runID's reported ledger: how
-// many lines it holds and the chain head there (so a point can resume), the
-// highest line it has receipted, and whether it has closed the run. 404 is
+// many lines it holds and the chain head there (so a point can resume), and
+// whether it has closed the run. 404 is
 // ErrNotFound, 503/502/504 a *RetryableError, anything else a *StatusError.
 func (c *Client) Cursor(ctx context.Context, runID string, pointToken string) (CursorState, error) {
 	resp, err := c.send(ctx, http.MethodGet, "/v1/points/runs/"+url.PathEscape(runID)+"/cursor", nil, pointOnly(pointToken))

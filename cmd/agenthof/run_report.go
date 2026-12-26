@@ -73,6 +73,11 @@ func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
 			return
 		case <-t.C:
 		}
+		// A tick that was already buffered when the stop arrived must not
+		// start another pass.
+		if waitCtx.Err() != nil {
+			return
+		}
 		_, err := drainReportWith(reqCtx, waitCtx, r.base, r.point, r.runID, r.ledger, reportMaxRetries)
 		// A definite refusal will not clear by retrying; the ledger may not
 		// exist yet in the first moments of a run.
@@ -86,8 +91,27 @@ func (r *runReporter) loop(reqCtx, waitCtx context.Context) {
 // has in flight complete, then makes one bounded final pass. If that pass
 // cannot complete it prints one warning naming the recovery command to stderr.
 func (r *runReporter) finish(stderr io.Writer) {
+	// A run that failed before it wrote a ledger has nothing to report.
+	if _, err := os.Stat(r.ledger); err != nil {
+		r.stopWaits()
+		r.wg.Wait()
+		r.abortReqs()
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), reportFinalTimeout)
 	defer cancel()
+	// The notice covers the whole exit delay, the wait for a request already
+	// in flight included.
+	noticed := make(chan struct{})
+	stopNotice := make(chan struct{})
+	go func() {
+		defer close(noticed)
+		select {
+		case <-time.After(reportNoticeAfter):
+			_, _ = fmt.Fprintf(stderr, "run %s: reporting its ledger to the control plane...\n", r.runID)
+		case <-stopNotice:
+		}
+	}()
 	r.stopWaits()
 	done := make(chan struct{})
 	go func() { r.wg.Wait(); close(done) }()
@@ -99,20 +123,6 @@ func (r *runReporter) finish(stderr io.Writer) {
 	}
 	defer r.abortReqs()
 
-	// A run that failed before it wrote a ledger has nothing to report.
-	if _, err := os.Stat(r.ledger); err != nil {
-		return
-	}
-	noticed := make(chan struct{})
-	stopNotice := make(chan struct{})
-	go func() {
-		defer close(noticed)
-		select {
-		case <-time.After(reportNoticeAfter):
-			_, _ = fmt.Fprintf(stderr, "run %s: reporting its ledger to the control plane...\n", r.runID)
-		case <-stopNotice:
-		}
-	}()
 	_, err := drainReportWith(ctx, ctx, r.base, r.point, r.runID, r.ledger, reportFinalRetries)
 	close(stopNotice)
 	<-noticed
