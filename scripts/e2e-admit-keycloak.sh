@@ -33,7 +33,16 @@
 #       token, and its witness links to the parent at depth 1;
 #   (d) the audience guard holds with the extra audience present: the invoker
 #       token as the point token, and the point token as the invoker bearer,
-#       are each refused 401.
+#       are each refused 401;
+#   (e) `ask --control-plane` reports its whole run tree: the orchestrator is
+#       admitted and its classifier child is admitted, then refused for want
+#       of a reachable compartment supervisor (a lone run_refused under its
+#       admitted id); the witness of EACH of the two ids holds report_received
+#       and run_closed, and the control plane's copy of each equals the local
+#       ledger (there is no server-side tree read, so each id is asserted);
+#   (f) an ask whose control plane is killed once the child is admitted still
+#       finishes, and `point report <orchestrator id>` carries the WHOLE tree
+#       (both ids) to the restarted control plane.
 # Requires docker (or podman), go (the pinned toolchain), curl, jq, python3,
 # and the keycloak service in deploy/docker-compose.yml (image pinned once
 # there; the realm is deploy/keycloak-realm.json). Run from the repo root.
@@ -157,6 +166,19 @@ printf 'name: lead-role\nworkflows: [lead-wf]\nallowed_groups: [operators]\n' >"
 printf 'name: kid\nworkflows: [kid-wf]\nallowed_groups: [operators]\n' >"$WORK/cpcfg/roles/kid.yaml"
 printf 'name: config-puller\nallowed_groups: [operators]\ncontrol: [pull]\n' >"$WORK/cpcfg/roles/config-puller.yaml"
 printf 'name: point-admin\nallowed_groups: [platform-eng]\ncontrol: [point-enroll]\n' >"$WORK/cpcfg/roles/point-admin.yaml"
+# The ask tree: an orchestrator (the ask workflow) that may spawn the classifier
+# and one pick. The supervisor above names a socket nothing listens on, so the
+# classifier child is admitted centrally and then fails provisioning: it writes
+# a lone run_refused under its admitted id and no compartment is needed.
+printf 'name: orchestrator\ndescription: routes a request\nmodel: fast\ninstruction: route\noutput: text\nexecution: fronted\nendpoint: http://127.0.0.1:8080/\nmay_spawn:\n  - {role: router-chat, workflow: router-chat}\n  - {role: dev, workflow: generic-chat}\n' >"$WORK/cpcfg/agents/orchestrator.yaml"
+printf 'name: router\ndescription: classifies a request\nmodel: fast\ninstruction: classify\noutput: text\nexecution: fronted\nendpoint: http://127.0.0.1:8080/\n' >"$WORK/cpcfg/agents/router.yaml"
+printf 'name: chat\ndescription: answers general questions\nmodel: fast\ninstruction: answer\noutput: text\ngrounding: generated\nexecution: fronted\nendpoint: http://127.0.0.1:8080/\n' >"$WORK/cpcfg/agents/chat.yaml"
+printf 'name: ask\nsteps:\n  - {name: s, agent: orchestrator}\n' >"$WORK/cpcfg/workflows/ask.yaml"
+printf 'name: router-chat\ndescription: classifies a request\nsteps:\n  - {name: s, agent: router}\n' >"$WORK/cpcfg/workflows/router-chat.yaml"
+printf 'name: generic-chat\ndescription: answers general questions\nsteps:\n  - {name: s, agent: chat}\n' >"$WORK/cpcfg/workflows/generic-chat.yaml"
+printf 'name: orchestrator\nworkflows: [ask]\nallowed_groups: [operators]\n' >"$WORK/cpcfg/roles/orchestrator.yaml"
+printf 'name: router-chat\nworkflows: [router-chat]\nallowed_groups: [operators]\n' >"$WORK/cpcfg/roles/router-chat.yaml"
+printf 'name: dev\nworkflows: [generic-chat]\nallowed_groups: [operators]\n' >"$WORK/cpcfg/roles/dev.yaml"
 CPARGS=(--config "$WORK/cpcfg" --control-log "$CP/control.jsonl" --as ci --groups platform-eng)
 "$AH" apply "${CPARGS[@]}" >"$WORK/apply1.out" 2>&1 || { cat "$WORK/apply1.out"; fail "the control plane's apply failed"; }
 "$AH" config keygen --control-log "$CP/control.jsonl" >"$WORK/keygen.out" 2>&1 || { cat "$WORK/keygen.out"; fail "keygen failed"; }
@@ -274,5 +296,82 @@ jq -e --arg h "$HASH" --arg p "$PARENT" 'select(.kind=="run_admitted" and .confi
 [ "$(admit "$INVOKER" "$INVOKER" lead-role lead-wf)" = 401 ] || fail "the invoker token was accepted as the point token"
 [ "$(admit "$POINT" "$POINT" lead-role lead-wf)" = 401 ] || fail "the point token was accepted as the invoker bearer"
 [ "$(admit "$INVOKER" "" lead-role lead-wf)" = 401 ] || fail "a request with no point token was not refused"
+
+# (e) an ask under the control plane reports the whole tree. The orchestrator
+# and its classifier child are each admitted; with no reachable supervisor the
+# child writes a lone run_refused, the ask fails (exit 1), and the ledgers of
+# BOTH ids reach the control plane and close there.
+ASK_LOGS="$WORK/ask-logs"
+mkdir -p "$ASK_LOGS"
+ASK_RC=0
+"$AH" ask --token "$INVOKER" --control-plane "$CPURL" --control-log "$EDGE/control.jsonl" \
+	--log-dir "$ASK_LOGS" --artifact-dir "$WORK/ask-artifacts" --approve dev/generic-chat "what is a mutex" \
+	>"$WORK/ask.out" 2>"$WORK/ask.err" || ASK_RC=$?
+[ "$ASK_RC" = 1 ] || { cat "$WORK/ask.out" "$WORK/ask.err"; fail "ask --control-plane exited $ASK_RC, wanted 1 (the classifier child is refused)"; }
+tree_ids() { # LOGDIR -> sets ASK_ROOT and ASK_CHILD from the local ledgers
+	local n=0 f
+	ASK_ROOT=""; ASK_CHILD=""
+	for f in "$1"/*.jsonl; do
+		[ -e "$f" ] || continue
+		n=$((n + 1))
+		if [ "$(head -n 1 "$f" | jq -r '.type')" = run_refused ]; then
+			ASK_CHILD="$(basename "$f" .jsonl)"
+			ASK_ROOT="$(head -n 1 "$f" | jq -r '.binding.parent_run_id')"
+		fi
+	done
+	[ "$n" = 2 ] || fail "the ask left $n local ledger(s), wanted 2 (orchestrator and child)"
+	[ -n "$ASK_CHILD" ] && [ -n "$ASK_ROOT" ] && [ "$ASK_ROOT" != null ] || fail "no lone run_refused child ledger with a parent in $1"
+	[ -f "$1/$ASK_ROOT.jsonl" ] || fail "no orchestrator ledger $ASK_ROOT.jsonl locally"
+	[ "$(wc -l <"$1/$ASK_CHILD.jsonl" | tr -d ' ')" = 1 ] || fail "the child ledger is not a lone run_refused"
+}
+tree_ids "$ASK_LOGS"
+assert_tree_reported() { # LOGDIR: both ids closed and byte-identical at the control plane
+	local id w
+	for id in "$ASK_ROOT" "$ASK_CHILD"; do
+		w="$CP/points/p-org/witness/$id.jsonl"
+		[ -f "$w" ] || fail "the control plane holds no witness for $id"
+		jq -e 'select(.kind=="run_admitted")' "$w" >/dev/null || fail "the witness of $id holds no run_admitted"
+		jq -e 'select(.kind=="report_received")' "$w" >/dev/null || fail "the witness of $id holds no report_received"
+		jq -e 'select(.kind=="run_closed")' "$w" >/dev/null || fail "the witness of $id holds no run_closed"
+		cmp -s "$1/$id.jsonl" "$CP/points/p-org/reported/$id.jsonl" || fail "the control plane's copy of $id differs from the local ledger"
+	done
+	jq -e 'select(.kind=="run_admitted" and .binding.parent_run_id==$p and .binding.depth==1)' --arg p "$ASK_ROOT" "$CP/points/p-org/witness/$ASK_CHILD.jsonl" >/dev/null || fail "the child witness is not linked to the orchestrator at depth 1"
+	[ "$(jq -r 'select(.type=="run_refused") | .type' "$CP/points/p-org/reported/$ASK_CHILD.jsonl")" = run_refused ] || fail "the child's reported ledger is not a run_refused"
+	[ "$(wc -l <"$CP/points/p-org/reported/$ASK_CHILD.jsonl" | tr -d ' ')" = 1 ] || fail "the child's reported ledger is not a lone run_refused"
+}
+assert_tree_reported "$ASK_LOGS"
+
+# (f) recovery of the whole tree: the control plane is killed once the child is
+# admitted (a second local ledger exists). The ask still finishes; the reports
+# are lost to the outage, and `point report <orchestrator id>` carries both.
+ASK_LOGS2="$WORK/ask-logs2"
+mkdir -p "$ASK_LOGS2"
+(
+	for _ in $(seq 1 3000); do
+		if [ "$(find "$ASK_LOGS2" -name '*.jsonl' | wc -l | tr -d ' ')" -ge 2 ]; then
+			kill -9 "$CPPID" >/dev/null 2>&1 || true
+			exit 0
+		fi
+		sleep 0.01
+	done
+) &
+WATCHER2=$!
+PIDS+=("$WATCHER2")
+ASK_RC=0
+"$AH" ask --token "$INVOKER" --control-plane "$CPURL" --control-log "$EDGE/control.jsonl" \
+	--log-dir "$ASK_LOGS2" --artifact-dir "$WORK/ask-artifacts2" --approve dev/generic-chat "what is a mutex" \
+	>"$WORK/ask2.out" 2>"$WORK/ask2.err" || ASK_RC=$?
+[ "$ASK_RC" = 1 ] || { cat "$WORK/ask2.out" "$WORK/ask2.err"; fail "the ask through the outage exited $ASK_RC, wanted 1"; }
+wait "$WATCHER2" >/dev/null 2>&1 || true
+kill -0 "$CPPID" >/dev/null 2>&1 && fail "the ask outage was not induced; the control plane was still up"
+OLD_ROOT="$ASK_ROOT"; OLD_CHILD="$ASK_CHILD"
+tree_ids "$ASK_LOGS2"
+start_cp
+"$AH" audit "$ASK_ROOT" --server "$CPURL" --token "$INVOKER" >"$WORK/audit3.out" 2>&1 && fail "an unreported ask audited clean before recovery"
+"$AH" point report "$ASK_ROOT" --control-plane "$CPURL" --log-dir "$ASK_LOGS2" >"$WORK/report4.out" 2>&1 || { cat "$WORK/report4.out"; fail "point report did not recover the ask tree"; }
+[ "$ASK_ROOT" != "$OLD_ROOT" ] && [ "$ASK_CHILD" != "$OLD_CHILD" ] || fail "the outage ask reused the first ask's run ids"
+assert_tree_reported "$ASK_LOGS2"
+"$AH" audit "$ASK_ROOT" --server "$CPURL" --token "$INVOKER" >"$WORK/audit3.out" 2>&1 || { cat "$WORK/audit3.out"; fail "audit --server did not exit 0 for the recovered ask"; }
+"$AH" point report "$ASK_ROOT" --control-plane "$CPURL" --log-dir "$ASK_LOGS2" >"$WORK/report5.out" 2>&1 || { cat "$WORK/report5.out"; fail "a second point report of the ask tree failed"; }
 
 echo "$ME: PASS (issuer: Keycloak 26.8.4 realm agenthof; flows: client_credentials for the point, password for the invoker)"
