@@ -2,8 +2,10 @@ package main
 
 import (
 	"crypto/ecdsa"
+	"path/filepath"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/points"
 	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
@@ -16,6 +18,14 @@ import (
 // key should be a sync.OnceValues over pinnedLogKey, shared across a tree.
 func verifyRunAnchor(logDir, runID string, key func() (*ecdsa.PublicKey, error), offline bool, timeout time.Duration) (sidecar.Verdict, bool) {
 	return sidecar.VerifyRun(logDir, runID, key, verifyBackendFactory, offline, timeout)
+}
+
+// verifyPointAnchor is verifyRunAnchor for a point run: its reported ledger is
+// the ledger and its proof sits one directory up, at points.AnchorPath. The pin
+// is the one beside the control ledger, root/anchor.pub.
+func verifyPointAnchor(root, point, runID string, offline bool, timeout time.Duration) (sidecar.Verdict, bool) {
+	key := func() (*ecdsa.PublicKey, error) { return pinnedLogKey(filepath.Join(root, "control.jsonl"), "") }
+	return sidecar.VerifyRunAt(points.ReportedPath(root, point, runID), points.AnchorPath(root, point, runID), runID, key, verifyBackendFactory, offline, timeout)
 }
 
 // runAnchorExit is the worst anchor verdict in a tree, ranked 6 > 7 > 0 by

@@ -2186,6 +2186,10 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 		// pruneRuns errors only before its delete loop: nothing was removed.
 		return ioError(err, "")
 	}
+	// The control plane's point runs: a separate namespace beside the control
+	// ledger, keyed on the witnessed admission time, not file age.
+	pointRuns, pointErr := prunePointRuns(*controlLog, dur)
+	runsPruned += pointRuns
 	// The printed line and the recorded detail are one format string, so
 	// they cannot disagree; <olderThan> is the flag's own text.
 	summary := func(artifacts int) string {
@@ -2202,16 +2206,21 @@ func cmdRunsPrune(args []string, out io.Writer) int {
 	if _, statErr := os.Stat(*artifactDir); statErr == nil {
 		artifacts, err := artifact.NewStore(*artifactDir)
 		if err != nil {
-			return ioError(err, summary(0))
+			return ioError(errors.Join(err, pointErr), summary(0))
 		}
 		artifactsPruned, err = artifacts.Prune(dur)
 		if err != nil {
-			return ioError(err, summary(0))
+			return ioError(errors.Join(err, pointErr), summary(0))
 		}
 	} else if !os.IsNotExist(statErr) {
-		return ioError(statErr, summary(0))
+		return ioError(errors.Join(statErr, pointErr), summary(0))
 	}
 
+	// A point-run failure comes after the artifact sweep, so one unprunable
+	// witness never switches artifact retention off.
+	if pointErr != nil {
+		return ioError(pointErr, summary(artifactsPruned))
+	}
 	line := summary(artifactsPruned)
 	_, _ = fmt.Fprintln(out, line)
 	return record("success", nil, line, 0)

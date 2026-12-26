@@ -1,0 +1,104 @@
+# A point's runs live in the control host's points namespace: a witness ledger
+# the control plane wrote, the point's reported ledger, and (once anchored) a
+# proof. `audit anchor --pending` files the reported ledger of every run the
+# control plane has closed, and only those; `runs prune` removes a whole run set
+# once its admission and child deadline are older than the cutoff, a run tree
+# together, and keeps a set still inside the window. Neither needs a point token.
+
+exec agenthof apply --config config --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout 'registry ok: 1 agents, 1 workflows, 4 roles'
+rekor pubkey anchor.pub
+rekor posture integrity.yaml runs
+mkdir logs
+
+# A closed recent run, a recent run still open, and an old finished tree: a
+# root and its child, both closed.
+seedpoint control.jsonl p1 r-00000000000000a1 closed 0
+seedpoint control.jsonl p1 r-00000000000000a2 open 0
+seedpoint control.jsonl p1 r-00000000000000b1 closed 400
+seedpoint control.jsonl p1 r-00000000000000b2 closed 400 r-00000000000000b1
+exists points/p1/witness/r-00000000000000a1.jsonl
+exists points/p1/reported/r-00000000000000a1.jsonl
+! exists points/p1/reported/r-00000000000000a2.jsonl
+
+# 1. The sweep anchors the three closed runs; the open one is not a candidate. The proof
+# sits beside the point's ledgers; the witness is never anchored.
+exec agenthof audit anchor --control-log control.jsonl --pending --as dana@example.com --groups platform-eng --log-dir logs
+stdout 'anchored reported ledger of run r-00000000000000a1 at point p1: events=3 sha256=[0-9a-f]{64}'
+stdout 'anchored reported ledger of run r-00000000000000b1 at point p1: events=3 sha256=[0-9a-f]{64}'
+stdout 'anchored reported ledger of run r-00000000000000b2 at point p1: events=3 sha256=[0-9a-f]{64}'
+! stdout 'anchored reported ledger of run r-00000000000000a2'
+! stdout r-00000000000000a2
+stdout '^pending: 3 anchored, 0 skipped \(not anchorable\), 0 remaining$'
+rekor requests 3
+exists points/p1/r-00000000000000a1.anchor
+exists points/p1/r-00000000000000b1.anchor
+exists points/p1/r-00000000000000b2.anchor
+! exists points/p1/r-00000000000000a2.anchor
+! exists points/p1/witness/r-00000000000000a1.anchor
+! exists points/p1/reported/r-00000000000000a1.anchor
+
+# 2. The proof reads back through audit report, which accepts it.
+exec agenthof audit report --point p1 --run r-00000000000000a1 --control-root .
+stdout 'ledger anchor: '
+stdout 'the reported ledger only; the witnessed record is not anchored'
+! stdout 'ledger anchor: not anchored'
+
+# 3. A second sweep has nothing left to file.
+exec agenthof audit anchor --control-log control.jsonl --pending --as dana@example.com --groups platform-eng --log-dir logs
+stdout '^pending: 0 anchored, 0 skipped \(not anchorable\), 0 remaining$'
+rekor requests 3
+
+# 4. Prune removes the old tree, root and child, whole: witness, reported
+# ledger and proof. The recent closed run and the open run stay.
+exec agenthof runs prune --older-than 30d --log-dir logs --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout '^pruned 2 run\(s\) and 0 artifact\(s\) older than 30d$'
+! exists points/p1/witness/r-00000000000000b1.jsonl
+! exists points/p1/reported/r-00000000000000b1.jsonl
+! exists points/p1/r-00000000000000b1.anchor
+! exists points/p1/witness/r-00000000000000b2.jsonl
+! exists points/p1/reported/r-00000000000000b2.jsonl
+! exists points/p1/r-00000000000000b2.anchor
+exists points/p1/witness/r-00000000000000a1.jsonl
+exists points/p1/reported/r-00000000000000a1.jsonl
+exists points/p1/r-00000000000000a1.anchor
+exists points/p1/witness/r-00000000000000a2.jsonl
+exists control.jsonl
+
+# 5. Pruning again finds nothing more to remove.
+exec agenthof runs prune --older-than 30d --log-dir logs --control-log control.jsonl --as dana@example.com --groups platform-eng
+stdout '^pruned 0 run\(s\) and 0 artifact\(s\) older than 30d$'
+exists points/p1/r-00000000000000a1.anchor
+
+-- config/agents/planner.yaml --
+name: planner
+model: fast
+instruction: plan
+output: plan
+-- config/workflows/plan-only.yaml --
+name: plan-only
+steps:
+  - name: plan
+    agent: planner
+-- config/roles/se.yaml --
+name: se
+workflows: [plan-only]
+allowed_groups: ["*"]
+-- config/roles/locked.yaml --
+name: locked
+workflows: [plan-only]
+allowed_groups: [nobody-is-in-this-group]
+-- config/roles/ops.yaml --
+name: platform-admin
+allowed_groups: [platform-eng]
+control: [apply, anchor, prune]
+-- config/roles/auditor.yaml --
+name: auditor
+allowed_groups: [finance]
+control: [prune]
+-- config/gateway.yaml --
+models:
+  fast:
+    endpoint: https://example.test/v1
+    model: m
+    api_key_env: K
