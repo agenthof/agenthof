@@ -98,14 +98,6 @@ func newTreeReporter(base string, point func(context.Context) (string, error), r
 	return r
 }
 
-// startRunReporter begins draining a single run's ledger on a cadence; more
-// run ids join through add. Call finish exactly once when the run has ended.
-func startRunReporter(base string, point func(context.Context) (string, error), runID, logDir string) *runReporter {
-	r := newTreeReporter(base, point, runID, logDir)
-	r.start()
-	return r
-}
-
 func (r *runReporter) start() {
 	r.wg.Add(1)
 	go r.loop(r.reqCtx, r.waitCtx)

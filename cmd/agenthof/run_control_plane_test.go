@@ -45,7 +45,6 @@ type fakeControlPlane struct {
 	point     string
 	respCode  int
 	resp      apiclient.AdmitResponse
-	// held is the ledger the report door holds for the run, byte for byte;
 	// reportCode, when set, answers every cursor and report request.
 	dir        string
 	reportCode int

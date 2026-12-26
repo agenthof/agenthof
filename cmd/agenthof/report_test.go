@@ -53,14 +53,15 @@ func writeLocalLedgerPad(t *testing.T, dir, runID string, n, pad int) (string, f
 
 // doorStub is a stand-in for the report door and cursor.
 type doorStub struct {
-	mu       sync.Mutex
-	held     int
-	head     string
-	headAt   func(int) string
-	tokens   []string
-	posts    []int // lines per POST
-	postCnt  int
-	maxBytes int
+	mu        sync.Mutex
+	held      int
+	head      string
+	headAt    func(int) string
+	tokens    []string
+	posts     []int // lines per POST
+	postCnt   int
+	cursorCnt int
+	maxBytes  int
 	// failures: status to answer for the first len(fail) POSTs.
 	fail []int
 	// cursorStatus, when non-zero, answers every cursor with it.
@@ -93,6 +94,7 @@ func (d *doorStub) handler() http.Handler {
 		d.tokens = append(d.tokens, r.Header.Get("X-Agenthof-Point-Authorization")+"|"+r.Header.Get("Authorization"))
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/cursor"):
+			d.cursorCnt++
 			if d.cursorStatus != 0 {
 				w.WriteHeader(d.cursorStatus)
 				return

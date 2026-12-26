@@ -278,6 +278,11 @@ func retryableReport(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	// A ledger not created yet is no transport failure, though its errno
+	// satisfies net.Error: the caller skips it and tries again on its own cadence.
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
 	var re *apiclient.RetryableError
 	if errors.As(err, &re) {
 		return true
@@ -444,7 +449,8 @@ func (e *treeDrainError) Error() string {
 // drainTree reports every run under rootID (the root first, then its
 // descendants, as treeRunIDs resolves them) from logDir to the control plane,
 // and returns the lines accepted per reported run id. A run named by the tree
-// whose ledger is not on disk is skipped. An unreachable control plane or a
+// whose ledger is not on disk, or vanishes before it is drained, is skipped.
+// An unreachable control plane or a
 // failed credential aborts the whole drain (re-running recovers, resuming from
 // the control plane's cursor); a definite answer for one run is recorded and
 // the next run is drained. Either is returned as a *treeDrainError.
@@ -472,6 +478,9 @@ func drainTree(ctx context.Context, base string, point func(context.Context) (st
 		n, err := drainReport(ctx, base, wrapped, id, path)
 		if err == nil {
 			perRun[id] = n
+			continue
+		}
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		te.Failures = append(te.Failures, treeFailure{ID: id, Sent: n, Err: err})

@@ -818,8 +818,9 @@ func pointOnly(pointToken string) func(*http.Request) {
 
 // Ingest sends a point's reported ledger lines for runID, the first being the
 // 1-based fromIndex. The lines go out byte-for-byte, one per physical line,
-// never re-encoded. 401 is ErrUnauthorized, 404 is ErrNotFound, 422 a *ReportRefusedError (matching
-// ErrReportRefused), 503 a *RetryableError, anything else a *StatusError.
+// never re-encoded. 401 is ErrUnauthorized, 404 is ErrNotFound, 422 a
+// *ReportRefusedError (matching ErrReportRefused), 503 a *RetryableError,
+// anything else a *StatusError.
 func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines [][]byte, pointToken string) (Receipt, error) {
 	body := bytes.Join(lines, []byte("\n"))
 	if len(lines) > 0 {

@@ -181,7 +181,7 @@ ledger, its own cursor and receipts, and its own `run_closed`.
   run) does not stop its siblings from reporting. An unreachable control plane or
   a failed point credential cuts the pass short and every run is retried on the
   next one. The last pass at the end of the tree is bounded as for a single run,
-  and any run it could not finish is named in the one warning.
+  and if it could not finish, the one warning names the recovery command.
 - **Recovery.** `agenthof point report <root-run-id>` finds the tree from the
   local ledgers (each child's ledger names its parent) and drains the root and
   then every descendant, resuming each from the control plane's own cursor. It is

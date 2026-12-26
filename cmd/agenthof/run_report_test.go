@@ -18,6 +18,13 @@ import (
 	"github.com/agenthof/agenthof/internal/apiclient"
 )
 
+// startRunReporter begins draining a single run's ledger on a cadence.
+func startRunReporter(base string, point func(context.Context) (string, error), runID, logDir string) *runReporter {
+	r := newTreeReporter(base, point, runID, logDir)
+	r.start()
+	return r
+}
+
 func TestFinishLetsAnInFlightRequestComplete(t *testing.T) {
 	fastBackoff(t)
 	old := reportInterval
@@ -98,6 +105,30 @@ func TestFinishWithNoLedgerSaysNothing(t *testing.T) {
 	startRunReporter(ts.URL, pointTok("pt"), "r-aa", t.TempDir()).finish(&stderr)
 	if stderr.Len() != 0 || d.postCnt != 0 {
 		t.Fatalf("stderr %q, posts %d", stderr.String(), d.postCnt)
+	}
+}
+
+func TestReporterSkipsAMissingLedgerWithOneCursorRequest(t *testing.T) {
+	fastBackoff(t)
+	dir := t.TempDir()
+	_, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 1)
+	d, ts := newDoor(t, headAt, 0)
+	r := newTreeReporter(ts.URL, pointTok("pt"), "r-aa", dir)
+	start := time.Now()
+	res := r.pass(context.Background(), context.Background(), reportMaxRetries, false)
+	if res.abort != nil || res.drop != nil {
+		t.Fatalf("pass abort %v drop %v, want neither", res.abort, res.drop)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("pass took %v", took)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cursorCnt != 1 || d.postCnt != 0 {
+		t.Fatalf("cursor requests %d, posts %d; want 1 and 0", d.cursorCnt, d.postCnt)
+	}
+	if got := r.snapshot(true); !slices.Equal(got, []string{"r-aa"}) {
+		t.Fatalf("pending ids %v, want r-aa kept open", got)
 	}
 }
 
