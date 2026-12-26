@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -481,6 +482,58 @@ func TestTreeFinishTimeoutBoundsTheWholePass(t *testing.T) {
 	}
 	got := stderr.String()
 	if strings.Count(got, "WARN") != 1 || !strings.Contains(got, "(control plane unreachable or busy)") {
+		t.Fatalf("stderr %q", got)
+	}
+}
+
+// A run refused mid-run and still refused at finish is drained once live and
+// once at finish, and warns once.
+func TestTreeFinishWarnsWhenDroppedIDIsStillRefused(t *testing.T) {
+	f := newFakeDrain(func(id string, call int) (bool, error) {
+		if id == "r-bb" {
+			return false, apiclient.ErrReportRefused
+		}
+		return true, nil
+	})
+	r := newTestTree(t, f, "r-aa", "r-bb")
+	writeLedgerFiles(t, r.logDir, "r-aa", "r-bb")
+	ctx := context.Background()
+	r.pass(ctx, ctx, 0, false)
+	if !r.isDropped("r-bb") {
+		t.Fatal("setup: r-bb not dropped")
+	}
+	var stderr bytes.Buffer
+	r.finish(&stderr)
+	got := stderr.String()
+	if f.count("r-bb") != 2 {
+		t.Fatalf("dropped id drained %d times, want 2", f.count("r-bb"))
+	}
+	if strings.Count(got, "WARN") != 1 || !strings.Contains(got, "(refused by the control plane)") || !strings.Contains(got, "agenthof point report r-aa") {
+		t.Fatalf("stderr %q", got)
+	}
+}
+
+// A real 401 from the control plane is about the point's credential, not a
+// verdict on one run: the pass aborts with every id still open.
+func TestTreeReporterRealUnauthorizedAbortsPassNotID(t *testing.T) {
+	dir := t.TempDir()
+	_, headAt := writeLocalLedger(t, dir, "r-aa", 2)
+	writeLocalLedger(t, dir, "r-bb", 2)
+	d, ts := newDoor(t, headAt, 0)
+	d.cursorStatus = http.StatusUnauthorized
+	r := newTreeReporter(ts.URL, pointTok("pt"), "r-aa", dir)
+	r.add("r-bb")
+	ctx := context.Background()
+	res := r.pass(ctx, ctx, 0, false)
+	if !res.aborted() || !errors.Is(res.abort, apiclient.ErrUnauthorized) {
+		t.Fatalf("pass: %+v", res)
+	}
+	if !r.isOpen("r-aa") || !r.isOpen("r-bb") || r.isDropped("r-aa") || r.isDropped("r-bb") {
+		t.Fatal("ids must stay open, none parked")
+	}
+	var stderr bytes.Buffer
+	r.finish(&stderr)
+	if got := stderr.String(); !strings.Contains(got, "(refused by the control plane)") || strings.Contains(got, "unexpected answer") {
 		t.Fatalf("stderr %q", got)
 	}
 }

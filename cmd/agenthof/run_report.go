@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -226,8 +227,9 @@ func (r *runReporter) anyLedger() bool {
 }
 
 // finish stops the background drain's ticker and pauses, lets any request it
-// has in flight complete, then makes one bounded final pass over every id not yet closed
-// (those a live pass gave up on included); the bound covers the whole pass, not each id. If the tree could not be
+// has in flight complete, then makes one bounded final pass over every id not
+// yet closed (those a live pass gave up on included); the bound covers the
+// whole pass, not each id. If the tree could not be
 // fully reported it prints one warning naming the recovery command to stderr.
 func (r *runReporter) finish(stderr io.Writer) {
 	// A tree that wrote no ledger has nothing to report.
@@ -265,17 +267,7 @@ func (r *runReporter) finish(stderr io.Writer) {
 	res := r.pass(ctx, ctx, reportFinalRetries, true)
 	close(stopNotice)
 	<-noticed
-	if cause := cmpOr(res.abort, res.drop); cause != nil {
+	if cause := cmp.Or(res.abort, res.drop); cause != nil {
 		_, _ = fmt.Fprintf(stderr, "run %s: WARN: its ledger could not be fully reported to the control plane (%s); run `agenthof point report %s` to send the rest\n", r.root, reportReason(cause), r.root)
 	}
-}
-
-// cmpOr returns the first non-nil error.
-func cmpOr(errs ...error) error {
-	for _, e := range errs {
-		if e != nil {
-			return e
-		}
-	}
-	return nil
 }

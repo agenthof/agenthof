@@ -818,7 +818,7 @@ func pointOnly(pointToken string) func(*http.Request) {
 
 // Ingest sends a point's reported ledger lines for runID, the first being the
 // 1-based fromIndex. The lines go out byte-for-byte, one per physical line,
-// never re-encoded. 404 is ErrNotFound, 422 a *ReportRefusedError (matching
+// never re-encoded. 401 is ErrUnauthorized, 404 is ErrNotFound, 422 a *ReportRefusedError (matching
 // ErrReportRefused), 503 a *RetryableError, anything else a *StatusError.
 func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines [][]byte, pointToken string) (Receipt, error) {
 	body := bytes.Join(lines, []byte("\n"))
@@ -845,6 +845,8 @@ func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines 
 			return Receipt{}, fmt.Errorf("server: malformed report answer: %w", err)
 		}
 		return out, nil
+	case http.StatusUnauthorized:
+		return Receipt{}, ErrUnauthorized
 	case http.StatusNotFound:
 		return Receipt{}, ErrNotFound
 	case http.StatusUnprocessableEntity:
@@ -862,7 +864,7 @@ func (c *Client) Ingest(ctx context.Context, runID string, fromIndex int, lines 
 
 // Cursor reads where the control plane stands on runID's reported ledger: how
 // many lines it holds and the chain head there (so a point can resume), and
-// whether it has closed the run. 404 is
+// whether it has closed the run. 401 is ErrUnauthorized, 404 is
 // ErrNotFound, 503/502/504 a *RetryableError, anything else a *StatusError.
 func (c *Client) Cursor(ctx context.Context, runID string, pointToken string) (CursorState, error) {
 	resp, err := c.send(ctx, http.MethodGet, "/v1/points/runs/"+url.PathEscape(runID)+"/cursor", nil, pointOnly(pointToken))
@@ -880,6 +882,8 @@ func (c *Client) Cursor(ctx context.Context, runID string, pointToken string) (C
 			return CursorState{}, fmt.Errorf("server: malformed cursor answer: %w", err)
 		}
 		return out, nil
+	case http.StatusUnauthorized:
+		return CursorState{}, ErrUnauthorized
 	case http.StatusNotFound:
 		return CursorState{}, ErrNotFound
 	case http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
