@@ -294,3 +294,93 @@ func TestSpawnControlPlanePreRunRefusalRecordsUnderTheAdmittedID(t *testing.T) {
 	}
 	onlyRefused(t, dir+"/runs", cpAdmittedRunID, oboRefusalReason)
 }
+
+// seqChildAdmit admits every child under a fresh id, in order, so a nested
+// tree can be told apart.
+func seqChildAdmit(t *testing.T, ids ...string) *fakeChildAdmit {
+	t.Helper()
+	f := newFakeChildAdmit(t)
+	f.Close()
+	var n int
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.hits++
+		w.Header().Set("Content-Type", "application/json")
+		if n >= len(ids) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(apiclient.AdmitResponse{Outcome: apiclient.AdmitOutcomeRefused, Reason: "x"})
+			return
+		}
+		id := ids[n]
+		n++
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(apiclient.AdmitResponse{Outcome: apiclient.AdmitOutcomeAdmitted, RunID: id, ConfigHash: "sha256:test"})
+	}))
+	t.Cleanup(f.Close)
+	return f
+}
+
+// capturedAdmits records the ids handed to a runDeps.onAdmit callback.
+type capturedAdmits struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (c *capturedAdmits) add(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ids = append(c.ids, id)
+}
+
+func (c *capturedAdmits) got() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ids...)
+}
+
+func nestedSpawnConfig() config.Config {
+	cfg := spawnTestConfig()
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name == "child" {
+			cfg.Agents[i].MaySpawn = []config.SpawnTarget{{Role: "worker", Workflow: "child-wf"}}
+		}
+	}
+	return cfg
+}
+
+func TestSpawnOnAdmitRegistersChildAtDepth(t *testing.T) {
+	const childID, grandID = "r-00112233445566c1", "r-00112233445566c2"
+	deps, _ := liveDeps(t, nestedSpawnConfig(), t.TempDir())
+	cp := seqChildAdmit(t, childID, grandID)
+	underControlPlane(deps, cp)
+	var cap capturedAdmits
+	deps.onAdmit = cap.add
+	res, err := deps.Spawn(context.Background(), "worker", "child-wf", "spawn:worker/child-wf:deep", parentBinding())
+	if err != nil || res.Status != "succeeded" || res.ChildRunID != childID {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if got := cap.got(); len(got) != 2 || got[0] != childID || got[1] != grandID {
+		t.Fatalf("onAdmit saw %v, want the child and the grandchild", got)
+	}
+	// A refused admission is never announced: the third admission is refused.
+	res, err = deps.Spawn(context.Background(), "worker", "child-wf", "x", parentBinding())
+	if err != nil || res.Status != "refused" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if got := cap.got(); len(got) != 2 {
+		t.Fatalf("a refused admission reached onAdmit: %v", got)
+	}
+}
+
+func TestSpawnOnAdmitNilSafe(t *testing.T) {
+	deps, _ := liveDeps(t, spawnTestConfig(), t.TempDir())
+	underControlPlane(deps, newFakeChildAdmit(t))
+	if deps.onAdmit != nil {
+		t.Fatal("onAdmit must default to nil")
+	}
+	res, err := deps.Spawn(context.Background(), "worker", "child-wf", "hello", parentBinding())
+	if err != nil || res.Status != "succeeded" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
