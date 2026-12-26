@@ -564,3 +564,162 @@ func TestDrainReportClosedMidRunNotClosed(t *testing.T) {
 		t.Fatalf("a non-terminal ledger must not be closed: closed %v empty posts %d", d.closed, d.emptyPosts)
 	}
 }
+
+// writeTreeLedger writes a chained one-record ledger whose first event names
+// parent (when non-empty), with n-1 further records.
+func writeTreeLedger(t *testing.T, dir, runID, parent string, n int) func(int) string {
+	t.Helper()
+	c, err := ledger.Create(filepath.Join(dir, runID+".jsonl"), ledger.Unlocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heads := []string{c.Prev()}
+	for i := 1; i <= n; i++ {
+		rec := map[string]any{"prev": c.Prev(), "kind": "step", "n": i}
+		if i == 1 && parent != "" {
+			rec["binding"] = map[string]any{"parent_run_id": parent}
+		}
+		line, _ := json.Marshal(rec)
+		if err := c.Append(line); err != nil {
+			t.Fatal(err)
+		}
+		heads = append(heads, c.Prev())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return func(k int) string { return heads[k] }
+}
+
+// treeDoor routes each run's cursor and report requests to its own stub.
+func treeDoor(t *testing.T, doors map[string]*doorStub) *httptest.Server {
+	t.Helper()
+	handlers := map[string]http.Handler{}
+	for id, d := range doors {
+		handlers[id] = d.handler()
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) >= 4 {
+			if h, ok := handlers[parts[3]]; ok {
+				h.ServeHTTP(w, r)
+				return
+			}
+		}
+		w.WriteHeader(404)
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func useFixedPointToken(t *testing.T) {
+	t.Helper()
+	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
+	restore := reportPointResolver
+	reportPointResolver = func() func(context.Context) (string, error) { return pointTok("pt") }
+	t.Cleanup(func() { reportPointResolver = restore })
+}
+
+func TestPointReportTreeReportsAllRuns(t *testing.T) {
+	fastBackoff(t)
+	useFixedPointToken(t)
+	dir := t.TempDir()
+	h1 := writeTreeLedger(t, dir, "r-a1", "", 3)
+	h2 := writeTreeLedger(t, dir, "r-b2", "r-a1", 2)
+	h3 := writeTreeLedger(t, dir, "r-c3", "r-b2", 4)
+	d1 := &doorStub{head: h1(0), headAt: h1}
+	d2 := &doorStub{head: h2(0), headAt: h2}
+	d3 := &doorStub{head: h3(0), headAt: h3}
+	ts := treeDoor(t, map[string]*doorStub{"r-a1": d1, "r-b2": d2, "r-c3": d3})
+	var out, errb bytes.Buffer
+	code := cmdPointReport([]string{"r-a1", "--control-plane", ts.URL, "--log-dir", dir}, &out, &errb)
+	if code != 0 || errb.Len() != 0 {
+		t.Fatalf("exit %d err %q", code, errb.String())
+	}
+	if d1.held != 3 || d2.held != 2 || d3.held != 4 {
+		t.Fatalf("held %d %d %d", d1.held, d2.held, d3.held)
+	}
+	for _, want := range []string{"reported 3 line(s) of run r-a1", "reported 2 line(s) of run r-b2", "reported 4 line(s) of run r-c3", "reported 9 line(s) across 3 run(s) of the tree under r-a1"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in %q", want, out.String())
+		}
+	}
+}
+
+func TestPointReportTreeOfOneByteIdentical(t *testing.T) {
+	fastBackoff(t)
+	useFixedPointToken(t)
+	dir := t.TempDir()
+	_, headAt := writeLocalLedger(t, dir, "r-aa", 4)
+	_, ts := newDoor(t, headAt, 1)
+	var out, errb bytes.Buffer
+	code := cmdPointReport([]string{"r-aa", "--control-plane", ts.URL, "--log-dir", dir}, &out, &errb)
+	if code != 0 || out.String() != "reported 3 line(s) of run r-aa to the control plane\n" || errb.Len() != 0 {
+		t.Fatalf("exit %d out %q err %q", code, out.String(), errb.String())
+	}
+
+	d2, ts2 := newDoor(t, headAt, 0)
+	d2.fail = []int{422}
+	out.Reset()
+	errb.Reset()
+	code = cmdPointReport([]string{"r-aa", "--control-plane", ts2.URL, "--log-dir", dir}, &out, &errb)
+	hint := "hint: re-run `agenthof point report r-aa` to resume from where the control plane stopped; a refusal or a mismatch will not clear by retrying\n"
+	if code != 1 || out.Len() != 0 || !strings.HasPrefix(errb.String(), "point report: ") ||
+		!strings.Contains(errb.String(), "bad line") || !strings.Contains(errb.String(), " (sent 0 line(s) before stopping)\n") ||
+		!strings.HasSuffix(errb.String(), hint) || strings.Count(errb.String(), "\n") != 2 {
+		t.Fatalf("exit %d out %q err %q", code, out.String(), errb.String())
+	}
+}
+
+func TestPointReportTreePartialFailureExit1(t *testing.T) {
+	fastBackoff(t)
+	useFixedPointToken(t)
+	dir := t.TempDir()
+	h1 := writeTreeLedger(t, dir, "r-a1", "", 3)
+	h2 := writeTreeLedger(t, dir, "r-b2", "r-a1", 2)
+	h3 := writeTreeLedger(t, dir, "r-c3", "r-a1", 4)
+	d1 := &doorStub{head: h1(0), headAt: h1}
+	d2 := &doorStub{head: h2(0), headAt: h2, fail: []int{422}}
+	d3 := &doorStub{head: h3(0), headAt: h3}
+	ts := treeDoor(t, map[string]*doorStub{"r-a1": d1, "r-b2": d2, "r-c3": d3})
+	var out, errb bytes.Buffer
+	code := cmdPointReport([]string{"r-a1", "--control-plane", ts.URL, "--log-dir", dir}, &out, &errb)
+	if code != 1 {
+		t.Fatalf("exit %d out %q err %q", code, out.String(), errb.String())
+	}
+	if d1.held != 3 || d3.held != 4 || d2.held != 0 {
+		t.Fatalf("held %d %d %d", d1.held, d2.held, d3.held)
+	}
+	if !strings.Contains(out.String(), "run r-a1") || !strings.Contains(out.String(), "run r-c3") || strings.Contains(out.String(), "run r-b2") {
+		t.Fatalf("out %q", out.String())
+	}
+	if !strings.Contains(errb.String(), "run r-b2") || !strings.Contains(errb.String(), "point report r-a1`") {
+		t.Fatalf("err %q", errb.String())
+	}
+}
+
+func TestDrainTreeAbortsOnUnreachableAndSkipsMissingLedger(t *testing.T) {
+	fastBackoff(t)
+	dir := t.TempDir()
+	h1 := writeTreeLedger(t, dir, "r-a1", "", 2)
+	h2 := writeTreeLedger(t, dir, "r-b2", "r-a1", 2)
+	writeTreeLedger(t, dir, "r-c3", "r-a1", 1)
+	if err := os.Remove(filepath.Join(dir, "r-b2.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	_ = h2
+	d1 := &doorStub{head: h1(0), headAt: h1}
+	ts := treeDoor(t, map[string]*doorStub{"r-a1": d1})
+	// r-b2 has no ledger (skipped); r-c3's door answers 404 -> definite, recorded.
+	perRun, err := drainTree(context.Background(), ts.URL, pointTok("pt"), "r-a1", dir)
+	var te *treeDrainError
+	if !errors.As(err, &te) || te.Aborted || len(te.Failures) != 1 || te.Failures[0].ID != "r-c3" || perRun["r-a1"] != 2 {
+		t.Fatalf("perRun %v err %v", perRun, err)
+	}
+	// An unreachable control plane aborts and the later ids are not attempted.
+	ts.Close()
+	perRun, err = drainTree(context.Background(), ts.URL, pointTok("pt"), "r-a1", dir)
+	if !errors.As(err, &te) || !te.Aborted || len(te.Failures) != 1 || len(perRun) != 0 {
+		t.Fatalf("perRun %v err %v", perRun, err)
+	}
+}

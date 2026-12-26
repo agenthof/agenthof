@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
@@ -367,14 +369,116 @@ func cmdPointReport(argv []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "point report: no local ledger for %s in %s\n", runID, *logDir)
 		return 1
 	}
-	sent, err := drainReport(context.Background(), base, reportPointResolver(), runID, ledgerPath)
-	if err != nil {
+	perRun, err := drainTree(context.Background(), base, reportPointResolver(), runID, *logDir)
+	var te *treeDrainError
+	if err != nil && !errors.As(err, &te) {
+		_, _ = fmt.Fprintf(stderr, "point report: %v\n", err)
+		return 1
+	}
+	if te == nil && len(perRun) == 1 {
+		// A tree of one: the single-run wording, unchanged.
+		_, _ = fmt.Fprintf(stdout, "reported %d line(s) of run %s to the control plane\n", perRun[runID], runID)
+		return 0
+	}
+	if te != nil && len(te.Failures) == 1 && len(perRun) == 0 && te.Failures[0].ID == runID {
+		f := te.Failures[0]
 		var sb bytes.Buffer
-		_, _ = fmt.Fprintf(&sb, "point report: %v (sent %d line(s) before stopping)\n", err, sent)
+		_, _ = fmt.Fprintf(&sb, "point report: %v (sent %d line(s) before stopping)\n", f.Err, f.Sent)
 		_, _ = fmt.Fprintf(&sb, "hint: re-run `agenthof point report %s` to resume from where the control plane stopped; a refusal or a mismatch will not clear by retrying\n", runID)
 		_, _ = stderr.Write(sb.Bytes())
 		return 1
 	}
-	_, _ = fmt.Fprintf(stdout, "reported %d line(s) of run %s to the control plane\n", sent, runID)
-	return 0
+	ids := make([]string, 0, len(perRun))
+	total := 0
+	for id, n := range perRun {
+		ids = append(ids, id)
+		total += n
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if ids[i] == runID || ids[j] == runID {
+			return ids[i] == runID
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids {
+		_, _ = fmt.Fprintf(stdout, "reported %d line(s) of run %s to the control plane\n", perRun[id], id)
+	}
+	_, _ = fmt.Fprintf(stdout, "reported %d line(s) across %d run(s) of the tree under %s\n", total, len(perRun), runID)
+	if te == nil {
+		return 0
+	}
+	var sb bytes.Buffer
+	for _, f := range te.Failures {
+		_, _ = fmt.Fprintf(&sb, "point report: run %s: %v (sent %d line(s) before stopping)\n", f.ID, f.Err, f.Sent)
+	}
+	if te.Aborted {
+		_, _ = fmt.Fprintf(&sb, "point report: stopped early; the runs after the failure were not attempted\n")
+	}
+	_, _ = fmt.Fprintf(&sb, "hint: re-run `agenthof point report %s` to resume from where the control plane stopped; a refusal or a mismatch will not clear by retrying\n", runID)
+	_, _ = stderr.Write(sb.Bytes())
+	return 1
+}
+
+// treeFailure is one run of a tree whose drain stopped on an error.
+type treeFailure struct {
+	ID   string
+	Sent int
+	Err  error
+}
+
+// treeDrainError is drainTree's error for a tree some of whose runs did not
+// drain. Aborted is set when the drain stopped at an unreachable control
+// plane (or a failed credential) and the remaining runs were not attempted.
+type treeDrainError struct {
+	Failures []treeFailure
+	Aborted  bool
+}
+
+func (e *treeDrainError) Error() string {
+	return fmt.Sprintf("%d run(s) of the tree did not drain", len(e.Failures))
+}
+
+// drainTree reports every run under rootID (the root first, then its
+// descendants, as treeRunIDs resolves them) from logDir to the control plane,
+// and returns the lines accepted per reported run id. A run named by the tree
+// whose ledger is not on disk is skipped. An unreachable control plane or a
+// failed credential aborts the whole drain (re-running recovers, resuming from
+// the control plane's cursor); a definite answer for one run is recorded and
+// the next run is drained. Either is returned as a *treeDrainError.
+func drainTree(ctx context.Context, base string, point func(context.Context) (string, error), rootID, logDir string) (map[string]int, error) {
+	ids, err := treeRunIDs(logDir, rootID)
+	if err != nil {
+		return nil, err
+	}
+	credErr := false
+	wrapped := func(c context.Context) (string, error) {
+		tok, err := point(c)
+		if err != nil {
+			credErr = true
+		}
+		return tok, err
+	}
+	perRun := map[string]int{}
+	var te treeDrainError
+	for _, id := range ids {
+		path := filepath.Join(logDir, id+".jsonl")
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		credErr = false
+		n, err := drainReport(ctx, base, wrapped, id, path)
+		if err == nil {
+			perRun[id] = n
+			continue
+		}
+		te.Failures = append(te.Failures, treeFailure{ID: id, Sent: n, Err: err})
+		if credErr || retryableReport(ctx, err) || ctx.Err() != nil {
+			te.Aborted = true
+			break
+		}
+	}
+	if len(te.Failures) > 0 {
+		return perRun, &te
+	}
+	return perRun, nil
 }

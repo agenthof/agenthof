@@ -63,3 +63,27 @@ func TestTreeRunIDsCycleSafe(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestTreeRunIDsNonLocalRootIsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	writeParentLedger(t, dir, "r-a1", "")
+	got, err := treeRunIDs(dir, "../x")
+	if err != nil || got != nil {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestTreeRunIDsRootWithoutLedgerIsAlone(t *testing.T) {
+	dir := t.TempDir()
+	writeParentLedger(t, dir, "r-b2", "")
+	got, err := treeRunIDs(dir, "r-a1")
+	if err != nil || !reflect.DeepEqual(got, []string{"r-a1"}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestTreeRunIDsMissingLogDirErrors(t *testing.T) {
+	if _, err := treeRunIDs(filepath.Join(t.TempDir(), "nope"), "r-a1"); err == nil {
+		t.Fatal("want an error for a missing log directory")
+	}
+}
