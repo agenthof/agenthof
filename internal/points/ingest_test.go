@@ -960,3 +960,68 @@ func TestAnchorableRequiresWitnessClosedHeadMatch(t *testing.T) {
 		t.Fatal("anchorable with a torn reported ledger")
 	}
 }
+
+// ingAdmitAs witnesses an admission under b (rather than the default root
+// binding) and returns it.
+func ingAdmitAs(t *testing.T, root string, b engine.Binding, isAsk bool) engine.Binding {
+	t.Helper()
+	w, err := OpenWitness(root, vPoint, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendAdmitted(vCfg, "standard", vCfg, ingNow.Add(time.Hour), time.Time{}, isAsk); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	return b
+}
+
+func TestIngestAcceptsChildAdmittedBinding(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	b.ParentRunID, b.Depth = "run-parent", 1
+	ingAdmitAs(t, root, b, false)
+	lines, head := chainLines(t, b, "", started(), finished())
+	r := ingest(t, root, false, 1, lines, ingNow)
+	if r.Refused || r.Accepted != 2 || !r.Closed || r.Receipt.ThroughIndex != 2 || r.Receipt.HeadAfter != head {
+		t.Fatalf("%+v", r)
+	}
+	if n := countKind(witnessKinds(t, root), KindReportReceived); n != 1 {
+		t.Fatalf("receipts = %d", n)
+	}
+	if w := verify(t, root).Witnessed; !w.Closed || w.FinalHead != head {
+		t.Fatalf("%+v", w)
+	}
+	assertVerifies(t, root)
+}
+
+func TestIngestAcceptsAskOrchestratorBinding(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	b.Role, b.Workflow = "orchestrator", "ask"
+	ingAdmitAs(t, root, b, true)
+	lines, head := chainLines(t, b, "", started(), finished())
+	r := ingest(t, root, false, 1, lines, ingNow)
+	if r.Refused || r.Accepted != 2 || !r.Closed || r.Receipt.HeadAfter != head {
+		t.Fatalf("%+v", r)
+	}
+	if w := verify(t, root).Witnessed; !w.Closed || w.FinalHead != head {
+		t.Fatalf("%+v", w)
+	}
+	assertVerifies(t, root)
+}
+
+func TestIngestAcceptsLoneRunRefusedChild(t *testing.T) {
+	root := t.TempDir()
+	b := testBinding()
+	b.ParentRunID, b.Depth = "run-parent", 1
+	ingAdmitAs(t, root, b, false)
+	lines, head := chainLines(t, b, "", engine.Event{Type: "run_refused"})
+	r := ingest(t, root, false, 1, lines, ingNow)
+	if r.Refused || r.Accepted != 1 || !r.Closed {
+		t.Fatalf("%+v", r)
+	}
+	if w := verify(t, root).Witnessed; !w.Closed || w.FinalIndex != 1 || w.FinalHead != head {
+		t.Fatalf("%+v", w)
+	}
+}
