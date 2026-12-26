@@ -122,12 +122,17 @@ func (s *Server) reportPointRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := points.Ingest(filepath.Dir(s.cfg.ControlLog), name, revoked, id, from, lines, time.Now().UTC())
+	if res.TornCutBytes > 0 {
+		// The only record of bytes removed from a reported ledger.
+		s.logger.Warn("truncated a torn tail from a reported ledger", "run", id, "point_subject", wl.Subject,
+			"bytes", res.TornCutBytes, "sha256", res.TornCutSHA256)
+	}
 	switch {
 	case errors.Is(err, ledger.ErrLockHeld):
 		pointBusy(w)
 		return
 	case err != nil:
-		// Permanent until repaired (a torn tail, a held ledger shorter than its
+		// Permanent until repaired (a torn tail the heal does not cover, a held ledger shorter than its
 		// receipt, an unwritable store): not a retryable answer, and path-free.
 		s.logger.Error("report ingest failed", "run", id, "point_subject", wl.Subject, "point_issuer", wl.Issuer, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)

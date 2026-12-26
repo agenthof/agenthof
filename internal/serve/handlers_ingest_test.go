@@ -282,7 +282,7 @@ func TestReportDamagedLedgerIsNotRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString(`{"torn":`)
+	_, _ = f.WriteString("{\"torn\":\n") // complete but unparseable: not a crash fragment
 	_ = f.Close()
 	resp, body := p.report(t, pointRunID, "3", joinLines(lines[:1]))
 	if resp.StatusCode != http.StatusInternalServerError {
@@ -403,5 +403,31 @@ func TestReportCapsAreSharedWithServer(t *testing.T) {
 	resp, _ = p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), apiclient.MaxReportLinesPerRequest+1))
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("MaxReportLinesPerRequest+1 lines: status %d", resp.StatusCode)
+	}
+}
+
+func TestReportHealsATornTailAndLogsTheCut(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	lines, head := reportLines(t, pointRunID, startedStep()...)
+	if resp, body := p.report(t, pointRunID, "1", joinLines(lines)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	f, err := os.OpenFile(points.ReportedPath(p.root, "p1", pointRunID), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"prev":"` + head[:8])
+	_ = f.Close()
+	resp, body := p.report(t, pointRunID, "3", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	logs := p.ts.logs.String()
+	for _, want := range []string{"truncated a torn tail", "run=" + pointRunID, "point_subject=pt-1", "bytes=", "sha256="} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("log lacks %q:\n%s", want, logs)
+		}
 	}
 }

@@ -743,3 +743,91 @@ func TestIngestHeldShorterThanReceiptStillFailsClosed(t *testing.T) {
 		t.Fatalf("file changed: %q", got)
 	}
 }
+
+func kindSet(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	m := map[string]bool{}
+	for _, e := range witnessKinds(t, root) {
+		m[e.Kind] = true
+	}
+	return m
+}
+
+func TestIngestHealKeepsAWholeUnreceiptedLineAndReportsTheCut(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, head := chainLines(t, b, "", started(), stepped())
+	ingest(t, root, false, 1, lines, ingNow)
+	// A whole line a crash left before its receipt, then a half-written one.
+	more, _ := chainLines(t, b, head, engine.Event{Type: "step_started", Step: "t"})
+	appendHeld(t, root, more)
+	frag := []byte(`{"prev":"abc`)
+	appendTorn(t, root, frag)
+	kinds := kindSet(t, root)
+	r := ingest(t, root, false, 4, nil, ingNow)
+	if r.Refused || r.Receipt.ThroughIndex != 3 {
+		t.Fatalf("whole line not receipted: %+v", r)
+	}
+	sum := sha256.Sum256(frag)
+	if r.TornCutBytes != int64(len(frag)) || r.TornCutSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("cut report = %d %s", r.TornCutBytes, r.TornCutSHA256)
+	}
+	want := append(append([]byte{}, bytes.Join(append(append([][]byte{}, lines...), more...), []byte("\n"))...), '\n')
+	if got, _ := os.ReadFile(ReportedPath(root, vPoint, vRun)); !bytes.Equal(got, want) {
+		t.Fatalf("held bytes = %q", got)
+	}
+	for k := range kindSet(t, root) {
+		if !kinds[k] {
+			t.Fatalf("heal introduced witness kind %q", k)
+		}
+	}
+}
+
+func TestIngestLeavesACompleteBadFinalLineAlone(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started(), stepped())
+	ingest(t, root, false, 1, lines, ingNow)
+	appendTorn(t, root, []byte("{oops\n"))
+	path := ReportedPath(root, vPoint, vRun)
+	before, _ := os.ReadFile(path)
+	r, err := Ingest(root, vPoint, false, vRun, 3, nil, ingNow)
+	if err == nil || r.TornCutBytes != 0 {
+		t.Fatalf("complete bad line was healed: %+v %v", r, err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, before) {
+		t.Fatalf("file changed: %q", got)
+	}
+}
+
+func TestIngestLeavesAMidChainBreakAlone(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, _ := chainLines(t, b, "", started(), stepped())
+	ingest(t, root, false, 1, lines, ingNow)
+	held := append(append([]byte{}, lines[0]...), []byte("\n{oops\n")...)
+	held = append(append(held, lines[1]...), []byte("\n{\"prev\":\"x")...)
+	path := ReportedPath(root, vPoint, vRun)
+	if err := os.WriteFile(path, held, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ingest(root, vPoint, false, vRun, 3, nil, ingNow); err == nil {
+		t.Fatal("mid-chain break accepted")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, held) {
+		t.Fatalf("file changed: %q", got)
+	}
+}
+
+func TestIngestHealsATornTailWithNUL(t *testing.T) {
+	root := t.TempDir()
+	b := ingAdmit(t, root)
+	lines, head := chainLines(t, b, "", started(), stepped())
+	ingest(t, root, false, 1, lines, ingNow)
+	appendTorn(t, root, []byte("\x00\x00\n"))
+	more, _ := chainLines(t, b, head, engine.Event{Type: "step_started", Step: "t"})
+	if r := ingest(t, root, false, 3, more, ingNow); r.Refused || r.TornCutBytes != 3 {
+		t.Fatalf("%+v", r)
+	}
+	assertVerifies(t, root)
+}
