@@ -47,7 +47,6 @@ type fakeControlPlane struct {
 	resp      apiclient.AdmitResponse
 	// held is the ledger the report door holds for the run, byte for byte;
 	// reportCode, when set, answers every cursor and report request.
-	held       string
 	dir        string
 	reportCode int
 	reportHits int
@@ -102,10 +101,8 @@ func (f *fakeControlPlane) serveReport(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(f.reportCode)
 		return
 	}
-	if f.held == "" {
-		f.held = filepath.Join(f.dir, "held.jsonl")
-	}
-	recs, head, _ := ledger.ReadVerify(f.held, ledger.Unlocked)
+	held := f.heldPath(r.URL.Path)
+	recs, head, _ := ledger.ReadVerify(held, ledger.Unlocked)
 	if strings.HasSuffix(r.URL.Path, "/cursor") {
 		_ = json.NewEncoder(w).Encode(map[string]any{"index": len(recs), "head": head.Hash})
 		return
@@ -115,22 +112,36 @@ func (f *fakeControlPlane) serveReport(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	fh, err := os.OpenFile(f.held, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	fh, err := os.OpenFile(held, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	_, _ = fh.Write(body)
 	_ = fh.Close()
-	recs, head, _ = ledger.ReadVerify(f.held, ledger.Unlocked)
+	recs, head, _ = ledger.ReadVerify(held, ledger.Unlocked)
 	_ = json.NewEncoder(w).Encode(map[string]any{"through_index": len(recs), "head_after": head.Hash})
 }
 
-// heldLines returns the ledger lines the report door holds.
-func (f *fakeControlPlane) heldLines() []string {
+// heldPath is where the door keeps the ledger of the run a report or cursor
+// path names (/v1/points/runs/{id}/...).
+func (f *fakeControlPlane) heldPath(urlPath string) string {
+	id := strings.Split(strings.TrimPrefix(urlPath, "/v1/points/runs/"), "/")[0]
+	return filepath.Join(f.dir, id+".jsonl")
+}
+
+// heldLines returns the ledger lines the report door holds for the root run.
+func (f *fakeControlPlane) heldLines() []string { return f.heldLinesFor(cpAdmittedRunID) }
+
+// heldLinesFor returns the ledger lines the report door holds for one run, or
+// nil when it holds none.
+func (f *fakeControlPlane) heldLinesFor(id string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	b, _ := os.ReadFile(f.held)
+	b, err := os.ReadFile(filepath.Join(f.dir, id+".jsonl"))
+	if err != nil {
+		return nil
+	}
 	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 }
 

@@ -100,3 +100,17 @@ func TestRunControlPlaneLocallyRefusedSpawnNeverCallsTheControlPlane(t *testing.
 		t.Fatalf("root admissions = %d, want 1", cp.count())
 	}
 }
+
+// A spawning root run under a control plane reports its children live: the
+// refused child's ledger reaches the door as well as the root's.
+func TestRunControlPlaneReportsTree(t *testing.T) {
+	fastReporting(t)
+	cp := newFakeControlPlane(t)
+	logs, _ := cpLeadRun(t, cp, "spawn:worker/child-wf:x", true)
+	for _, id := range []string{cpAdmittedRunID, cpChildRunID} {
+		local := localLines(t, logs, id)
+		if held := cp.heldLinesFor(id); strings.Join(held, "\n") != strings.Join(local, "\n") {
+			t.Fatalf("run %s: the door holds %d line(s), the local ledger %d", id, len(held), len(local))
+		}
+	}
+}

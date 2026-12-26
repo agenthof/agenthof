@@ -1155,7 +1155,10 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 			return 1
 		}
 		opts.RunID = adm.RunID
-		reporter = startRunReporter(cpBase, deps.point, adm.RunID, *logDir)
+		reporter = newTreeReporter(cpBase, deps.point, adm.RunID, *logDir)
+		reporter.start()
+		// Registered before the engine starts, so no admitted child is missed.
+		deps.onAdmit = reporter.add
 	}
 	res, err := engine.Run(context.Background(), reg, role, workflow, *input, inv, deps.executor(), opts)
 	if reporter != nil {

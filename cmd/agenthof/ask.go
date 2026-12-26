@@ -346,6 +346,7 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 	bind := engine.Binding{Invoker: inv, Role: orchestratorRole, Workflow: askWorkflow, RunID: runID}
 	// The control plane admits only now: every early exit above has left no
 	// witness behind, and the ledger opens straight after the admission.
+	var reporter *runReporter
 	if cpBase != "" {
 		deps.controlPlane, deps.point = cpBase, pointBearer(boundedHTTPClient())
 		adm, err := admitRootViaControlPlane(context.Background(), cpBase, r.subjectToken, deps.point,
@@ -359,11 +360,18 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 			return 1
 		}
 		runID = adm.RunID
+		reporter = newTreeReporter(cpBase, deps.point, runID, *logDir)
+		reporter.start()
+		// Registered before the orchestrator starts, so no admitted pick is missed.
+		deps.onAdmit = reporter.add
 	}
 	bind.RunID = runID
 	log, err := engine.OpenLog(*logDir, runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ask: %v\n", err)
+		if reporter != nil {
+			reporter.finish(stderr)
+		}
 		return 1
 	}
 	defer func() { _ = log.Close() }()
@@ -386,6 +394,11 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 		outTerminal: isCharDevice(out),
 		logger:      logger, served: &served,
 	})
+	if reporter != nil {
+		// Reporting ends before the receipt, so its warning and the receipt do
+		// not interleave; a reporting failure never alters the result.
+		reporter.finish(stderr)
+	}
 	// The receipt follows the answer or the failure message, after the run's
 	// own terminal event is on its ledger, so the verdicts it reports cover the
 	// whole run. The answer was control-char-stripped on a terminal so it
