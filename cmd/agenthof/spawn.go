@@ -106,6 +106,10 @@ type runDeps struct {
 	// plane; empty/nil means the run is purely local.
 	controlPlane string
 	point        func(context.Context) (string, error)
+	// onAdmit, when set, is called with the id of every child the control
+	// plane admits, at any depth of the tree, once the id is known to it. nil
+	// (a run with no one to tell, and serve) means no call.
+	onAdmit func(childRunID string)
 }
 
 func newRunDeps(cfg config.Config, reg *registry.Registry, b broker.Broker, logger *slog.Logger, logDir, artifactDir, configHash, subjectToken string, sup refspawn.Provisioner) *runDeps {
@@ -272,6 +276,9 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 			return rungateway.SpawnResult{Status: "refused", Reason: refusal}, nil
 		}
 		admitted = id
+		if d.onAdmit != nil {
+			d.onAdmit(id)
+		}
 	}
 	if reason, refused := preRunRefusal(d.cfg, d.reg, childWorkflow, parent.Invoker); refused {
 		// Through options, not Refuse: a child refused here is still a run

@@ -3,6 +3,7 @@
 One run, from `agenthof run --control-plane` on an execution point, through
 the control plane admitting it, the run executing locally, its ledger
 streaming back with receipts, and the two-class record you read afterwards.
+A run that spawns children, and `ask`, do this for every run in the tree.
 This is the journey of a run whose *record* lives in two places. For the run
 itself, see [`lifecycle.md`](lifecycle.md). For the control plane that admits
 and adopts configuration, see [`control-plane-lifecycle.md`](control-plane-lifecycle.md).
@@ -149,6 +150,54 @@ signature, every whole line before it still reproduces the last receipted head,
 and the fragment was never receipted. The cut is logged by the control plane,
 not hidden. Anything else stays untouched and is left for an operator.
 
+## A run tree reports
+
+A run that spawns children, and an `ask` (an orchestrator, its classification
+step and the agents it picks), is a *tree* of runs, each with its own local
+ledger. With `--control-plane`, every run in the tree is admitted by the control
+plane first-hand and every run's ledger is reported back. Each run id is its own
+journey through sections 1 to 4: its own witness ledger, its own reported
+ledger, its own cursor and receipts, and its own `run_closed`.
+
+```
+   execution point                                  control plane (serve)
+   ───────────────                                  ─────────────────────
+   root run   ── admit ─────────────────────────►   witness(root): run_admitted
+     │
+     │ spawns a child
+     ▼
+   child run  ── admit child (parent's witness) ►   witness(child): run_admitted
+     │
+   both ledgers are drained, each under its own id:
+   root  ── report ─────────────────────────────►   reported(root),  receipts, run_closed
+   child ── report ─────────────────────────────►   reported(child), receipts, run_closed
+```
+
+- **Live.** The reporter starts with the root. Each time the control plane
+  admits a child, that child's run id joins the set being reported, so a child
+  streams while it runs, not only afterwards. A run whose ledger does not exist
+  yet is simply tried again on the next pass.
+- **Independent runs.** A definite answer about one run (a refusal, a closed
+  run) does not stop its siblings from reporting. An unreachable control plane or
+  a failed point credential cuts the pass short and every run is retried on the
+  next one. The last pass at the end of the tree is bounded as for a single run,
+  and if it could not finish, the one warning names the recovery command.
+- **Recovery.** `agenthof point report <root-run-id>` finds the tree from the
+  local ledgers (each child's ledger names its parent) and drains the root and
+  then every descendant, resuming each from the control plane's own cursor. It is
+  safe to run again. It reads only host-minted run ids from the ledgers, so a
+  malformed id in a ledger is skipped rather than turned into a path.
+- **Evidence classes per run.** Each run id has its own **witnessed** record
+  (the control plane's account of admitting it and receiving its lines) and its
+  own **reported** record (the point's ledger as sent). The classes are never
+  merged, across the tree or within a run.
+- **Known limit.** A child the control plane admitted but that never created a
+  ledger on the point, for example because the point crashed between admission
+  and creating it, has nothing to report. It is not reported and its witness
+  ledger stays open with no `run_closed`. That reads as an admitted run that was
+  never reported: incomplete, and not told apart from a crash. This is a
+  current limitation, not a guarantee.
+
 ## Reading it back
 
 ```
@@ -237,8 +286,9 @@ Shipped:
 
 - A `run --control-plane` is admitted centrally, executes locally, and streams
   its own ledger back with receipts, closing on its terminal line. For a run
-  that spawns, that is the root run's ledger; its children are reserved (below).
-- `point report <run-id>` recovers a run whose live reporting did not finish.
+  that spawns, and for `ask --control-plane`, every run in the tree is
+  reported, children live as the control plane admits them.
+- `point report <root-run-id>` recovers the whole tree, not only the root.
 - A reporting outage is non-fatal; the local ledger is the forward buffer.
 - A crash-torn reported tail is healed on the next report, once the run has at
   least one receipt.
@@ -250,9 +300,6 @@ Shipped:
 
 Reserved, not yet a guarantee:
 
-- **Spawned children.** The root run's ledger of a spawning run is reported
-  today. A child run is still admitted by the control plane first-hand, but its
-  own ledger is not streamed back yet: the children of a run stay
-  *reported-silent* for now. `ask --control-plane` likewise admits but
-  does not yet report. Reporting a whole run tree is a later step.
+- **Admitted children that never wrote a ledger.** Such a child is not
+  reported and its witness ledger stays open (see "A run tree reports").
 - A crash-torn tail on the *witness* ledger is not healed by this path.

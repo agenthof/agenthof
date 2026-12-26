@@ -629,7 +629,7 @@ func TestControlPlaneReportsAuthenticateWithThePointsToken(t *testing.T) {
 	}
 }
 
-func TestControlPlaneRootReportedAndSpawnedChildLeftUnreported(t *testing.T) {
+func TestControlPlaneRootAndSpawnedChildBothReported(t *testing.T) {
 	fastReporting(t)
 	cfg, _ := writeSpawnSample(t)
 	s := newCPStack(t, cfg)
@@ -657,10 +657,10 @@ func TestControlPlaneRootReportedAndSpawnedChildLeftUnreported(t *testing.T) {
 	if count(id) == 0 {
 		t.Fatal("the root's witness records no report")
 	}
-	if n := count(childID); n != 0 {
-		t.Fatalf("the child's witness records %d report(s); only the root reports", n)
+	if count(childID) == 0 {
+		t.Fatalf("the child's witness records no report")
 	}
-	if _, err := os.Stat(points.ReportedPath(s.root(), cpPointName, childID)); err == nil {
-		t.Fatal("the child's ledger must not be held")
+	if held, local := s.reportedBytes(t, childID), string(mustRead(t, filepath.Join(logs, childID+".jsonl"))); held != local {
+		t.Fatalf("child held %d bytes, local ledger %d", len(held), len(local))
 	}
 }

@@ -217,3 +217,24 @@ func TestAskControlPlaneEmptyMenuMakesNoAdmission(t *testing.T) {
 		t.Fatalf("control plane admitted %d times before an exit that opens no ledger", cp.count())
 	}
 }
+
+// An ask under a control plane reports the orchestrator's ledger and every
+// pick's, and the reporting finishes before the receipt is printed.
+func TestAskControlPlaneReportsOrchestratorAndPick(t *testing.T) {
+	t.Chdir(t.TempDir())
+	fastReporting(t)
+	tok := cpEnv(t)
+	h := askAdoptedRoot(t)
+	cp := newFakeControlPlane(t)
+	logs := t.TempDir()
+	code, _, stderr := cpAsk(t, h.Ctl, logs, tok, "--control-plane", cp.URL, "--approve", "dev/generic-chat")
+	if code != 1 {
+		t.Fatalf("ask exit %d\n%s", code, stderr)
+	}
+	for _, id := range []string{cpAdmittedRunID, cpChildRunID} {
+		local := localLines(t, logs, id)
+		if held := cp.heldLinesFor(id); strings.Join(held, "\n") != strings.Join(local, "\n") {
+			t.Fatalf("run %s: the door holds %d line(s), the local ledger %d", id, len(held), len(local))
+		}
+	}
+}
