@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,10 +14,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
@@ -37,6 +42,43 @@ type cpStack struct {
 	invoker  string // a verifiable invoker token
 	issuer   string
 	failKids *atomic.Bool
+	// downReports makes the report and cursor doors answer 503, as an outage
+	// would; admission and reads are unaffected.
+	downReports *atomic.Bool
+	seen        *seenAuth
+}
+
+// seenAuth records the credential headers of every report-door request: the
+// ordinary Authorization header and the point's own header.
+type seenAuth struct {
+	mu    sync.Mutex
+	list  []string
+	plain []string
+}
+
+func (a *seenAuth) add(plain, point string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.list = append(a.list, point)
+	a.plain = append(a.plain, plain)
+}
+
+func (a *seenAuth) withInvokerHeader() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, p := range a.plain {
+		if p != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *seenAuth) all() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.list...)
 }
 
 const cpPointName = "p-org"
@@ -64,6 +106,8 @@ func newCPStack(t *testing.T, cfgRoot string) *cpStack {
 	cached := identity.NewCachedOIDC(context.Background(), identity.OIDC{IssuerURL: iss.URL, ClientID: audInvoker, HTTP: iss.Client()})
 	var skew atomic.Int64
 	failKids := &atomic.Bool{}
+	downReports := &atomic.Bool{}
+	seen := &seenAuth{}
 	admit := &admitHost{host: host, now: func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }}
 	srv, err := serve.New(serve.Config{
 		Auth: cached, Host: host, Config: &configHost{controlLog: h.CPCtl, logger: logger}, LogDir: cpLogs, ControlLog: h.CPCtl,
@@ -79,6 +123,13 @@ func newCPStack(t *testing.T, cfgRoot string) *cpStack {
 		// just before a child admission, so the real door refuses it.
 		if failKids.Load() && r.URL.Path == "/v1/admit/child" {
 			skew.Store(int64(childWindow + time.Minute))
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/points/runs/") && (strings.HasSuffix(r.URL.Path, "/report") || strings.HasSuffix(r.URL.Path, "/cursor")) {
+			seen.add(r.Header.Get("Authorization"), r.Header.Get("X-Agenthof-Point-Authorization"))
+			if downReports.Load() {
+				http.Error(w, "down", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		inner.ServeHTTP(w, r)
 	}))
@@ -101,7 +152,7 @@ func newCPStack(t *testing.T, cfgRoot string) *cpStack {
 		"iss": iss.URL, "aud": audInvoker, "sub": subInvoker, "groups": []string{"eng"},
 		"iat": time.Now().Add(-time.Minute).Unix(), "exp": time.Now().Add(time.Hour).Unix(),
 	})
-	return &cpStack{url: ts.URL, cpCtl: h.CPCtl, ptCtl: h.Ctl, hash: h.Hash, invoker: tok, issuer: iss.URL, failKids: failKids}
+	return &cpStack{url: ts.URL, cpCtl: h.CPCtl, ptCtl: h.Ctl, hash: h.Hash, invoker: tok, issuer: iss.URL, failKids: failKids, downReports: downReports, seen: seen}
 }
 
 var runFinishedRE = regexp.MustCompile(`run (r-[0-9a-f]{16}) finished: succeeded`)
@@ -313,4 +364,253 @@ func mustGlob(t *testing.T, pattern string) []string {
 		t.Fatal(err)
 	}
 	return m
+}
+
+// The point's report path needs a machine token minted by client credentials,
+// which the testscript harness cannot do, so the report stack is exercised
+// here, in process, against the real doors.
+
+// runSpawning runs the spawning sample through the control plane and returns
+// the root run id and the point host's log directory.
+func (s *cpStack) runSpawning(t *testing.T) (string, string) {
+	t.Helper()
+	logs := t.TempDir()
+	code, out := s.run(t, logs, "spawn:worker/child-wf:x")
+	m := runFinishedRE.FindStringSubmatch(out)
+	if code != 0 || m == nil {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	return m[1], logs
+}
+
+func (s *cpStack) readRun(t *testing.T, id string) apiclient.PointRunView {
+	t.Helper()
+	v, err := apiclient.New(s.url, s.invoker, nil).ReadPointRun(context.Background(), id)
+	if err != nil {
+		t.Fatalf("read back %s: %v", id, err)
+	}
+	return v
+}
+
+func (s *cpStack) audit(t *testing.T, id string) (int, string) {
+	t.Helper()
+	var out bytes.Buffer
+	code := cmdAudit([]string{id, "--server", s.url, "--token", s.invoker}, &out)
+	return code, out.String()
+}
+
+func (s *cpStack) pointReport(t *testing.T, id, logs string) (int, string, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := cmdPointReport([]string{id, "--control-plane", s.url, "--log-dir", logs}, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func (s *cpStack) reportedBytes(t *testing.T, id string) string {
+	t.Helper()
+	return string(mustRead(t, points.ReportedPath(s.root(), cpPointName, id)))
+}
+
+func TestControlPlaneReportedRunReadsBackCompleteThroughTheGatedPath(t *testing.T) {
+	fastReporting(t)
+	cfg, _ := writeSpawnSample(t)
+	s := newCPStack(t, cfg)
+	id, logs := s.runSpawning(t)
+
+	// The door holds exactly the bytes of the local ledger.
+	local := string(mustRead(t, filepath.Join(logs, id+".jsonl")))
+	if held := s.reportedBytes(t, id); held != local {
+		t.Fatalf("held %d bytes, local ledger %d", len(held), len(local))
+	}
+	v := s.readRun(t, id)
+	if v.Reported.Status != apiclient.PointReportedPresent || v.Reported.Verdict != apiclient.CompletenessComplete || v.Reported.Integrity != points.IntegrityIntact {
+		t.Fatalf("reported class %+v", v.Reported)
+	}
+	if !v.Witnessed.Closed || v.Witnessed.Verdict != apiclient.CompletenessComplete || v.Witnessed.TerminalStatus != "succeeded" {
+		t.Fatalf("witnessed class %+v", v.Witnessed)
+	}
+	if code, out := s.audit(t, id); code != 0 {
+		t.Fatalf("audit exit %d\n%s", code, out)
+	}
+}
+
+func TestControlPlaneUnreportedRunReadsUnterminatedUntilRecovered(t *testing.T) {
+	fastReporting(t)
+	reportFinalTimeout = 300 * time.Millisecond
+	cfg, _ := writeSpawnSample(t)
+	s := newCPStack(t, cfg)
+	s.downReports.Store(true)
+	id, logs := s.runSpawning(t)
+
+	// The run survived the outage; the door holds nothing of it yet.
+	if _, err := os.Stat(points.ReportedPath(s.root(), cpPointName, id)); err == nil {
+		t.Fatal("nothing can have been reported during the outage")
+	}
+	if v := s.readRun(t, id); v.Reported.Status != apiclient.PointReportedNotYet || v.Witnessed.Closed {
+		t.Fatalf("before recovery: reported %+v closed %v", v.Reported, v.Witnessed.Closed)
+	}
+	if code, out := s.audit(t, id); code != exitUnterminated {
+		t.Fatalf("audit before recovery: exit %d, want %d\n%s", code, exitUnterminated, out)
+	}
+
+	// The local ledger is the buffer: once the door is back, the native command
+	// carries what the exited process could not.
+	s.downReports.Store(false)
+	code, out, errb := s.pointReport(t, id, logs)
+	if code != 0 || !strings.Contains(out, "reported ") {
+		t.Fatalf("point report exit %d\n%s%s", code, out, errb)
+	}
+	local := string(mustRead(t, filepath.Join(logs, id+".jsonl")))
+	if held := s.reportedBytes(t, id); held != local {
+		t.Fatalf("after recovery held %d bytes, local ledger %d", len(held), len(local))
+	}
+	if v := s.readRun(t, id); v.Reported.Status != apiclient.PointReportedPresent || v.Reported.Verdict != apiclient.CompletenessComplete || !v.Witnessed.Closed {
+		t.Fatalf("after recovery: reported %+v witnessed %+v", v.Reported, v.Witnessed)
+	}
+	if code, out := s.audit(t, id); code != 0 {
+		t.Fatalf("audit after recovery: exit %d\n%s", code, out)
+	}
+	// A second pass has nothing left to send and changes nothing.
+	if code, _, errb := s.pointReport(t, id, logs); code != 0 {
+		t.Fatalf("second point report exit %d\n%s", code, errb)
+	}
+	if held := s.reportedBytes(t, id); held != local {
+		t.Fatal("a second pass altered the held ledger")
+	}
+}
+
+func TestControlPlaneCrashTornReportedTailHealsOnTheNextReport(t *testing.T) {
+	fastReporting(t)
+	reportFinalTimeout = 300 * time.Millisecond
+	cfg, _ := writeSpawnSample(t)
+	s := newCPStack(t, cfg)
+	s.downReports.Store(true)
+	id, logs := s.runSpawning(t)
+	s.downReports.Store(false)
+
+	lines := localLines(t, logs, id)
+	if len(lines) < 3 {
+		t.Fatalf("local ledger has %d line(s)", len(lines))
+	}
+	// First pass: only a whole-line prefix of the ledger, which earns a receipt.
+	prefixDir := t.TempDir()
+	prefix := strings.Join(lines[:len(lines)-1], "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(prefixDir, id+".jsonl"), []byte(prefix), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errb := s.pointReport(t, id, prefixDir); code != 0 {
+		t.Fatalf("prefix report exit %d\n%s", code, errb)
+	}
+	if held := s.reportedBytes(t, id); held != prefix {
+		t.Fatalf("prefix held as %d bytes, want %d", len(held), len(prefix))
+	}
+
+	// A crash mid-append leaves an unterminated fragment on the held ledger.
+	f, err := os.OpenFile(points.ReportedPath(s.root(), cpPointName, id), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"seq":9,"typ`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The read door treats a torn tail as a write in flight: a retryable 503,
+	// never a verdict on the run.
+	var retry *apiclient.RetryableError
+	if _, err := apiclient.New(s.url, s.invoker, nil).ReadPointRun(context.Background(), id); !errors.As(err, &retry) {
+		t.Fatalf("a torn held tail must read as retryable, got %v", err)
+	}
+
+	// The next report heals it and completes the ledger.
+	if code, out, errb := s.pointReport(t, id, logs); code != 0 {
+		t.Fatalf("report over a torn tail: exit %d\n%s%s", code, out, errb)
+	}
+	local := string(mustRead(t, filepath.Join(logs, id+".jsonl")))
+	if held := s.reportedBytes(t, id); held != local {
+		t.Fatalf("after healing held %d bytes, local ledger %d", len(held), len(local))
+	}
+	if v := s.readRun(t, id); v.Reported.Integrity != points.IntegrityIntact || v.Reported.Verdict != apiclient.CompletenessComplete {
+		t.Fatalf("after healing: %+v", v.Reported)
+	}
+	if code, out := s.audit(t, id); code != 0 {
+		t.Fatalf("audit after healing: exit %d\n%s", code, out)
+	}
+}
+
+func TestControlPlaneReportsAuthenticateWithThePointsToken(t *testing.T) {
+	fastReporting(t)
+	cfg, _ := writeSpawnSample(t)
+	s := newCPStack(t, cfg)
+	if _, _ = s.runSpawning(t); len(s.seen.all()) == 0 {
+		t.Fatal("no report-door request was made")
+	}
+	if n := s.seen.withInvokerHeader(); n != 0 {
+		t.Fatalf("%d report request(s) carried the ordinary Authorization header", n)
+	}
+	for _, h := range s.seen.all() {
+		tok, ok := strings.CutPrefix(h, "Bearer ")
+		if !ok || tok == "" {
+			t.Fatalf("report request carried point credential %q", h)
+		}
+		if tok == s.invoker {
+			t.Fatal("a report request carried the invoker's token")
+		}
+		parts := strings.Split(tok, ".")
+		if len(parts) != 3 {
+			t.Fatalf("not a JWT: %q", tok)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claims struct {
+			Aud   []string `json:"aud"`
+			Sub   string   `json:"sub"`
+			Email string   `json:"email"`
+		}
+		if err := json.Unmarshal(raw, &claims); err != nil {
+			t.Fatal(err)
+		}
+		if len(claims.Aud) != 1 || claims.Aud[0] != audPoint || claims.Sub != "point-p1" || claims.Email != "" {
+			t.Fatalf("report token claims %s", raw)
+		}
+	}
+}
+
+func TestControlPlaneRootReportedAndSpawnedChildLeftUnreported(t *testing.T) {
+	fastReporting(t)
+	cfg, _ := writeSpawnSample(t)
+	s := newCPStack(t, cfg)
+	id, logs := s.runSpawning(t)
+
+	var childID string
+	ents, _ := os.ReadDir(logs)
+	for _, e := range ents {
+		if c := strings.TrimSuffix(e.Name(), ".jsonl"); c != id {
+			childID = c
+		}
+	}
+	if childID == "" || len(ents) != 2 {
+		t.Fatalf("want a root and one child ledger, found %d", len(ents))
+	}
+	count := func(run string) int {
+		n := 0
+		for _, e := range s.witness(t, run) {
+			if e.Kind == points.KindReportReceived {
+				n++
+			}
+		}
+		return n
+	}
+	if count(id) == 0 {
+		t.Fatal("the root's witness records no report")
+	}
+	if n := count(childID); n != 0 {
+		t.Fatalf("the child's witness records %d report(s); only the root reports", n)
+	}
+	if _, err := os.Stat(points.ReportedPath(s.root(), cpPointName, childID)); err == nil {
+		t.Fatal("the child's ledger must not be held")
+	}
 }
