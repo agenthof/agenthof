@@ -115,6 +115,18 @@ func (s *cpStack) run(t *testing.T, logs, input string, extra ...string) (int, s
 	return code, out.String()
 }
 
+// withoutReportEvents drops the report_received and run_closed entries the door
+// adds as the point streams its ledger, leaving the admission-side events.
+func withoutReportEvents(evs []points.WitnessEvent) []points.WitnessEvent {
+	var out []points.WitnessEvent
+	for _, e := range evs {
+		if e.Kind != points.KindReportReceived && e.Kind != points.KindRunClosed {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func (s *cpStack) witness(t *testing.T, id string) []points.WitnessEvent {
 	t.Helper()
 	evs, _, err := points.ReadWitness(s.root(), cpPointName, id)
@@ -137,7 +149,7 @@ func TestControlPlaneRunAdmitsRootAndNestedSpawnThroughTheRealDoor(t *testing.T)
 
 	// The control plane's witness holds the admission under the id the engine
 	// then ran under; the engine ran at the point, not at the control plane.
-	w := s.witness(t, rootID)
+	w := withoutReportEvents(s.witness(t, rootID))
 	if len(w) != 1 || w[0].Kind != points.KindRunAdmitted || w[0].ConfigHash != s.hash || w[0].Point != cpPointName || w[0].Binding.Invoker.Subject != subInvoker {
 		t.Fatalf("root witness %+v", w)
 	}
@@ -155,7 +167,7 @@ func TestControlPlaneRunAdmitsRootAndNestedSpawnThroughTheRealDoor(t *testing.T)
 	if sp.Status != "succeeded" || !strings.HasPrefix(sp.ChildRunID, "r-") || sp.ChildRunID == rootID {
 		t.Fatalf("spawn event %+v", sp)
 	}
-	cw := s.witness(t, sp.ChildRunID)
+	cw := withoutReportEvents(s.witness(t, sp.ChildRunID))
 	if len(cw) != 1 || cw[0].Kind != points.KindRunAdmitted || cw[0].Binding.ParentRunID != rootID || cw[0].Binding.Depth != 1 || cw[0].ConfigHash != s.hash {
 		t.Fatalf("child witness %+v", cw)
 	}
@@ -191,7 +203,7 @@ func TestControlPlaneRefusedChildIsAFailedSpawnWithTheFixedReason(t *testing.T) 
 		t.Fatalf("spawn event %+v", sp)
 	}
 	// The refusal is recorded on the parent's witness, and no child ran.
-	w := s.witness(t, rootID)
+	w := withoutReportEvents(s.witness(t, rootID))
 	if last := w[len(w)-1]; last.Kind != points.KindChildRefused || last.Reason != points.ReasonChildDeadline {
 		t.Fatalf("parent witness tail %+v", last)
 	}
