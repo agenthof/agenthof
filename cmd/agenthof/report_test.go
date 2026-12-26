@@ -24,6 +24,13 @@ import (
 // the path and a headAt(k) giving the chain head after k lines.
 func writeLocalLedger(t *testing.T, dir, runID string, n int) (string, func(int) string) {
 	t.Helper()
+	return writeLocalLedgerPad(t, dir, runID, n, 0)
+}
+
+// writeLocalLedgerPad is writeLocalLedger with each record padded by pad bytes.
+func writeLocalLedgerPad(t *testing.T, dir, runID string, n, pad int) (string, func(int) string) {
+	t.Helper()
+	filler := strings.Repeat("x", pad)
 	path := filepath.Join(dir, runID+".jsonl")
 	c, err := ledger.Create(path, ledger.Unlocked)
 	if err != nil {
@@ -31,7 +38,7 @@ func writeLocalLedger(t *testing.T, dir, runID string, n int) (string, func(int)
 	}
 	heads := []string{c.Prev()}
 	for i := 1; i <= n; i++ {
-		line, _ := json.Marshal(map[string]any{"prev": c.Prev(), "kind": "step", "n": i})
+		line, _ := json.Marshal(map[string]any{"prev": c.Prev(), "kind": "step", "n": i, "pad": filler})
 		if err := c.Append(line); err != nil {
 			t.Fatal(err)
 		}
@@ -57,6 +64,10 @@ type doorStub struct {
 	fail []int
 	// cursorStatus, when non-zero, answers every cursor with it.
 	cursorStatus int
+	// script, when set, answers POST k (0-based) with script[k] when that is
+	// non-zero, else normally.
+	script []int
+	bodies [][]byte
 }
 
 func (d *doorStub) handler() http.Handler {
@@ -73,6 +84,10 @@ func (d *doorStub) handler() http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]any{"index": d.held, "head": d.head})
 		case strings.HasSuffix(r.URL.Path, "/report"):
 			d.postCnt++
+			if k := d.postCnt - 1; k < len(d.script) && d.script[k] != 0 {
+				w.WriteHeader(d.script[k])
+				return
+			}
 			if len(d.fail) > 0 {
 				code := d.fail[0]
 				d.fail = d.fail[1:]
@@ -85,6 +100,7 @@ func (d *doorStub) handler() http.Handler {
 			var buf bytes.Buffer
 			_, _ = buf.ReadFrom(r.Body)
 			body := buf.Bytes()
+			d.bodies = append(d.bodies, append([]byte(nil), body...))
 			if len(body) > d.maxBytes {
 				d.maxBytes = len(body)
 			}
@@ -163,6 +179,7 @@ func TestDrainRetriesOnlyRetryable(t *testing.T) {
 		is   func(error) bool
 	}{
 		{422, func(e error) bool { return errors.Is(e, apiclient.ErrReportRefused) }},
+		{404, func(e error) bool { return errors.Is(e, apiclient.ErrNotFound) }},
 		{500, func(e error) bool { var se *apiclient.StatusError; return errors.As(e, &se) }},
 	} {
 		d, ts := newDoor(t, headAt, 0)
@@ -253,8 +270,7 @@ func TestDrainSendsPointTokenNotInvoker(t *testing.T) {
 
 func TestPointReportCommandDrainsAndReportsExit(t *testing.T) {
 	dir := t.TempDir()
-	path, headAt := writeLocalLedger(t, dir, "r-aa", 4)
-	_ = path
+	_, headAt := writeLocalLedger(t, dir, "r-aa", 4)
 	d, ts := newDoor(t, headAt, 1)
 	t.Setenv("AGENTHOF_CONTROL_PLANE", "")
 	restore := reportPointResolver
@@ -288,5 +304,64 @@ func TestPointReportCommandDrainsAndReportsExit(t *testing.T) {
 	if c := cmdPointReport([]string{"r-bb", "--control-plane", ts.URL, "--log-dir", dir}, &out, &errb); c != 1 {
 		t.Fatalf("missing ledger: exit %d", c)
 	}
-	_ = os.Stdout
+}
+
+func TestDrainSendsVerifiedPrefixOfTornLocalLedger(t *testing.T) {
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 4)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"prev":"` + headAt(4)[:6]); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	d, ts := newDoor(t, headAt, 1)
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 3 || d.held != 4 || d.head != headAt(4) {
+		t.Fatalf("sent %d held %d err %v", sent, d.held, err)
+	}
+	// A cursor past the verified prefix is still fatal and posts nothing.
+	d2, ts2 := newDoor(t, headAt, 4)
+	d2.held, d2.head = 5, "sha256:x"
+	if _, err := drainReport(context.Background(), ts2.URL, pointTok("pt"), "r-aa", path); err == nil || d2.postCnt != 0 {
+		t.Fatalf("cursor past prefix: err %v posts %d", err, d2.postCnt)
+	}
+}
+
+func TestDrainPostsTheLedgerBytesExactly(t *testing.T) {
+	path, headAt := writeLocalLedger(t, t.TempDir(), "r-aa", 4)
+	d, ts := newDoor(t, headAt, 0)
+	if _, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bytes.Join(d.bodies, nil); !bytes.Equal(got, want) {
+		t.Fatalf("posted bytes differ from the ledger:\n%q\n%q", got, want)
+	}
+}
+
+func TestDrainBatchesRespectByteCap(t *testing.T) {
+	path, headAt := writeLocalLedgerPad(t, t.TempDir(), "r-aa", 8, 300_000)
+	d, ts := newDoor(t, headAt, 0)
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 8 || len(d.posts) < 3 || d.maxBytes > apiclient.MaxReportBytesPerRequest {
+		t.Fatalf("sent %d posts %v max %d err %v", sent, d.posts, d.maxBytes, err)
+	}
+}
+
+func TestDrainRetryBudgetResetsOnProgress(t *testing.T) {
+	fastBackoff(t)
+	path, headAt := writeLocalLedgerPad(t, t.TempDir(), "r-aa", 30, 300_000)
+	d, ts := newDoor(t, headAt, 0)
+	for i := 0; i < 12; i++ {
+		d.script = append(d.script, 0, 503)
+	}
+	sent, err := drainReport(context.Background(), ts.URL, pointTok("pt"), "r-aa", path)
+	if err != nil || sent != 30 {
+		t.Fatalf("sent %d err %v after %d posts", sent, err, d.postCnt)
+	}
 }

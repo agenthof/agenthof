@@ -63,6 +63,10 @@ func drainReport(ctx context.Context, base string, point func(context.Context) (
 		}
 		n, err := drainOnce(ctx, client, point, runID, ledgerPath)
 		sent += n
+		if n > 0 {
+			// Progress was made: the budget counts consecutive failures.
+			attempt = 0
+		}
 		if err == nil {
 			return sent, nil
 		}
@@ -76,6 +80,8 @@ func drainReport(ctx context.Context, base string, point func(context.Context) (
 
 // drainOnce is one pass: cursor, verify the local chain against it, post.
 func drainOnce(ctx context.Context, client *apiclient.Client, point func(context.Context) (string, error), runID, ledgerPath string) (int, error) {
+	// The token is resolved for the cursor and again before each post, so a
+	// long pass never presents one that has aged out.
 	tok, err := point(ctx)
 	if err != nil {
 		return 0, err
@@ -85,11 +91,14 @@ func drainOnce(ctx context.Context, client *apiclient.Client, point func(context
 		return 0, err
 	}
 	recs, lhead, err := ledger.ReadVerify(ledgerPath, ledger.Unlocked)
-	if err != nil {
+	var torn *ledger.TornError
+	if err != nil && !errors.As(err, &torn) {
 		return 0, fmt.Errorf("local ledger: %w", err)
 	}
+	// A torn final line is a write in progress or a crash: the verified
+	// prefix is sent and the rest follows once the line is complete.
 	if index > len(recs) {
-		return 0, fmt.Errorf("the control plane holds %d lines but the local ledger has %d; it holds something this point did not write", index, len(recs))
+		return 0, fmt.Errorf("the control plane holds %d lines but the verified local ledger has only %d; it may hold something this point did not write", index, len(recs))
 	}
 	if index > 0 {
 		var local string
