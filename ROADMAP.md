@@ -370,9 +370,20 @@ The governed core is real and runnable today:
   invoker, refuses a self-asserted `--as` identity, is mutually exclusive with
   `--server`, and refuses to start on a host with no pinned key or a locally-applied
   (non-adopted) configuration. A refused or unreachable control plane fails closed —
-  nothing runs. Honest limit: the admitted run's own ledger is not yet streamed back
-  to the control plane (next), so today the control plane holds what it admitted and
-  the point holds what it ran.
+  nothing runs.
+- **Streaming an admitted run back** — a `run --control-plane` streams its own
+  ledger to the control plane as it executes. The control plane checks each line
+  against the admission, keeps the bytes as received, and chains a receipt for
+  each batch into its own witness ledger; the run closes on its terminal line.
+  `agenthof point report <run-id>` recovers a run whose reporting did not finish,
+  an outage never changes the run's outcome, and a crash-torn tail of the reported
+  copy heals on the next report once the run has at least one receipt. `audit <run-id> --server` reads it back as two
+  classes kept apart — witnessed (the control plane's own record) and reported
+  (the point's ledger as sent). Honest limits: a report is evidence of what the
+  point said, not of what it did, and the evidence is hash-chained, not
+  tamper-proof; for a run that spawns, the root run's ledger is reported while its
+  children, and `ask`, are not yet reported (next).
+  See [`docs/lifecycle-point-run.md`](docs/lifecycle-point-run.md).
 - **External anchoring of the control-ledger head** — `agenthof audit anchor`
   pins the current head into a transparency log the operator names
   (`anchor: tlog` in `integrity.yaml`, signed with an ephemeral per-anchor key),
@@ -452,11 +463,10 @@ The governed core is real and runnable today:
   the command line today; the same two operations over the API, under the same
   default-deny `control:` authorization, and a structured record of what a
   prune removed, are still to come.
-- **Streaming an admitted run back** — an execution point reports its run ledgers
-  to the control plane that admitted them, so the central record carries not just
-  what was admitted but what actually ran — verified against the admission, closed
-  when the run ends, and read back under the same authorization as the rest of the
-  API.
+- **Reporting a whole run tree** — a run that spawns children, and `ask`,
+  stream the orchestrator's ledger and every admitted child's back to the control
+  plane that admitted them; today a `run`'s own (root) ledger is reported, including
+  the root of a run that spawns, while its children and `ask` are reported-silent.
 - **More of adopting** — a host that has adopted configuration serving it onward
   to others, admitting a run under an older adopted snapshot by its hash, and a
   maximum age for what a host will adopt. Today an adopted host does not

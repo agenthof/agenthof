@@ -34,6 +34,12 @@ type IngestResult struct {
 	// NoWitness is true when the run has no witness ledger under this point;
 	// a per-point refusal was recorded and nothing else was written.
 	NoWitness bool
+	// TornCutBytes and TornCutSHA256 report a crash-torn fragment this call
+	// removed from the reported ledger before appending (0 and "" when none),
+	// so the caller can log exactly what was deleted. The fragment was never
+	// receipted.
+	TornCutBytes  int64
+	TornCutSHA256 string
 }
 
 // Ingest takes raw lines of one admitted run's reported ledger, starting at
@@ -50,6 +56,10 @@ type IngestResult struct {
 // The witness ledger's exclusive lock is held for the whole call, which
 // serialises concurrent requests for one run; contention surfaces as
 // ledger.ErrLockHeld in the returned error.
+//
+// When the held reported ledger ends in a crash-torn fragment (see
+// healTornTail), Ingest first cuts that fragment, under the same lock, and
+// reports what it cut on the result.
 func Ingest(root, point string, revoked bool, runID string, fromIndex int, lines [][]byte, now time.Time) (IngestResult, error) {
 	var res IngestResult
 	if fromIndex < 1 {
@@ -98,6 +108,21 @@ func Ingest(root, point string, revoked bool, runID string, fromIndex int, lines
 	}
 
 	st, err := openReported(path, last, heldCount, fromIndex)
+	var torn *ledger.TornError
+	if errors.As(err, &torn) {
+		// Only a torn open pays for the heal's full read; a clean open never does.
+		cut, sum, herr := healTornTail(path, last)
+		if herr != nil {
+			return res, herr
+		}
+		if cut > 0 {
+			res.TornCutBytes, res.TornCutSHA256 = cut, sum
+			if heldCount, err = countLines(path); err != nil {
+				return res, err
+			}
+			st, err = openReported(path, last, heldCount, fromIndex)
+		}
+	}
 	if err != nil {
 		return res, err
 	}
@@ -224,6 +249,59 @@ func (st *reportedState) close() {
 	}
 }
 
+// healTornTail cuts a crash-torn fragment off the reported ledger so the next
+// append continues from the last whole record. The caller holds the run's
+// witness lock and calls this only after opening the ledger reported a torn
+// tail. It returns the bytes cut and their sha256 (0 and "" when it did not
+// cut).
+//
+// Why this removes no witnessed evidence: a crash leaves the final write
+// partial, so no receipt can cover it and the control plane never acknowledged
+// those bytes. Every whole record before the fragment keeps its exact bytes,
+// including whole records not yet receipted.
+//
+// It cuts only when all of these hold, checked before anything is touched:
+//   - the run already has a receipt, and the whole records before the fragment
+//     reproduce that receipt's head at its index (a ledger shorter than, or
+//     disagreeing with, a receipt is acknowledged data missing or changed);
+//   - the fragment has the crash signature: it does not end in a newline, or it
+//     contains a NUL byte. A complete newline-terminated line that fails to
+//     parse is not a crash fragment and is left for an operator.
+//
+// Otherwise the file stays byte-for-byte as it was and the open path's error
+// stands. A chain broken before the final record is not a torn tail and is
+// never healed.
+func healTornTail(path string, last Receipt) (int64, string, error) {
+	if last.ThroughIndex == 0 {
+		return 0, "", nil
+	}
+	recs, _, err := ledger.ReadVerify(path, ledger.Unlocked)
+	var te *ledger.TornError
+	if !errors.As(err, &te) || len(recs) < last.ThroughIndex {
+		return 0, "", nil
+	}
+	sum := sha256.Sum256(recs[last.ThroughIndex-1].Raw)
+	if hex.EncodeToString(sum[:]) != last.HeadAfter {
+		return 0, "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, "", err
+	}
+	if te.Offset < 0 || te.Offset >= int64(len(data)) {
+		return 0, "", nil
+	}
+	frag := data[te.Offset:]
+	if frag[len(frag)-1] == '\n' && bytes.IndexByte(frag, 0) < 0 {
+		return 0, "", nil
+	}
+	cut := sha256.Sum256(frag)
+	if err := ledger.TruncateTornTail(path, te.Offset); err != nil {
+		return 0, "", fmt.Errorf("healing torn reported ledger: %w", err)
+	}
+	return int64(len(frag)), hex.EncodeToString(cut[:]), nil
+}
+
 // openReported opens the reported ledger for append. A pure forward append
 // after a receipt resumes at the receipted head without re-reading the prefix;
 // anything else (no receipt, an overlap with held lines, or a held tail no
@@ -342,6 +420,25 @@ func Cursor(root, point, runID string) (held int, head string, err error) {
 		return 0, "", fmt.Errorf("reading reported ledger: %w", verr)
 	}
 	return len(recs), h.Hash, nil
+}
+
+// RunClosed reports whether the control plane has closed the run, read from
+// its witness ledger. A torn witness tail is a write in flight and is not
+// counted.
+func RunClosed(root, point, runID string) (bool, error) {
+	wevs, _, err := ReadWitness(root, point, runID)
+	if err != nil {
+		var te *ledger.TornError
+		if !errors.As(err, &te) {
+			return false, fmt.Errorf("reading witness ledger: %w", err)
+		}
+	}
+	for _, e := range wevs {
+		if e.Kind == KindRunClosed {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // countLines counts the newline-terminated lines in path (0 when absent).

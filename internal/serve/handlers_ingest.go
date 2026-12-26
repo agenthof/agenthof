@@ -17,10 +17,6 @@ import (
 	"github.com/agenthof/agenthof/internal/points"
 )
 
-// maxReportLinesPerRequest bounds how many records one report request may
-// carry; a longer stream is sent in several requests.
-const maxReportLinesPerRequest = 10000
-
 // fromIndexHeader names the 1-based index of the first line in a report body.
 const fromIndexHeader = "Agenthof-From-Index"
 
@@ -43,6 +39,9 @@ type reportResponse struct {
 type cursorResponse struct {
 	Index int    `json:"index"`
 	Head  string `json:"head"`
+	// Closed is whether the control plane has closed the run, read from the
+	// witness ledger.
+	Closed bool `json:"closed"`
 }
 
 // pointForRun runs the checks the report and cursor doors share, after the
@@ -106,7 +105,7 @@ func (s *Server) reportPointRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fromIndexHeader+" must be an integer of at least 1", http.StatusBadRequest)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRunBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, apiclient.MaxReportBytesPerRequest))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
@@ -120,18 +119,23 @@ func (s *Server) reportPointRun(w http.ResponseWriter, r *http.Request) {
 	if len(body) > 0 {
 		lines = bytes.Split(bytes.TrimSuffix(body, []byte("\n")), []byte("\n"))
 	}
-	if len(lines) > maxReportLinesPerRequest {
+	if len(lines) > apiclient.MaxReportLinesPerRequest {
 		http.Error(w, "too many lines in one request", http.StatusRequestEntityTooLarge)
 		return
 	}
 
 	res, err := points.Ingest(filepath.Dir(s.cfg.ControlLog), name, revoked, id, from, lines, time.Now().UTC())
+	if res.TornCutBytes > 0 {
+		// The only record of bytes removed from a reported ledger.
+		s.logger.Warn("truncated a torn tail from a reported ledger", "run", id, "point_subject", wl.Subject,
+			"bytes", res.TornCutBytes, "sha256", res.TornCutSHA256)
+	}
 	switch {
 	case errors.Is(err, ledger.ErrLockHeld):
 		pointBusy(w)
 		return
 	case err != nil:
-		// Permanent until repaired (a torn tail, a held ledger shorter than its
+		// Permanent until repaired (a torn tail the heal does not cover, a held ledger shorter than its
 		// receipt, an unwritable store): not a retryable answer, and path-free.
 		s.logger.Error("report ingest failed", "run", id, "point_subject", wl.Subject, "point_issuer", wl.Issuer, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -185,5 +189,11 @@ func (s *Server) pointRunCursor(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, cursorResponse{Index: held, Head: head})
+	closed, err := points.RunClosed(root, name, id)
+	if err != nil {
+		s.logger.Error("cursor read failed", "run", id, "stage", "witness")
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, cursorResponse{Index: held, Head: head, Closed: closed})
 }

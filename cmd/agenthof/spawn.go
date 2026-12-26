@@ -362,6 +362,18 @@ func (d *runDeps) spawn(ctx context.Context, childRole, childWorkflow, input str
 	return d.runChild(childCtx, childRole, childWorkflow, input, parent, exec, opts, true, lease.Tier, lease.TierOpts, childArtifacts(lease.Ran))
 }
 
+const (
+	// admitAttempts bounds how often one spawn asks for a child's admission
+	// while the control plane answers busy.
+	admitAttempts = 4
+	// admitRetryMax caps a single wait on a Retry-After hint.
+	admitRetryMax = 5 * time.Second
+)
+
+// admitWait pauses between busy admission attempts; a variable so a test can
+// observe it.
+var admitWait = sleepCtx
+
 // admitChild asks the control plane to admit a child of parentRunID. It
 // returns the admitted run id, or the fixed reason the spawn must be refused
 // with: reasonControlPlaneUnreachable when the point's token or the answer
@@ -373,11 +385,24 @@ func (d *runDeps) admitChild(ctx context.Context, logger *slog.Logger, parentRun
 		logger.Warn("child admission: point credential unavailable", "class", origin.Class(err))
 		return "", reasonControlPlaneUnreachable
 	}
-	adm, err := apiclient.New(d.controlPlane, "", nil).AdmitChild(ctx, apiclient.AdmitChildRequest{ParentRunID: parentRunID, Role: role, Workflow: workflow}, tok)
-	if err != nil {
-		// A cancelled spawn is not a control-plane failure; say which.
-		logger.Warn("child admission: no usable answer", "class", origin.Class(err), "cancelled", ctx.Err() != nil)
-		return "", reasonControlPlaneUnreachable
+	var adm apiclient.AdmitResponse
+	for attempt := 1; ; attempt++ {
+		adm, err = apiclient.New(d.controlPlane, "", nil).AdmitChild(ctx, apiclient.AdmitChildRequest{ParentRunID: parentRunID, Role: role, Workflow: workflow}, tok)
+		if err != nil {
+			// A cancelled spawn is not a control-plane failure; say which.
+			logger.Warn("child admission: no usable answer", "class", origin.Class(err), "cancelled", ctx.Err() != nil)
+			return "", reasonControlPlaneUnreachable
+		}
+		// The control plane answers 503 with Retry-After while the parent's
+		// ledger is busy with another request; that clears in moments, so the
+		// spawn waits and asks again, within a bound.
+		if adm.Outcome != apiclient.AdmitOutcomeUnavailable || adm.RetryAfter <= 0 || attempt >= admitAttempts {
+			break
+		}
+		if werr := admitWait(ctx, min(adm.RetryAfter, admitRetryMax)); werr != nil {
+			logger.Warn("child admission: cancelled while waiting to retry", "class", origin.Class(werr))
+			return "", reasonControlPlaneUnreachable
+		}
 	}
 	if adm.Outcome != apiclient.AdmitOutcomeAdmitted || adm.RunID == "" {
 		logger.Warn("child admission: not admitted", "outcome", adm.Outcome, "recorded_run", adm.RecordedRunID)

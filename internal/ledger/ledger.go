@@ -611,3 +611,48 @@ func loadChain(r io.Reader, s Start) (records []Record, head Head, seqEstablishe
 	}
 	return records, Head{Hash: v.prevHash, Count: v.count}, v.seqEstablished, v.seqMode, nil
 }
+
+// TruncateTornTail cuts the file at path back to offset, removing the
+// incomplete final fragment a *TornError reports (its Offset is the end of the
+// last fully verified record), and syncs the file and its directory so the cut
+// is durable. A negative offset, or one past the end of the file, is an error
+// and the file is left unchanged. It takes no lock: the caller must already
+// hold whatever excludes other writers of the file.
+//
+// The cut removes only bytes no complete record covers, so every record that
+// verified before the cut verifies identically after it.
+func TruncateTornTail(path string, offset int64) error {
+	if offset < 0 {
+		return fmt.Errorf("ledger: truncate %s: negative offset %d", path, offset)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if offset > st.Size() {
+		_ = f.Close()
+		return fmt.Errorf("ledger: truncate %s: offset %d is past the end (%d bytes)", path, offset, st.Size())
+	}
+	if err := f.Truncate(offset); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}

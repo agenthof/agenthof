@@ -1138,6 +1138,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 	}
 	deps := newRunDeps(cfg, reg, b, logger, *logDir, *artifactDir, h, r.subjectToken, sup)
 	opts := deps.options(nil)
+	var reporter *runReporter
 	if cpBase != "" {
 		// Admitted remotely first: the control plane mints the run id and
 		// records the admission against this install's hash; the engine then
@@ -1154,8 +1155,14 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 			return 1
 		}
 		opts.RunID = adm.RunID
+		reporter = startRunReporter(cpBase, deps.point, adm.RunID, *logDir)
 	}
 	res, err := engine.Run(context.Background(), reg, role, workflow, *input, inv, deps.executor(), opts)
+	if reporter != nil {
+		// Every exit after admission, a local refusal included, ends with a
+		// last attempt; a reporting failure never alters the result below.
+		reporter.finish(stderr)
+	}
 	if err != nil && res.Status == "refused" {
 		_, _ = fmt.Fprintf(out, "run %s refused: %v\n", res.RunID, err)
 		return 1

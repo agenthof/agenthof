@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/investigate"
 	"github.com/agenthof/agenthof/internal/points"
@@ -281,7 +282,7 @@ func TestReportDamagedLedgerIsNotRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString(`{"torn":`)
+	_, _ = f.WriteString("{\"torn\":\n") // complete but unparseable: not a crash fragment
 	_ = f.Close()
 	resp, body := p.report(t, pointRunID, "3", joinLines(lines[:1]))
 	if resp.StatusCode != http.StatusInternalServerError {
@@ -296,7 +297,7 @@ func TestReportBodyTooLarge413(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	_ = p.admitRun(t, pointRunID, testInvoker).Close()
 	p.resolveAs("p1", false)
-	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("x"), maxRunBody+1))
+	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("x"), apiclient.MaxReportBytesPerRequest+1))
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -306,7 +307,7 @@ func TestReportTooManyLines413(t *testing.T) {
 	p := newPointsFixture(t, fakeAuth{})
 	_ = p.admitRun(t, pointRunID, testInvoker).Close()
 	p.resolveAs("p1", false)
-	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), maxReportLinesPerRequest+1))
+	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), apiclient.MaxReportLinesPerRequest+1))
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -386,5 +387,62 @@ func TestReportRoutesAbsentWhenAdmitNil(t *testing.T) {
 	resp, _ = ts.do(t, http.MethodGet, "/v1/points/runs/"+pointRunID+"/cursor", goodToken, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("cursor status %d", resp.StatusCode)
+	}
+}
+
+// The report door's request bounds are the apiclient's shared constants, so a
+// point that sizes its batches by them is never refused for size.
+func TestReportCapsAreSharedWithServer(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	resp, _ := p.report(t, pointRunID, "1", bytes.Repeat([]byte("x"), apiclient.MaxReportBytesPerRequest))
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		t.Errorf("a body of exactly MaxReportBytesPerRequest was refused as too large")
+	}
+	resp, _ = p.report(t, pointRunID, "1", bytes.Repeat([]byte("\n"), apiclient.MaxReportLinesPerRequest+1))
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("MaxReportLinesPerRequest+1 lines: status %d", resp.StatusCode)
+	}
+}
+
+func TestReportHealsATornTailAndLogsTheCut(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	lines, head := reportLines(t, pointRunID, startedStep()...)
+	if resp, body := p.report(t, pointRunID, "1", joinLines(lines)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	f, err := os.OpenFile(points.ReportedPath(p.root, "p1", pointRunID), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"prev":"` + head[:8])
+	_ = f.Close()
+	resp, body := p.report(t, pointRunID, "3", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	logs := p.ts.logs.String()
+	for _, want := range []string{"truncated a torn tail", "run=" + pointRunID, "point_subject=pt-1", "bytes=", "sha256="} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("log lacks %q:\n%s", want, logs)
+		}
+	}
+}
+
+func TestCursorReportsClosed(t *testing.T) {
+	p := newPointsFixture(t, fakeAuth{})
+	_ = p.admitRun(t, pointRunID, testInvoker).Close()
+	p.resolveAs("p1", false)
+	lines, _ := reportLines(t, pointRunID, startedStep()...)
+	if r, b := p.report(t, pointRunID, "1", joinLines(lines)); r.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", r.StatusCode, b)
+	}
+	resp, body := p.cursor(t, pointRunID)
+	var c cursorResponse
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &c) != nil || c.Index != 2 || c.Closed {
+		t.Fatalf("open run cursor: %d %s", resp.StatusCode, body)
 	}
 }

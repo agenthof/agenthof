@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity/oidctest"
+	"github.com/agenthof/agenthof/internal/ledger"
 )
 
 const cpAdmittedRunID = "r-00112233445566ff"
@@ -43,11 +45,17 @@ type fakeControlPlane struct {
 	point     string
 	respCode  int
 	resp      apiclient.AdmitResponse
+	// held is the ledger the report door holds for the run, byte for byte;
+	// reportCode, when set, answers every cursor and report request.
+	held       string
+	dir        string
+	reportCode int
+	reportHits int
 }
 
 func newFakeControlPlane(t *testing.T) *fakeControlPlane {
 	t.Helper()
-	f := &fakeControlPlane{respCode: http.StatusAccepted}
+	f := &fakeControlPlane{respCode: http.StatusAccepted, dir: t.TempDir()}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -66,6 +74,10 @@ func newFakeControlPlane(t *testing.T) *fakeControlPlane {
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/cursor") || strings.HasSuffix(r.URL.Path, "/report") {
+			f.serveReport(w, r)
+			return
+		}
 		f.hits++
 		_ = json.NewDecoder(r.Body).Decode(&f.req)
 		f.invoker = r.Header.Get("Authorization")
@@ -80,6 +92,46 @@ func newFakeControlPlane(t *testing.T) *fakeControlPlane {
 	}))
 	t.Cleanup(f.Close)
 	return f
+}
+
+// serveReport is the report door and cursor, holding what it is sent in a
+// file so its chain head is the real one. The caller holds f.mu.
+func (f *fakeControlPlane) serveReport(w http.ResponseWriter, r *http.Request) {
+	f.reportHits++
+	if f.reportCode != 0 {
+		w.WriteHeader(f.reportCode)
+		return
+	}
+	if f.held == "" {
+		f.held = filepath.Join(f.dir, "held.jsonl")
+	}
+	recs, head, _ := ledger.ReadVerify(f.held, ledger.Unlocked)
+	if strings.HasSuffix(r.URL.Path, "/cursor") {
+		_ = json.NewEncoder(w).Encode(map[string]any{"index": len(recs), "head": head.Hash})
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	if from, _ := strconv.Atoi(r.Header.Get("Agenthof-From-Index")); from != len(recs)+1 {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	fh, err := os.OpenFile(f.held, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	_, _ = fh.Write(body)
+	_ = fh.Close()
+	recs, head, _ = ledger.ReadVerify(f.held, ledger.Unlocked)
+	_ = json.NewEncoder(w).Encode(map[string]any{"through_index": len(recs), "head_after": head.Hash})
+}
+
+// heldLines returns the ledger lines the report door holds.
+func (f *fakeControlPlane) heldLines() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, _ := os.ReadFile(f.held)
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 }
 
 func (f *fakeControlPlane) count() int {
@@ -340,5 +392,97 @@ func TestAdmitRootViaControlPlaneStopsWhenThePointCannotAuthenticate(t *testing.
 	}
 	if cp.count() != 0 {
 		t.Fatal("nothing may be sent without a point token")
+	}
+}
+
+func fastReporting(t *testing.T) {
+	t.Helper()
+	fastBackoff(t)
+	oi, of := reportInterval, reportFinalTimeout
+	reportInterval, reportFinalTimeout = 5*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { reportInterval, reportFinalTimeout = oi, of })
+}
+
+func localLines(t *testing.T, logs, id string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(logs, id+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+func TestControlPlaneRunStreamsItsLedger(t *testing.T) {
+	t.Chdir(t.TempDir())
+	fastReporting(t)
+	tok := cpEnv(t)
+	h := adoptedRoot(t)
+	cp := newFakeControlPlane(t)
+	logs := t.TempDir()
+	code, out := cpRun(t, h.Ctl, logs, tok, "--control-plane", cp.URL)
+	if code != 0 || !strings.Contains(out, "run "+cpAdmittedRunID+" finished: succeeded") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	local := localLines(t, logs, cpAdmittedRunID)
+	if len(local) < 2 {
+		t.Fatalf("local ledger has %d line(s)", len(local))
+	}
+	held := cp.heldLines()
+	if strings.Join(held, "\n") != strings.Join(local, "\n") {
+		t.Fatalf("the door holds %d line(s), the local ledger %d", len(held), len(local))
+	}
+	if cp.count() != 1 {
+		t.Fatalf("reporting disturbed admission: %d", cp.count())
+	}
+}
+
+func TestControlPlaneRunReportsEvenWhenLocallyRefused(t *testing.T) {
+	t.Chdir(t.TempDir())
+	fastReporting(t)
+	tok := cpEnv(t)
+	h := adoptedRoot(t)
+	cp := newFakeControlPlane(t)
+	// Admitted centrally under a workflow this host's install does not hold:
+	// the engine refuses it locally, writing a lone run_refused.
+	logs := t.TempDir()
+	args := []string{"software-engineer", "no-such-workflow", "--input", "x", "--token", tok,
+		"--control-log", h.Ctl, "--log-dir", logs, "--artifact-dir", t.TempDir(), "--control-plane", cp.URL}
+	var out bytes.Buffer
+	code := cmdRun(args, &out, io.Discard)
+	if code != 1 || !strings.Contains(out.String(), "refused") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	local := localLines(t, logs, cpAdmittedRunID)
+	if len(local) != 1 || !strings.Contains(local[0], "run_refused") {
+		t.Fatalf("local ledger: %v", local)
+	}
+	if held := cp.heldLines(); strings.Join(held, "\n") != local[0] {
+		t.Fatalf("the door holds %v", held)
+	}
+}
+
+func TestControlPlaneReportOutageIsNonFatal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	fastReporting(t)
+	tok := cpEnv(t)
+	h := adoptedRoot(t)
+	cp := newFakeControlPlane(t)
+	cp.reportCode = http.StatusServiceUnavailable
+	logs := t.TempDir()
+	args := []string{"software-engineer", "fix-bug", "--input", "x", "--token", tok,
+		"--control-log", h.Ctl, "--log-dir", logs, "--artifact-dir", t.TempDir(), "--control-plane", cp.URL}
+	var out, errb bytes.Buffer
+	code := cmdRun(args, &out, &errb)
+	if code != 0 || !strings.Contains(out.String(), "run "+cpAdmittedRunID+" finished: succeeded") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if strings.Contains(out.String(), "WARN") {
+		t.Fatalf("the warning belongs on stderr:\n%s", out.String())
+	}
+	if !strings.Contains(errb.String(), "agenthof point report "+cpAdmittedRunID) {
+		t.Fatalf("no recovery warning:\n%s", errb.String())
+	}
+	if len(localLines(t, logs, cpAdmittedRunID)) < 2 {
+		t.Fatal("the local ledger is the buffer and must be whole")
 	}
 }

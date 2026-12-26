@@ -288,3 +288,47 @@ func TestSeqRules(t *testing.T) {
 		t.Fatal("mixed seq presence must break")
 	}
 }
+
+func TestTruncateTornTailRemovesTheFragment(t *testing.T) {
+	l1 := mkLine(t, "", "a")
+	l2 := mkLine(t, hashOf(l1), "b")
+	p := filepath.Join(t.TempDir(), "chain.jsonl")
+	good := append(append(append([]byte{}, l1...), '\n'), append(l2, '\n')...)
+	if err := os.WriteFile(p, append(append([]byte{}, good...), []byte(`{"prev":"ab`)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var te *TornError
+	if _, _, err := ReadVerify(p, Unlocked); !errors.As(err, &te) {
+		t.Fatalf("want TornError, got %v", err)
+	}
+	if te.Offset != int64(len(good)) {
+		t.Fatalf("offset %d, want %d", te.Offset, len(good))
+	}
+	if err := TruncateTornTail(p, te.Offset); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || !bytes.Equal(got, good) {
+		t.Fatalf("bytes after cut = %q, %v", got, err)
+	}
+	recs, head, err := ReadVerify(p, Unlocked)
+	if err != nil || len(recs) != 2 || head.Count != 2 {
+		t.Fatalf("not intact after cut: %d recs, %+v, %v", len(recs), head, err)
+	}
+}
+
+func TestTruncateTornTailRejectsBadOffset(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "chain.jsonl")
+	raw := []byte("abc\ndef")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int64{-1, int64(len(raw)) + 1} {
+		if err := TruncateTornTail(p, off); err == nil {
+			t.Fatalf("offset %d accepted", off)
+		}
+		if got, _ := os.ReadFile(p); !bytes.Equal(got, raw) {
+			t.Fatalf("offset %d changed the file: %q", off, got)
+		}
+	}
+}

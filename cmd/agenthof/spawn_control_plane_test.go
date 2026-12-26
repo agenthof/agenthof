@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/config"
@@ -29,6 +30,8 @@ type fakeChildAdmit struct {
 	auth  string
 	code  int
 	resp  apiclient.AdmitResponse
+	// busy is how many leading requests are answered 503 with Retry-After: 1.
+	busy int
 }
 
 func newFakeChildAdmit(t *testing.T) *fakeChildAdmit {
@@ -43,6 +46,12 @@ func newFakeChildAdmit(t *testing.T) *fakeChildAdmit {
 		f.point = r.Header.Get("X-Agenthof-Point-Authorization")
 		f.auth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
+		if f.hits <= f.busy {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(apiclient.AdmitResponse{Outcome: apiclient.AdmitOutcomeUnavailable, Reason: "service unavailable"})
+			return
+		}
 		w.WriteHeader(f.code)
 		_ = json.NewEncoder(w).Encode(f.resp)
 	}))
@@ -94,6 +103,40 @@ func TestSpawnControlPlaneAdmitsBeforeProvisioningAndRunsUnderTheAdmittedID(t *t
 	}
 	if events, _, err := engine.ReadLog(dir+"/runs", cpAdmittedRunID); err != nil || len(events) == 0 {
 		t.Fatalf("no child ledger under the admitted id: %v", err)
+	}
+}
+
+func TestSpawnControlPlaneRetriesABusyAdmissionHonoringRetryAfter(t *testing.T) {
+	var waits []time.Duration
+	old := admitWait
+	admitWait = func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }
+	t.Cleanup(func() { admitWait = old })
+
+	deps, _ := liveDeps(t, spawnTestConfig(), t.TempDir())
+	cp := newFakeChildAdmit(t)
+	cp.busy = 2
+	underControlPlane(deps, cp)
+	res, err := deps.Spawn(context.Background(), "worker", "child-wf", "hello", parentBinding())
+	if err != nil || res.Status != "succeeded" || res.ChildRunID != cpAdmittedRunID {
+		t.Fatalf("res=%+v err=%v, want the child admitted after the busy answers", res, err)
+	}
+	if cp.count() != 3 || len(waits) != 2 || waits[0] < time.Second || waits[1] < time.Second {
+		t.Fatalf("admit hits=%d waits=%v", cp.count(), waits)
+	}
+
+	// Busy past the bound is a refused spawn, without a wait after the last try.
+	waits = nil
+	stub := &stubProvisioner{err: errors.New("must not be called")}
+	deps = buildDeps(t, spawnTestConfig(), t.TempDir(), stub)
+	cp2 := newFakeChildAdmit(t)
+	cp2.busy = 100
+	underControlPlane(deps, cp2)
+	res, err = deps.Spawn(context.Background(), "worker", "child-wf", "x", parentBinding())
+	if err != nil || res.Status != "refused" || res.Reason != reasonChildNotAdmitted || stub.count() != 0 {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if cp2.count() != admitAttempts || len(waits) != admitAttempts-1 {
+		t.Fatalf("admit hits=%d waits=%v, want %d tries", cp2.count(), waits, admitAttempts)
 	}
 }
 
