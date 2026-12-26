@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +23,7 @@ import (
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/ledger"
+	"github.com/agenthof/agenthof/internal/points"
 	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
@@ -994,5 +998,143 @@ func TestAnchorRunMatchesAnchorLedgerOnAFlatLogDir(t *testing.T) {
 	o2, p2 := run(true)
 	if o1 != runAnchored || o1 != o2 || p1 != p2 {
 		t.Fatalf("anchorRun (%d, %s) != anchorLedger (%d, %s)", o1, p1, o2, p2)
+	}
+}
+
+// pointRun admits and closes a finished run at point pt under the control
+// root beside f.ctl: a witness ledger that records the close and a reported
+// ledger holding the point's three lines.
+func (f runsFixture) pointRun(t *testing.T, pt, id string) {
+	t.Helper()
+	root := filepath.Dir(f.ctl)
+	b := engine.Binding{Invoker: identity.Static("dana@example.com"), Role: "r", Workflow: "w", RunID: id}
+	w, err := points.OpenWitness(root, pt, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	if err := w.AppendAdmitted("cfg-abc", "standard", "cfg-abc", now.Add(time.Hour), time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	var lines [][]byte
+	head := ""
+	for _, e := range []engine.Event{
+		{Type: "workflow_started", ConfigHash: "cfg-abc"},
+		{Type: "step_started", Step: "a"},
+		{Type: "workflow_finished", Status: "succeeded"},
+	} {
+		e.Binding, e.Time, e.Prev = b, now, head
+		raw, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		head = hex.EncodeToString(sum[:])
+		lines = append(lines, raw)
+	}
+	res, err := points.Ingest(root, pt, false, id, 1, lines, now)
+	if err != nil || !res.Closed {
+		t.Fatalf("ingest: %+v %v", res, err)
+	}
+}
+
+func TestAnchorPendingAnchorsAPointRun(t *testing.T) {
+	f := newRunsFixture(t)
+	b := useRunsBackend(t)
+	root := filepath.Dir(f.ctl)
+	pid := "r-00000000000000b1"
+	f.pointRun(t, "p1", pid)
+
+	code, out, _ := anchorCmd(f.args("--pending"))
+	if code != 0 || b.count() != 2 {
+		t.Fatalf("exit %d submits %d\n%s", code, b.count(), out)
+	}
+	if !strings.Contains(out, "anchored run "+pid+": events=3 sha256=") || !strings.Contains(out, "pending: 2 anchored, 0 skipped (not anchorable), 0 remaining\n") {
+		t.Fatalf("stdout:\n%s", out)
+	}
+	proof := points.AnchorPath(root, "p1", pid)
+	if _, err := os.Stat(proof); err != nil {
+		t.Fatalf("no proof at %s: %v", proof, err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(proof), "reported", pid+".anchor")); err == nil {
+		t.Fatal("proof landed under reported/")
+	}
+	if _, err := os.Stat(sidecar.Path(f.logDir, pid)); err == nil {
+		t.Fatal("proof landed in the flat log dir")
+	}
+	v, _ := sidecar.VerifyRunAt(points.ReportedPath(root, "p1", pid), proof, pid, nil, verifyBackendFactory, true, 0)
+	if !v.Found || v.Err != nil || len(v.Results) != 1 {
+		t.Fatalf("verdict %+v", v)
+	}
+	if got := anchorRecords(t, f.ctl, "success"); !slices.Contains(got, pid) {
+		t.Fatalf("no control record for %s: %v", pid, got)
+	}
+	// audit report reads the proof back from its points location
+	var rep bytes.Buffer
+	if code := cmdAuditReport([]string{"--point", "p1", "--run", pid, "--control-root", root}, &rep); code != 0 || !strings.Contains(rep.String(), "ledger anchor: ") || strings.Contains(rep.String(), "not anchored") {
+		t.Fatalf("audit report: exit %d\n%s", code, rep.String())
+	}
+	raw, err := os.ReadFile(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Replace(raw, []byte(`"seq":3`), []byte(`"seq":2`), 1)
+	if bytes.Equal(bad, raw) {
+		t.Fatalf("no seq to corrupt in %s", raw)
+	}
+	if err := os.WriteFile(proof, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep.Reset()
+	if code := cmdAuditReport([]string{"--point", "p1", "--run", pid, "--control-root", root}, &rep); code != 6 {
+		t.Fatalf("corrupted proof: exit %d, want 6\n%s", code, rep.String())
+	}
+	if err := os.WriteFile(proof, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// the witness was never a candidate, and a second pass has nothing to do
+	code, out, _ = anchorCmd(f.args("--pending"))
+	if code != 0 || b.count() != 2 || !strings.HasPrefix(out, "pending: 0 anchored, 0 skipped (not anchorable), 0 remaining\n") {
+		t.Fatalf("second pass: exit %d\n%s", code, out)
+	}
+}
+
+func TestAnchorPendingLimitSharedAcrossLogDirAndPoints(t *testing.T) {
+	f := newRunsFixture(t) // one flat candidate
+	b := useRunsBackend(t)
+	root := filepath.Dir(f.ctl)
+	f.pointRun(t, "p1", "r-00000000000000b1")
+	f.pointRun(t, "p1", "r-00000000000000b2")
+
+	code, out, _ := anchorCmd(f.args("--pending", "--limit", "2"))
+	if code != 0 || b.count() != 2 || !strings.Contains(out, "pending: 2 anchored, 0 skipped (not anchorable), 1 remaining\n") {
+		t.Fatalf("exit %d submits %d\n%s", code, b.count(), out)
+	}
+	if !hasSidecar(f, f.id) {
+		t.Fatal("the flat run was starved")
+	}
+	if _, err := os.Stat(points.AnchorPath(root, "p1", "r-00000000000000b1")); err != nil {
+		t.Fatalf("first point run not anchored: %v", err)
+	}
+	if _, err := os.Stat(points.AnchorPath(root, "p1", "r-00000000000000b2")); err == nil {
+		t.Fatal("limit exceeded: second point run anchored")
+	}
+}
+
+func TestAnchorPendingNoPointsDirUnchanged(t *testing.T) {
+	f := newRunsFixture(t)
+	b := useRunsBackend(t)
+	code, out, _ := anchorCmd(f.args("--pending"))
+	if code != 0 || b.count() != 1 {
+		t.Fatalf("exit %d submits %d\n%s", code, b.count(), out)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(f.ctl), "points")); err == nil {
+		t.Fatal("a points directory appeared")
+	}
+	if !strings.Contains(out, "anchored run "+f.id+": events=3 sha256=") ||
+		!strings.Contains(out, "\npending: 1 anchored, 0 skipped (not anchorable), 0 remaining\n") ||
+		!strings.HasSuffix(out, controlHeadLine(t, f.ctl)) {
+		t.Fatalf("stdout:\n%s", out)
 	}
 }

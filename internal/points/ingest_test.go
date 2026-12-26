@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -852,5 +853,110 @@ func TestRunClosedReportsTheClose(t *testing.T) {
 	ingest(t, root, false, 4, nil, ingNow)
 	if closed, err := RunClosed(root, vPoint, vRun); err != nil || !closed {
 		t.Fatalf("after the empty request: %v %v", closed, err)
+	}
+}
+
+// closedRun ingests a finished run so the witness is closed.
+func closedRun(t *testing.T, root string) (head string) {
+	t.Helper()
+	b := ingAdmit(t, root)
+	lines, h := chainLines(t, b, "", started(), finished())
+	if r := ingest(t, root, false, 1, lines, ingNow); !r.Closed {
+		t.Fatalf("not closed: %+v", r)
+	}
+	return h
+}
+
+func TestAnchorCandidatesSkipsOpenAndAnchored(t *testing.T) {
+	root := t.TempDir()
+	if refs, err := AnchorCandidates(root); err != nil || refs != nil {
+		t.Fatalf("absent points: %v %v", refs, err)
+	}
+	closedRun(t, root)
+	refs, err := AnchorCandidates(root)
+	want := []RunRef{{vPoint, vRun}}
+	if err != nil || len(refs) != 1 || refs[0] != want[0] {
+		t.Fatalf("closed run: %v %v", refs, err)
+	}
+	// an open run (admitted, one line held, not closed) is not a candidate
+	b := testBinding()
+	b.RunID = "run-0002"
+	w, err := OpenWitness(root, vPoint, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendAdmitted(vCfg, "standard", vCfg, ingNow.Add(time.Hour), time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	l, _ := chainLines(t, b, "", started())
+	if _, err := Ingest(root, vPoint, false, "run-0002", 1, l, ingNow); err != nil {
+		t.Fatal(err)
+	}
+	if refs, _ = AnchorCandidates(root); len(refs) != 1 {
+		t.Fatalf("open run listed: %v", refs)
+	}
+	// an anchored run is not a candidate
+	if err := os.WriteFile(AnchorPath(root, vPoint, vRun), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if refs, _ = AnchorCandidates(root); len(refs) != 0 {
+		t.Fatalf("anchored run listed: %v", refs)
+	}
+}
+
+func TestAnchorableRequiresWitnessClosedHeadMatch(t *testing.T) {
+	root := t.TempDir()
+	closedRun(t, root)
+	lp, pp, ok, why := Anchorable(root, vPoint, vRun)
+	if !ok || lp != ReportedPath(root, vPoint, vRun) || pp != AnchorPath(root, vPoint, vRun) {
+		t.Fatalf("closed+matching: %v %q %q %q", ok, lp, pp, why)
+	}
+
+	// witness not closed
+	open := t.TempDir()
+	b := ingAdmit(t, open)
+	l, _ := chainLines(t, b, "", started(), finished())
+	if err := os.MkdirAll(filepath.Dir(ReportedPath(open, vPoint, vRun)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ReportedPath(open, vPoint, vRun), append(bytes.Join(l, []byte("\n")), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, _ := Anchorable(open, vPoint, vRun); ok {
+		t.Fatal("anchorable with the witness not closed")
+	}
+
+	// FinalHead mismatch: close the witness against a different head
+	mm := t.TempDir()
+	b = ingAdmit(t, mm)
+	l, _ = chainLines(t, b, "", started(), finished())
+	if err := os.MkdirAll(filepath.Dir(ReportedPath(mm, vPoint, vRun)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ReportedPath(mm, vPoint, vRun), append(bytes.Join(l, []byte("\n")), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := OpenWitnessExisting(mm, vPoint, vRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AppendClosed(2, strings.Repeat("0", 64), "workflow_finished"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	if _, _, ok, _ := Anchorable(mm, vPoint, vRun); ok {
+		t.Fatal("anchorable with a mismatched FinalHead")
+	}
+
+	// torn reported tail
+	f, err := os.OpenFile(ReportedPath(root, vPoint, vRun), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"torn":`)
+	_ = f.Close()
+	if _, _, ok, _ := Anchorable(root, vPoint, vRun); ok {
+		t.Fatal("anchorable with a torn reported ledger")
 	}
 }

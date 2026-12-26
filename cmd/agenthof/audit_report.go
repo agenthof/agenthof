@@ -9,6 +9,7 @@ import (
 
 	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/points"
+	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
 // cmdAuditReport implements `audit report --point <p> --run <id>`: verify the
@@ -50,6 +51,14 @@ func cmdAuditReport(args []string, out io.Writer) int {
 		rep := completeness.Check(res.Reported.Events)
 		res.SetCompleteness(rep.Verdict, rep.Detail)
 	}
+	// A point run's anchor proof, when there is one, is checked as a run's is:
+	// offline, and worded no stronger than the evidence.
+	anchorExit := 0
+	anchorLine := ""
+	if av, pinned := verifyPointAnchor(*root, *point, *runID, true, 0); av.Found {
+		anchorLine = sidecar.Lines(av, sidecar.RenderOptions{Pinned: pinned, Offline: true, OfflineOnly: true, RunID: *runID})
+		anchorExit = sidecar.Exit(av)
+	}
 	if *asJSON {
 		b, err := json.MarshalIndent(res, "", "  ")
 		if err != nil {
@@ -59,9 +68,10 @@ func cmdAuditReport(args []string, out io.Writer) int {
 		_, _ = fmt.Fprintln(out, string(b))
 	} else {
 		res.Render(out)
+		_, _ = fmt.Fprint(out, anchorLine)
 	}
 	if res.Failed() {
 		return 1
 	}
-	return 0
+	return anchorExit
 }

@@ -80,7 +80,13 @@ type Verdict struct {
 // readable, decides every record through the one ladder. chain must be
 // ledger.ReadVerify's hash-verified output.
 func Verify(logDir, runID string, chain []ledger.Record, o anchorverify.Options) Verdict {
-	recs, found, err := Read(Path(logDir, runID))
+	return VerifyAt(Path(logDir, runID), runID, chain, o)
+}
+
+// VerifyAt is Verify for a proof at an explicit path, for a run whose proof
+// does not sit beside a flat <runID>.jsonl.
+func VerifyAt(proofPath, runID string, chain []ledger.Record, o anchorverify.Options) Verdict {
+	recs, found, err := Read(proofPath)
 	if err != nil || !found {
 		return Verdict{Found: found, Err: err}
 	}
@@ -103,10 +109,17 @@ func Verify(logDir, runID string, chain []ledger.Record, o anchorverify.Options)
 // decided, because then no key was resolved. key is called at most once here;
 // a caller verifying several runs shares one memoized func across them.
 func VerifyRun(logDir, runID string, key func() (*ecdsa.PublicKey, error), factory anchorverify.Factory, offline bool, timeout time.Duration) (v Verdict, pinned bool) {
+	return VerifyRunAt(filepath.Join(logDir, runID+".jsonl"), Path(logDir, runID), runID, key, factory, offline, timeout)
+}
+
+// VerifyRunAt is VerifyRun for a run whose ledger and proof are at explicit
+// paths: a point run's reported ledger, whose proof sits one directory up.
+// Everything else is as VerifyRun.
+func VerifyRunAt(ledgerPath, proofPath, runID string, key func() (*ecdsa.PublicKey, error), factory anchorverify.Factory, offline bool, timeout time.Duration) (v Verdict, pinned bool) {
 	if !RunIDRE.MatchString(runID) {
 		return Verdict{}, false
 	}
-	if _, err := os.Lstat(Path(logDir, runID)); err != nil {
+	if _, err := os.Lstat(proofPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return Verdict{}, false
 		}
@@ -114,7 +127,7 @@ func VerifyRun(logDir, runID string, key func() (*ecdsa.PublicKey, error), facto
 		// found-but-unreadable verdict discloses nothing to the reader.
 		return Verdict{Found: true, Err: pathFault(runID+Suffix, err)}, false
 	}
-	chain, _, err := ledger.ReadVerify(filepath.Join(logDir, runID+".jsonl"), ledger.Unlocked)
+	chain, _, err := ledger.ReadVerify(ledgerPath, ledger.Unlocked)
 	if err != nil {
 		return Verdict{Found: true, Err: fmt.Errorf("the run ledger %s.jsonl cannot be read to check its anchor: %w", runID, pathUnwrap(err))}, false
 	}
@@ -122,7 +135,7 @@ func VerifyRun(logDir, runID string, key func() (*ecdsa.PublicKey, error), facto
 	if key != nil {
 		resolve = sync.OnceValues(key)
 	}
-	v = Verify(logDir, runID, chain, anchorverify.Options{ResolveKey: resolve, Factory: factory, Offline: offline, Timeout: timeout})
+	v = VerifyAt(proofPath, runID, chain, anchorverify.Options{ResolveKey: resolve, Factory: factory, Offline: offline, Timeout: timeout})
 	if len(v.Results) > 0 {
 		k, _ := resolve() // memoized: resolved inside Decide, never a second read
 		pinned = k != nil

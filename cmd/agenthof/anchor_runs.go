@@ -12,6 +12,7 @@ import (
 	"github.com/agenthof/agenthof/internal/anchor"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/ledger"
+	"github.com/agenthof/agenthof/internal/points"
 	"github.com/agenthof/agenthof/internal/sidecar"
 )
 
@@ -161,6 +162,28 @@ func (s *anchorSession) anchorLedger(ledgerPath, proofPath, id string, reason re
 	}, recorded, ""
 }
 
+// anchorPointRun anchors one point run's reported ledger, once the control
+// plane has closed it with a head the reported ledger still has. The witness
+// ledger's lock — the one Ingest holds — is taken for the pass over the run, so
+// no report can land between the check and the proof; a run whose witness is
+// busy or no longer anchorable is skipped and left for the next pass.
+func (s *anchorSession) anchorPointRun(ref points.RunRef) (outcome runAnchorOutcome, shipped []string, submitFault string) {
+	root := filepath.Dir(s.controlLog)
+	w, err := points.OpenWitnessExisting(root, ref.Point, ref.RunID)
+	if err != nil {
+		_, _ = fmt.Fprintf(s.out, "audit anchor: run %s at point %s: %v; not anchorable now\n", ref.RunID, ref.Point, err)
+		return runNotAnchorable, nil, ""
+	}
+	defer func() { _ = w.Close() }()
+	ledgerPath, proofPath, ok, why := points.Anchorable(root, ref.Point, ref.RunID)
+	if !ok {
+		_, _ = fmt.Fprintf(s.out, "audit anchor: run %s at point %s: %s; not anchorable\n", ref.RunID, ref.Point, why)
+		return runNotAnchorable, nil, ""
+	}
+	outcome, shipped, _, submitFault = s.anchorLedger(ledgerPath, proofPath, ref.RunID, reasonPaths{dir: points.PointDir(root, ref.Point)})
+	return outcome, shipped, submitFault
+}
+
 // anchorRuns is the run-anchoring forms after the shared preamble: the
 // run-anchoring lock (step 6), then the body, then the shipped lines.
 func (s *anchorSession) anchorRuns(o runAnchorOpts) int {
@@ -231,14 +254,38 @@ func (s *anchorSession) anchorPending(logDir string, limit int) int {
 		return 1
 	}
 
+	// The points namespace beside the control ledger follows the flat log
+	// directory, under the same limit: a full log directory cannot starve it.
+	refs, perr := points.AnchorCandidates(filepath.Dir(s.controlLog))
+	if perr != nil {
+		_, _ = fmt.Fprintf(out, "audit anchor: points: %v\n", perr)
+		return 1
+	}
+	var pointRuns []points.RunRef
+	for _, r := range refs {
+		if sidecar.RunIDRE.MatchString(r.RunID) { // the shape every anchor record and reader requires
+			pointRuns = append(pointRuns, r)
+		}
+	}
+	total := len(candidates) + len(pointRuns)
+
 	anchored, skipped, failed, attempts, handled := 0, 0, 0, 0, 0
 	prevSubmitFault := ""
-	for _, id := range candidates {
+	for i := 0; i < total; i++ {
 		if attempts >= limit {
 			break
 		}
 		handled++
-		outcome, shipped, _, submitFault := s.anchorRun(logDir, id)
+		var (
+			outcome     runAnchorOutcome
+			shipped     []string
+			submitFault string
+		)
+		if i < len(candidates) {
+			outcome, shipped, _, submitFault = s.anchorRun(logDir, candidates[i])
+		} else {
+			outcome, shipped, submitFault = s.anchorPointRun(pointRuns[i-len(candidates)])
+		}
 		switch outcome {
 		case runAnchored:
 			anchored++
@@ -268,7 +315,7 @@ func (s *anchorSession) anchorPending(logDir string, limit int) int {
 			prevSubmitFault = submitFault
 		}
 	}
-	remaining := len(candidates) - handled
+	remaining := total - handled
 	_, _ = fmt.Fprintf(out, "pending: %d anchored, %d skipped (not anchorable), %d remaining\n", anchored, skipped, remaining)
 
 	// The head is read once, after the last append, even when this pass
