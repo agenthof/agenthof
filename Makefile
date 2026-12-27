@@ -15,7 +15,7 @@ UNAME_S ?= $(shell uname -s)
 KEEP_FLAG := $(if $(filter 1,$(KEEP)),--keep,)
 
 help:
-	@echo "make install          Build and install the agenthof control-plane CLI (go install ./cmd/agenthof)."
+	@echo "make install          Build and install the agenthof control-plane CLI and the agenthof-tui run viewer."
 	@echo "make build-runtimes   Build and install the operator-side runtimes: refexec, refspawn, refbridge."
 	@echo "make acceptance-podman [KEEP=1]"
 	@echo "    The combined acceptance run on real rootless podman (scripts/e2e-acceptance.sh):"
@@ -101,8 +101,8 @@ help:
 	@echo "    its login shell), NEVER in the macOS host shell."
 
 install:
-	$(GO) install ./cmd/agenthof
-	@echo "installed agenthof (the control-plane CLI) to the Go bin dir — ensure it is on PATH."
+	$(GO) install ./cmd/agenthof ./cmd/agenthof-tui
+	@echo "installed agenthof (the control-plane CLI) and agenthof-tui (the terminal run viewer) to the Go bin dir — ensure it is on PATH."
 
 # The runtimes run on the host and drive rootless podman to create compartments;
 # refbox is not here because it is a container IMAGE, not a binary (build it with

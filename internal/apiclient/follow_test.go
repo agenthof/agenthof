@@ -291,3 +291,27 @@ func TestFollowEvents_ParsePins(t *testing.T) {
 		})
 	}
 }
+
+// onOpen fires once when the server accepts the stream, before any event, and
+// never for a refused request.
+func TestFollowEventsOpen_FiresOnlyOnAccept(t *testing.T) {
+	var opens int
+	order := []string{}
+	c := sseServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "id: 1\ndata: {\"type\":\"a\"}\n\nevent: done\ndata: {\"reason\":\"terminal\",\"integrity\":\"verified\"}\n\n")
+	})
+	_, err := c.FollowEventsOpen(context.Background(), "r-1", 0, func() { opens++; order = append(order, "open") },
+		func(uint64, []byte) error { order = append(order, "event"); return nil })
+	if err != nil || opens != 1 || len(order) != 2 || order[0] != "open" {
+		t.Fatalf("err=%v opens=%d order=%v", err, opens, order)
+	}
+	for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusNotFound} {
+		c := sseServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) })
+		opens = 0
+		_, err := c.FollowEventsOpen(context.Background(), "r-1", 0, func() { opens++ }, func(uint64, []byte) error { return nil })
+		if err == nil || opens != 0 {
+			t.Errorf("status %d: err=%v opens=%d", code, err, opens)
+		}
+	}
+}

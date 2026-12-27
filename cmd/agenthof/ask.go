@@ -14,11 +14,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/artifact"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/identity"
@@ -227,11 +226,11 @@ func cmdAsk(args []string, out, stderr io.Writer) int {
 
 	cpBase := controlPlaneBase(*cpFlag)
 	if cpBase != "" {
-		if code := runControlPlaneStartup(stderr, "ask", cpBase, serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
+		if code := runControlPlaneStartup(stderr, "ask", cpBase, clientenv.ServerBase(*server) != "", *as != "" || *groups != "", clientenv.ServerToken(*token) != "", *controlLog, *verifyKey); code != 0 {
 			return code
 		}
-	} else if base := serverBase(*server); base != "" {
-		tok := serverToken(*token)
+	} else if base := clientenv.ServerBase(*server); base != "" {
+		tok := clientenv.ServerToken(*token)
 		if tok == "" {
 			_, _ = fmt.Fprintln(stderr, "ask: --server needs --token or AGENTHOF_TOKEN")
 			return 2
@@ -607,28 +606,6 @@ func printMenu(out io.Writer, runID string, menu []menuEntry) {
 	}
 }
 
-// sanitizeForTerminal drops control characters other than newline and tab
-// from an untrusted string bound for a terminal, so a contained leaf's answer
-// cannot drive the cursor, recolour, or clear the screen to forge the trust
-// signals around it. It is origin.Clean's rule relaxed to keep the line
-// structure of a real answer (newlines and tabs) and with no length cap. It
-// keeps every graphic rune — IsGraphic, not IsPrint, so non-ASCII spaces like
-// NBSP and the ideographic space survive and French/CJK text is not mangled. A
-// plain-text look-alike is not prevented by this — only escape sequences are.
-func sanitizeForTerminal(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == utf8.RuneError {
-			continue
-		}
-		if r == '\n' || r == '\t' || unicode.IsGraphic(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
 // errNoConfirmation is confirm's report that the input ended with no answer at
 // all: no one was present to decide, which is not a decline.
 var errNoConfirmation = errors.New("no confirmation available")
@@ -926,7 +903,7 @@ func dispatchPick(ctx context.Context, p pickRun, role, workflow string, matched
 	// the contained leaf's answer cannot drive the cursor or forge the receipt
 	// that follows it on stderr.
 	if p.outIsTerminal {
-		body = sanitizeForTerminal(body)
+		body = clientenv.SanitizeForTerminal(body)
 	}
 	_, _ = fmt.Fprintln(p.out, body)
 	if p.served != nil {

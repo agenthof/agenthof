@@ -353,6 +353,48 @@ func (c *Client) GetRun(ctx context.Context, id string) (RunStatus, error) {
 	return st, nil
 }
 
+// ListRuns fetches the runs the caller may see.
+func (c *Client) ListRuns(ctx context.Context) (RunList, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/runs", nil)
+	if err != nil {
+		return RunList{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return RunList{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return RunList{}, statusError(resp, body)
+	}
+	var rl RunList
+	if err := json.Unmarshal(body, &rl); err != nil {
+		return RunList{}, fmt.Errorf("server: malformed answer: %w", err)
+	}
+	return rl, nil
+}
+
+// Events fetches a run's ledger as a one-shot snapshot: the verified
+// prefix, its head, and the verdicts. It does not follow; FollowEvents is
+// the streaming read.
+func (c *Client) Events(ctx context.Context, runID string) (RunEvents, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/runs/"+runID+"/events", nil)
+	if err != nil {
+		return RunEvents{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return RunEvents{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return RunEvents{}, statusError(resp, body)
+	}
+	var re RunEvents
+	if err := json.Unmarshal(body, &re); err != nil {
+		return RunEvents{}, fmt.Errorf("server: malformed answer: %w", err)
+	}
+	return re, nil
+}
+
 // WaitRun polls GetRun every interval until the run is no longer active (running or awaiting approval).
 func (c *Client) WaitRun(ctx context.Context, id string, every time.Duration) (RunStatus, error) {
 	for {
@@ -515,6 +557,13 @@ func (e *RetryableError) Error() string {
 // the client's http.Client with the overall Timeout cleared (keeping its
 // Transport), which would otherwise kill every stream.
 func (c *Client) FollowEvents(ctx context.Context, runID string, fromID uint64, onEvent func(id uint64, raw []byte) error) (FollowClose, error) {
+	return c.FollowEventsOpen(ctx, runID, fromID, nil, onEvent)
+}
+
+// FollowEventsOpen is FollowEvents with onOpen, if non-nil, called once the
+// server has accepted the stream (a 200), before any event, so a viewer can
+// tell a live connection from one that is still being attempted.
+func (c *Client) FollowEventsOpen(ctx context.Context, runID string, fromID uint64, onOpen func(), onEvent func(id uint64, raw []byte) error) (FollowClose, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/v1/runs/"+runID+"/events?follow=1", nil)
 	if err != nil {
 		return FollowClose{}, fmt.Errorf("server: bad request: %w", err)
@@ -545,6 +594,9 @@ func (c *Client) FollowEvents(ctx context.Context, runID string, fromID uint64, 
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 		return FollowClose{}, statusError(resp, body)
+	}
+	if onOpen != nil {
+		onOpen()
 	}
 	return parseFollow(ctx, resp.Body, onEvent)
 }

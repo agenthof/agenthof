@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/identity"
@@ -410,7 +411,7 @@ func cmdConfigAdopt(args []string, out io.Writer) int {
 	// p6. The snapshot, outside any lock.
 	var snap apiclient.ConfigSnapshot
 	if *server != "" {
-		warnInsecureServer(*server, os.Stderr)
+		clientenv.WarnInsecureServer(*server, os.Stderr)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		s, err := apiclient.New(*server, bearer, nil).PullConfig(ctx)
 		cancel()

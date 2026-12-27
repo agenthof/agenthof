@@ -24,6 +24,7 @@ import (
 	"github.com/agenthof/agenthof/internal/audit"
 	"github.com/agenthof/agenthof/internal/authz"
 	"github.com/agenthof/agenthof/internal/broker"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
@@ -313,8 +314,8 @@ func cmdApply(args []string, out io.Writer) int {
 		return 2
 	}
 
-	if base := serverBase(*server); base != "" {
-		tok := serverToken(*token)
+	if base := clientenv.ServerBase(*server); base != "" {
+		tok := clientenv.ServerToken(*token)
 		if tok == "" {
 			_, _ = fmt.Fprintln(out, "apply: --server needs --token or AGENTHOF_TOKEN")
 			return 2
@@ -1016,11 +1017,11 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 
 	cpBase := controlPlaneBase(*cpFlag)
 	if cpBase != "" {
-		if code := runControlPlaneStartup(out, "run", cpBase, serverBase(*server) != "", *as != "" || *groups != "", serverToken(*token) != "", *controlLog, *verifyKey); code != 0 {
+		if code := runControlPlaneStartup(out, "run", cpBase, clientenv.ServerBase(*server) != "", *as != "" || *groups != "", clientenv.ServerToken(*token) != "", *controlLog, *verifyKey); code != 0 {
 			return code
 		}
-	} else if base := serverBase(*server); base != "" {
-		tok := serverToken(*token)
+	} else if base := clientenv.ServerBase(*server); base != "" {
+		tok := clientenv.ServerToken(*token)
 		if tok == "" {
 			_, _ = fmt.Fprintln(out, "run: --server needs --token or AGENTHOF_TOKEN")
 			return 2
@@ -1187,7 +1188,7 @@ func cmdRun(args []string, out, stderr io.Writer) int {
 // usage mistake is 2, a refusal of the host's state is 1. Nothing has been
 // recorded or sent when it refuses.
 func runControlPlaneStartup(out io.Writer, cmd, cpBase string, serverSet, asSet, tokenSet bool, controlLog, verifyKey string) int {
-	warnInsecureServer(cpBase, os.Stderr)
+	clientenv.WarnInsecureServer(cpBase, os.Stderr)
 	if serverSet || asSet {
 		err := controlPlaneStartupCheck(serverSet, asSet, true, true)
 		_, _ = fmt.Fprintf(out, "%s: %v\n", cmd, err)
@@ -1487,7 +1488,7 @@ func cmdAudit(args []string, out io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if base := serverBase(*server); base != "" {
+	if base := clientenv.ServerBase(*server); base != "" {
 		// A pinned key is a trust input, not a path hint: silently ignoring
 		// the pin the operator named would let them believe a verdict they
 		// did not get.
@@ -1495,10 +1496,10 @@ func cmdAudit(args []string, out io.Writer) int {
 			_, _ = fmt.Fprintln(out, "audit: --anchor-key is local-only; the server pins anchor.pub beside its own ledger")
 			return 2
 		}
-		tok := serverToken(*token)
+		tok := clientenv.ServerToken(*token)
 		// A point run is read through the admitted-invoker gate; an id the
 		// server does not know as one is a plain run, audited as before.
-		warnInsecureServer(base, os.Stderr)
+		clientenv.WarnInsecureServer(base, os.Stderr)
 		if outcome, code := auditPointRun(base, tok, runID, out); outcome != pointRunNotPoint {
 			return code
 		}
@@ -2441,7 +2442,7 @@ func cmdInvestigate(args []string, out io.Writer) int {
 		f.Until = &t
 	}
 
-	if base := serverBase(*server); base != "" {
+	if base := clientenv.ServerBase(*server); base != "" {
 		// A pinned key is a trust input, not a path hint: --log-dir and
 		// --control-log yield to the server's own answer, but silently
 		// ignoring a pin the operator named would let them believe a verdict
@@ -2457,7 +2458,7 @@ func cmdInvestigate(args []string, out io.Writer) int {
 		if f.Until != nil {
 			q.Until = f.Until.Format(time.RFC3339)
 		}
-		return investigateViaServer(base, serverToken(*token), q, *jsonOut, out)
+		return investigateViaServer(base, clientenv.ServerToken(*token), q, *jsonOut, out)
 	}
 
 	res, err := investigate.Timeline(*logDir, *controlLog, f, investigateOptions(*controlLog, *anchorKey))

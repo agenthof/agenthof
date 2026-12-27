@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/artifact"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/completeness"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/engine"
@@ -1461,7 +1462,7 @@ func TestSanitizeForTerminalKeepsTextDropsEscapes(t *testing.T) {
 	// The ESC (0x1b) and the carriage return (0x0d) are dropped; the "[2J"
 	// left behind is inert text once its ESC is gone. Non-ASCII spaces (NBSP,
 	// the ideographic space) and CJK text survive — IsGraphic, not IsPrint.
-	got := sanitizeForTerminal("line one\n\tindented\x1b[2Jcleared\rpast café　日本語")
+	got := clientenv.SanitizeForTerminal("line one\n\tindented\x1b[2Jcleared\rpast café　日本語")
 	if want := "line one\n\tindented[2Jclearedpast café　日本語"; got != want {
 		t.Fatalf("sanitize = %q, want %q", got, want)
 	}

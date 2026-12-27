@@ -311,6 +311,13 @@ The governed core is real and runnable today:
   (or `apply`, which includes it), served only when its bytes hash as the
   installed pointer and the control ledger records the install that put it
   there, re-applies to the same hash, and — as a read — is not recorded.
+- **A read-first terminal client** — `agenthof-tui` is a separate binary that
+  is a pure client of `serve`: it lists runs, opens one, follows its events
+  live over the streaming endpoint, and shows its audit text, receipt and
+  answer, with the server's integrity and completeness verdict. `--plain`
+  prints the same for a non-terminal. It takes an already-issued bearer token
+  (`--token` or `AGENTHOF_TOKEN`) and is read-only; the engine binary does not
+  link the terminal UI libraries.
 - **Asking over the served API, with the human in the loop** — the `ask`
   orchestrator is also reachable through `serve`: `agenthof ask --server`
   drives a governed run over the HTTP door under the caller's own OIDC

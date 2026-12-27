@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/origin"
@@ -43,7 +44,7 @@ func wireGrantRequest(r grantRequest) apiclient.GrantRequest {
 // it commits. Everything the server says is sanitised before it is printed.
 func grantViaServer(base, token string, req grantRequest, accept, ifInstalled string, out io.Writer) int {
 	verb := req.verb
-	warnInsecureServer(base, os.Stderr)
+	clientenv.WarnInsecureServer(base, os.Stderr)
 	acceptWire := ""
 	if accept != "" {
 		acceptWire = "sha256:" + accept

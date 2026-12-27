@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/engine"
 	"github.com/agenthof/agenthof/internal/receipt"
 )
@@ -28,12 +29,12 @@ func cmdReceipt(args []string, out io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if base := serverBase(*server); base != "" {
+	if base := clientenv.ServerBase(*server); base != "" {
 		if *asJSON {
 			_, _ = fmt.Fprintln(out, "receipt: --json is local-only; the server sends both forms, the client prints the text")
 			return 2
 		}
-		return receiptViaServer(base, serverToken(*token), runID, out)
+		return receiptViaServer(base, clientenv.ServerToken(*token), runID, out)
 	}
 	// Only an ask-orchestrator run has a receipt. Refuse a leaf or any non-ask
 	// run id rather than render a misleading "receipt for ask <id>". The run's
