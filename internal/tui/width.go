@@ -6,24 +6,29 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
+// The measure in this file is the viewer's estimate of how many terminal cells
+// text takes. It decides where a row is cut and where prose breaks, and
+// nothing more. It is not a bound: a terminal draws by its own width table,
+// which differs between terminals and Unicode versions, and no table here can
+// be sure to match it. What keeps a row on one screen row, and untrusted text
+// out of column 0, is that the viewer emits its own rows unwrapped (see frame)
+// with the terminal's autowrap off (see Run); a wrong estimate costs a row its
+// tail at the right edge, or leaves it short of the edge.
+
 // cellCond measures with East-Asian-ambiguous runes counted as two cells, the
 // wider of the two ways a terminal may draw them.
 var cellCond = &runewidth.Condition{EastAsianWidth: true}
 
-// wideFloor is the first rune that can be drawn wide, or take part in a
-// cluster that is. Everything below it (ASCII, Latin, combining marks) is
-// narrow or zero-width in every width table.
+// wideFloor is the first rune the Unicode width tables mark wide. Below it a
+// rune is narrow, zero-width or ambiguous in the tables in common use, and
+// cellCond counts the ambiguous ones as two.
 const wideFloor = 0x1100
 
-// runeCells is the number of terminal cells one rune is charged. Every rune at
-// or above wideFloor is charged two, whatever any width table says, so the
-// charge never falls below the cell width a terminal with a newer Unicode
-// table gives it nor below the grapheme-cluster width the viewport's own
-// re-wrap uses. Below wideFloor it is at least one (combining marks and
-// joiners included). It may over-count, which only truncates a row early. A
-// row cut to the viewport width by this measure is therefore never re-wrapped,
-// so no continuation row can start at column 0. Runes are summed one by one
-// with no grapheme clustering.
+// runeCells is the number of terminal cells one rune is estimated to take.
+// The estimate leans wide, so that a row is more likely cut early than drawn
+// past the edge: every rune at or above wideFloor counts two, and every rune
+// below it at least one (combining marks included). Runes are summed one by
+// one, with no grapheme clustering.
 func runeCells(r rune) int {
 	if r >= wideFloor {
 		return 2
@@ -31,7 +36,7 @@ func runeCells(r rune) int {
 	return max(cellCond.RuneWidth(r), 1)
 }
 
-// cellWidth is the conservative on-screen width of s, in terminal cells.
+// cellWidth is the estimated on-screen width of s, in terminal cells.
 func cellWidth(s string) int {
 	n := 0
 	for _, r := range s {

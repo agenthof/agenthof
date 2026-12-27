@@ -92,7 +92,7 @@ func plainSnapshot(ctx context.Context, client *apiclient.Client, runID, status 
 // "complete" and no anchor problem is clean.
 func plainVerdict(errw io.Writer, runID string, o CloseOutcome) int {
 	if o.Kind == KindClosed || o.Kind == KindNoVerdict {
-		if o.Kind == KindClosed && !isClean(o) && anchorProblem(o) {
+		if o.Kind == KindClosed && anchorProblem(o) {
 			_, _ = fmt.Fprintf(errw, "verdict: unverified anchor %s\n", oneLine(o.Anchor))
 		} else if o.Kind == KindClosed {
 			_, _ = fmt.Fprintf(errw, "verdict: %s %s\n", oneLine(o.Integrity), oneLine(o.Completeness))

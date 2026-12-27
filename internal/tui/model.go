@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -45,7 +46,7 @@ func (v viewMode) String() string {
 }
 
 // Styles. Only the verdict region uses green, and only for a verified and
-// complete run; nothing in the event viewport is coloured.
+// complete run; nothing in the body is coloured.
 var (
 	titleStyle    = lipgloss.NewStyle().Bold(true)
 	dimStyle      = lipgloss.NewStyle().Faint(true)
@@ -120,12 +121,16 @@ type Model struct {
 	status   string
 	role, wf string
 	mode     viewMode
-	vp       viewport.Model
-	lines    []string // rendered event lines, gutter-led
-	sub      []string // body of the audit/receipt/answer view
-	subNote  string   // mapped not-available state for that view
-	outcome  *CloseOutcome
-	unterm   bool
+	// vp keeps the scroll position and its keys only. It is given a line
+	// count, never the text, and its own View is never used: it re-wraps
+	// what it is given by a measure of its own.
+	vp      viewport.Model
+	lines   []string // rendered event lines, gutter-led
+	sub     []string // body of the audit/receipt/answer view
+	subNote string   // mapped not-available state for that view
+	rows    []string // the body as drawn: one screen row each, gutter-led
+	outcome *CloseOutcome
+	unterm  bool
 	// statusOK: the run's status was read after its verdict and is not
 	// incomplete. statusBad: that read failed. Green needs statusOK.
 	statusOK, statusBad bool
@@ -146,7 +151,7 @@ func New(ctx context.Context, client *apiclient.Client, runID string) Model {
 	l.DisableQuitKeybindings()
 	l.SetShowStatusBar(false)
 	m := Model{ctx: ctx, client: client, width: 80, height: 24, list: l, listLoad: true}
-	m.vp = viewport.New(80, 10)
+	m.vp = viewport.New(0, 0)
 	if runID != "" {
 		m.beginDetail(runID)
 	}
@@ -220,6 +225,7 @@ func (m *Model) beginDetail(runID string) {
 	m.statusOK, m.statusBad = false, false
 	m.live, m.retrying, m.retryErr = false, false, nil
 	m.loadErr, m.loading = "", true
+	m.rows = nil
 	m.vp.SetContent("")
 	m.vp.GotoTop()
 }
@@ -508,12 +514,21 @@ func (m Model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// bodyLines splits server text into lines, sanitized. They are wrapped and
-// gutter-led when drawn.
+// bodyLines splits server text into lines. The sanitizer drops every control,
+// format, line-separator, private-use and unassigned rune; what is left of
+// the white space - a tab, or a no-break, em or ideographic space - becomes
+// U+0020 (four for a tab), so a line holds no blank that moves the cursor or
+// that one width table measures differently from another. The lines are
+// wrapped and gutter-led when drawn.
 func bodyLines(text string) []string {
 	text = clientenv.SanitizeForTerminal(text)
 	text = strings.ReplaceAll(text, "\t", "    ")
-	text = strings.ReplaceAll(text, "\r", "")
+	text = strings.Map(func(r rune) rune {
+		if r != '\n' && unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, text)
 	return strings.Split(strings.TrimRight(text, "\n"), "\n")
 }
 
@@ -567,9 +582,10 @@ func describeSubError(mode viewMode, err error) string {
 	return describeLoadError(err)
 }
 
-// fit truncates a line to the given display width, so the terminal can never
-// wrap one row's content onto a fresh row. Wrapped text is the one way an
-// event row could end up looking like a line of the verdict region.
+// fit cuts a header or status row to the given width by the viewer's own cell
+// estimate (see runeCells), so a long row ends in an ellipsis instead of
+// running off the edge. It is a layout aid, not what keeps a row on one screen
+// row: that is frame, and the terminal's autowrap being off (see Run).
 func fit(s string, w int) string {
 	if w < 1 {
 		w = 1
@@ -577,42 +593,49 @@ func fit(s string, w int) string {
 	return truncateCells(s, w, "…")
 }
 
-// refreshBody rebuilds the viewport content for the current mode. follow
-// keeps the view pinned to the newest line when it was already at the end.
+// bodyRow is the one place a body row is made: the gutter, then the text cut
+// to what is left of the width. The gutter is never cut, whatever the width,
+// so no text from an event or a sub-view body can lead a row.
+func bodyRow(text string, width int) string {
+	return eventGutter + truncateCells(text, max(width-len(eventGutter), 0), "…")
+}
+
+// refreshBody rebuilds the body rows for the current mode. follow keeps the
+// view pinned to the newest row when it was already at the end.
 func (m *Model) refreshBody(follow bool) {
 	atEnd := m.vp.AtBottom()
-	src := m.lines
-	if m.mode != modeEvents {
-		src = m.sub
-	}
-	rows := make([]string, 0, len(src)+1)
-	for _, l := range src {
-		if m.mode == modeEvents {
-			// An event row is cut to the width, never wrapped.
-			rows = append(rows, fit(l, m.vp.Width))
-			continue
+	var rows []string
+	if m.mode == modeEvents {
+		rows = make([]string, 0, len(m.lines))
+		for _, l := range m.lines {
+			// An event row is cut to the width, never wrapped. The stored line
+			// is the one plain mode prints, gutter included; the row builder
+			// owns the gutter.
+			rows = append(rows, bodyRow(strings.TrimPrefix(l, eventGutter), m.width))
 		}
-		// Prose is wrapped, with the gutter on every continuation row so no
-		// wrapped row can start the way the verdict line does.
-		for _, part := range wrapCells(l, m.vp.Width-len(eventGutter)) {
-			rows = append(rows, fit(eventGutter+part, m.vp.Width))
+	} else {
+		// Prose is wrapped here, with the gutter on every continuation row.
+		for _, l := range m.sub {
+			for _, part := range wrapCells(l, m.width-len(eventGutter)) {
+				rows = append(rows, bodyRow(part, m.width))
+			}
+		}
+		if m.subNote != "" {
+			rows = append(rows, bodyRow("-- "+m.subNote, m.width))
 		}
 	}
-	if m.mode != modeEvents && m.subNote != "" {
-		rows = append(rows, fit("-- "+m.subNote, m.vp.Width))
-	}
-	m.vp.SetContent(strings.Join(rows, "\n"))
-	if follow && atEnd {
+	m.rows = rows
+	// The viewport learns how many rows there are, and nothing else.
+	m.vp.SetContent(strings.Repeat("\n", max(len(rows)-1, 0)))
+	if (follow && atEnd) || m.vp.PastBottom() {
 		m.vp.GotoBottom()
 	}
 }
 
-// relayout sizes the viewport between the header and the status region.
+// relayout sizes the body between the header and the status region.
 func (m *Model) relayout() {
 	m.list.SetSize(m.width, max(m.height-1, 1))
-	m.vp.Width = max(m.width, 1)
-	h := m.height - len(m.headerLines()) - len(m.statusLines())
-	m.vp.Height = max(h, 1)
+	m.vp.Height = max(m.height-len(m.headerLines())-len(m.statusLines()), 0)
 	m.refreshBody(false)
 }
 
@@ -663,15 +686,55 @@ func (m Model) statusLines() []string {
 	return append(out, dimStyle.Render(fit("e events  a audit  r receipt  n answer  esc runs  q quit", m.width)))
 }
 
-// bodyRows is the viewport's rows with the viewport's own right padding
-// removed. The viewport pads each row to the width by its grapheme-cluster
-// width, which can undercount a row of wide runes and push the padding past
-// the edge, so a padded row could wrap; the rows themselves are already cut to
-// the width by cell count.
-func (m Model) bodyRows() []string {
-	rows := strings.Split(m.vp.View(), "\n")
+// visibleRows is the part of the body on screen: the rows from the scroll
+// position on, padded with empty rows to the body's height.
+func (m Model) visibleRows() []string {
+	h := m.vp.Height
+	out := make([]string, h)
+	off := min(max(m.vp.YOffset, 0), max(len(m.rows)-h, 0))
+	copy(out, m.rows[off:])
+	return out
+}
+
+// oneRow keeps what a style renderer returned to a single screen row.
+func oneRow(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// frame is the detail screen: the header, the body, then the status region,
+// as exactly m.height rows, each one screen row. This is what keeps untrusted
+// text from counterfeiting the closing line, and it does not rest on any width
+// table:
+//
+//   - The body rows are built here (bodyRow), each led by the gutter, and are
+//     emitted as they are. No widget or style renderer wraps, pads or re-flows
+//     them, so the frame cannot gain a row and no body row can start with
+//     anything but the gutter. The header and status rows are led by the
+//     viewer's own words and are held to one row each.
+//   - The only row that starts with "== " is the closing line statusLines
+//     builds from the close outcome.
+//   - On the way to the screen nothing wraps a row either. The program's
+//     renderer cuts a row it measures wider than the terminal and never
+//     continues one. Run turns the terminal's autowrap off, so a row the
+//     terminal draws wider than runeCells estimated is clipped at the right
+//     edge rather than continued on the next row at column 0. The estimate
+//     therefore only decides where a row is cut and where prose breaks. Run
+//     says what this leaves out.
+//
+// A terminal too short for the header and the status region loses rows from
+// the top, so the status region is the last to go.
+func (m Model) frame() []string {
+	rows := append([]string{}, m.headerLines()...)
+	rows = append(rows, m.visibleRows()...)
+	rows = append(rows, m.statusLines()...)
+	if extra := len(rows) - m.height; extra > 0 {
+		rows = rows[extra:]
+	}
 	for i, r := range rows {
-		rows[i] = strings.TrimRight(r, " ")
+		rows[i] = oneRow(r)
 	}
 	return rows
 }
@@ -681,10 +744,7 @@ func (m Model) View() string {
 	if m.screen == screenList {
 		return m.listView()
 	}
-	parts := append([]string{}, m.headerLines()...)
-	parts = append(parts, m.bodyRows()...)
-	parts = append(parts, m.statusLines()...)
-	return strings.Join(parts, "\n")
+	return strings.Join(m.frame(), "\n")
 }
 
 func (m Model) listView() string {

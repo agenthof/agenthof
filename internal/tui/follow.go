@@ -141,7 +141,7 @@ func closingLine(o CloseOutcome) string {
 		if o.BrokenLine > 0 {
 			s += fmt.Sprintf(", broken at line %d", o.BrokenLine)
 		}
-		if o.Anchor == apiclient.AnchorMismatch || o.Anchor == apiclient.AnchorUnverifiable {
+		if anchorProblem(o) {
 			s += ", anchor " + oneLine(o.Anchor)
 		}
 		return s + " [" + verdictScope + "]"

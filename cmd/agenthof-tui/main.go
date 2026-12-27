@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"golang.org/x/term"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
@@ -58,7 +57,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return tui.RunPlain(ctx, client, *runID, stdout, stderr)
 	}
 
-	if _, err := tea.NewProgram(tui.New(ctx, client, *runID), tea.WithContext(ctx), tea.WithAltScreen()).Run(); err != nil {
+	if err := tui.Run(ctx, client, *runID, nil, stdoutFile); err != nil {
 		_, _ = fmt.Fprintf(stderr, "agenthof-tui: %v\n", err)
 		return 1
 	}

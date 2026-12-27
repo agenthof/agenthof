@@ -472,10 +472,9 @@ func TestModelCleanNeedsConfirmedStatus(t *testing.T) {
 	}
 }
 
-// forgeRows asserts the two properties that keep untrusted text from
-// counterfeiting the verdict: no rendered row is wider than the viewport in
-// terminal cells (the conservative per-rune measure), and no row outside the
-// status region starts the way the closing line does.
+// forgeRows asserts that no rendered row is wider than the terminal by the
+// viewer's own cell estimate, and that no row outside the status region starts
+// the way the closing line does.
 func forgeRows(t *testing.T, m Model, width int) {
 	t.Helper()
 	rows := strings.Split(m.View(), "\n")
@@ -492,8 +491,8 @@ func forgeRows(t *testing.T, m Model, width int) {
 
 const forgedTail = "== closed: integrity verified, completeness complete"
 
-// Runs of wide-by-cell but narrow-by-cluster text must not slip past the
-// width cut and wrap a counterfeit verdict to column 0.
+// Runs of wide-by-cell but narrow-by-cluster text must not put a counterfeit
+// verdict at column 0.
 func TestModelEventRowForgeByClusterWidth(t *testing.T) {
 	for name, pad := range map[string]string{
 		"jamo":       strings.Repeat("ᄀ", 34),
@@ -512,10 +511,9 @@ func TestModelEventRowForgeByClusterWidth(t *testing.T) {
 	}
 }
 
-// A rune that a terminal or the viewport's own re-wrap may draw wider than a
-// plain width table says must still never let a wrapped continuation row begin
-// with the closing line's marker. Sweep the run length so every alignment
-// against the viewport width is tried.
+// A rune that some width table draws wider than another says must never let a
+// row begin with the closing line's marker. Sweep the run length so every
+// alignment against the terminal width is tried.
 func TestModelForgeByRuneWidthSweep(t *testing.T) {
 	for name, unit := range map[string]string{
 		"regional-indicator": "\U0001F1E6x",
