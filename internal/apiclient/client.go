@@ -353,6 +353,26 @@ func (c *Client) GetRun(ctx context.Context, id string) (RunStatus, error) {
 	return st, nil
 }
 
+// ListRuns fetches the runs the caller may see.
+func (c *Client) ListRuns(ctx context.Context) (RunList, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/runs", nil)
+	if err != nil {
+		return RunList{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return RunList{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return RunList{}, statusError(resp, body)
+	}
+	var rl RunList
+	if err := json.Unmarshal(body, &rl); err != nil {
+		return RunList{}, fmt.Errorf("server: malformed answer: %w", err)
+	}
+	return rl, nil
+}
+
 // WaitRun polls GetRun every interval until the run is no longer active (running or awaiting approval).
 func (c *Client) WaitRun(ctx context.Context, id string, every time.Duration) (RunStatus, error) {
 	for {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -445,5 +446,28 @@ func TestCursorReadsIndexAndHead(t *testing.T) {
 		if _, err := c.Cursor(context.Background(), "r-1a", "pt"); !errors.As(err, &re) {
 			t.Errorf("%d = %v", c503, err)
 		}
+	}
+}
+
+func TestListRunsDecodesRunList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/runs" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"runs":[{"run_id":"r-aa","status":"active"},{"run_id":"r-bb","status":"succeeded"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	got, err := New(srv.URL, "tok", srv.Client()).ListRuns(context.Background())
+	want := RunList{Runs: []RunSummary{{RunID: "r-aa", Status: "active"}, {RunID: "r-bb", Status: "succeeded"}}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got=%+v err=%v", got, err)
+	}
+	if _, err := New(srv.URL, "wrong", srv.Client()).ListRuns(context.Background()); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("401 → ErrUnauthorized: %v", err)
 	}
 }
