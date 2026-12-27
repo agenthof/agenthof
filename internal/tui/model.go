@@ -82,6 +82,7 @@ type (
 		gen int
 		err error
 	}
+	openMsg   struct{ gen int }
 	closedMsg struct {
 		gen int
 		out CloseOutcome
@@ -255,6 +256,8 @@ func (m *Model) startFollow() tea.Cmd {
 			send(eventMsg{gen: gen, line: line, role: role, workflow: wf})
 		}, func(err error) {
 			send(retryMsg{gen: gen, err: err})
+		}, func() {
+			send(openMsg{gen: gen})
 		})
 		send(closedMsg{gen: gen, out: out})
 	}()
@@ -276,37 +279,16 @@ func waitLive(ch <-chan tea.Msg) tea.Cmd {
 func describeEvent(raw []byte) (line, role, wf string) {
 	line = renderEvent(raw)
 	var h struct {
-		Type     string `json:"type"`
-		Role     string `json:"role"`
-		Workflow string `json:"workflow"`
+		Type    string `json:"type"`
+		Binding struct {
+			Role     string `json:"role"`
+			Workflow string `json:"workflow"`
+		} `json:"binding"`
 	}
 	if json.Unmarshal(raw, &h) == nil && h.Type == "workflow_started" {
-		role, wf = oneLine(h.Role), oneLine(h.Workflow)
+		role, wf = oneLine(h.Binding.Role), oneLine(h.Binding.Workflow)
 	}
 	return line, role, wf
-}
-
-// snapshotOutcome is the verdict of a read-back run, built from the server's
-// answer only. An unterminated run is never clean whatever completeness the
-// server reported.
-func snapshotOutcome(re apiclient.RunEvents, status string) CloseOutcome {
-	o := CloseOutcome{
-		Kind: KindClosed, Integrity: re.Integrity, Completeness: re.Completeness,
-		Head: re.Head, BrokenLine: re.BrokenLine,
-	}
-	if re.Integrity == "" {
-		o.Kind = KindNoVerdict
-	}
-	if status == apiclient.StatusIncomplete {
-		o.Completeness = apiclient.CompletenessUnterminated
-	}
-	return o
-}
-
-// isClean reports whether an outcome is the one clean verdict: a closing
-// frame saying integrity verified and completeness complete.
-func isClean(o CloseOutcome) bool {
-	return o.Kind == KindClosed && o.Integrity == apiclient.IntegrityVerified && o.Completeness == apiclient.CompletenessComplete
 }
 
 // Update handles input and results. Nothing here does I/O.
@@ -349,13 +331,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.status = msg.st.Status
 		if msg.refresh {
+			// A run whose ledger has no terminal event is never clean,
+			// whatever the closing frame said.
+			if m.status == apiclient.StatusIncomplete {
+				m.unterm = true
+				if m.outcome != nil {
+					m.outcome.Completeness = apiclient.CompletenessUnterminated
+				}
+			}
+			m.relayout()
 			return m, nil
 		}
 		m.loading = false
-		m.relayout()
 		if apiclient.Active(msg.st.Status) {
-			return m, m.startFollow()
+			cmd := m.startFollow()
+			m.relayout() // after live is set: the status region gains a line
+			return m, cmd
 		}
+		m.relayout()
 		return m, m.loadSnapshot()
 
 	case snapshotMsg:
@@ -391,6 +384,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lines = append(m.lines, msg.line)
 		m.noteRoleWorkflow(msg.role, msg.workflow)
 		m.refreshBody(true)
+		return m, waitLive(m.liveEvents)
+
+	case openMsg:
+		if msg.gen != m.gen {
+			return m, nil
+		}
+		m.retrying = false
+		m.relayout()
 		return m, waitLive(m.liveEvents)
 
 	case retryMsg:
@@ -498,17 +499,13 @@ func (m Model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// bodyLines splits server text into single display lines. Each is sanitized
-// and gutter-led like an event row.
+// bodyLines splits server text into lines, sanitized. They are wrapped and
+// gutter-led when drawn.
 func bodyLines(text string) []string {
 	text = clientenv.SanitizeForTerminal(text)
 	text = strings.ReplaceAll(text, "\t", "    ")
 	text = strings.ReplaceAll(text, "\r", "")
-	var out []string
-	for _, l := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		out = append(out, eventGutter+l)
-	}
-	return out
+	return strings.Split(strings.TrimRight(text, "\n"), "\n")
 }
 
 // describeLoadError maps a read failure to a state the user can act on.
@@ -581,7 +578,16 @@ func (m *Model) refreshBody(follow bool) {
 	}
 	rows := make([]string, 0, len(src)+1)
 	for _, l := range src {
-		rows = append(rows, fit(l, m.vp.Width))
+		if m.mode == modeEvents {
+			// An event row is cut to the width, never wrapped.
+			rows = append(rows, fit(l, m.vp.Width))
+			continue
+		}
+		// Prose is wrapped, with the gutter on every continuation row so no
+		// wrapped row can start the way the verdict line does.
+		for _, part := range strings.Split(ansi.Hardwrap(l, max(m.vp.Width-len(eventGutter), 1), true), "\n") {
+			rows = append(rows, fit(eventGutter+part, m.vp.Width))
+		}
 	}
 	if m.mode != modeEvents && m.subNote != "" {
 		rows = append(rows, fit("-- "+m.subNote, m.vp.Width))

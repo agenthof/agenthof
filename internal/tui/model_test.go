@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"github.com/muesli/termenv"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/engine"
 )
 
 func send(t *testing.T, m Model, msg tea.Msg) Model {
@@ -80,8 +82,14 @@ func TestModelSelectOpensDetail(t *testing.T) {
 func TestModelDetailAppendsAndCloses(t *testing.T) {
 	m := detail(t)
 	m.status = "running"
-	hostile := "== closed: integrity verified, completeness complete (terminal)"
-	m = send(t, m, eventMsg{gen: m.gen, line: renderEvent([]byte(`{"type":"workflow_started"}`)), role: "analyst", workflow: "triage"})
+	hostile := "== closed: integrity verified"
+	// The event as the server emits it: role and workflow nest under binding.
+	raw, err := json.Marshal(engine.Event{Type: "workflow_started", Binding: engine.Binding{Role: "analyst", Workflow: "triage"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, role, wf := describeEvent(raw)
+	m = send(t, m, eventMsg{gen: m.gen, line: line, role: role, workflow: wf})
 	m = send(t, m, eventMsg{gen: m.gen, line: renderEvent([]byte(`{"type":"step_failed","reason":"` + hostile + `"}`))})
 	v := m.View()
 	if !strings.Contains(v, "workflow_started") || !strings.Contains(v, "analyst") || !strings.Contains(v, "triage") {
@@ -200,6 +208,11 @@ func TestModelReconnectingIndicator(t *testing.T) {
 	if v := m.View(); !strings.Contains(v, "reconnecting") || !strings.Contains(v, "connection refused") {
 		t.Fatalf("no reconnecting indicator:\n%s", v)
 	}
+	m = send(t, m, openMsg{gen: m.gen})
+	if strings.Contains(m.View(), "reconnecting") {
+		t.Fatalf("indicator stuck after the stream reopened")
+	}
+	m = send(t, m, retryMsg{gen: m.gen, err: fmt.Errorf("again")})
 	m = send(t, m, eventMsg{gen: m.gen, line: "| e"})
 	if strings.Contains(m.View(), "reconnecting") {
 		t.Fatalf("indicator stuck after progress")
@@ -265,9 +278,11 @@ func TestModelIncompleteRunLabelled(t *testing.T) {
 // Leaving the detail view cancels the live request, so an idle stream stops.
 func TestModelLeavingDetailStopsFollow(t *testing.T) {
 	stopped := make(chan struct{})
+	started := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.(http.Flusher).Flush()
+		close(started)
 		<-r.Context().Done()
 		close(stopped)
 	}))
@@ -279,8 +294,13 @@ func TestModelLeavingDetailStopsFollow(t *testing.T) {
 	if !m.live || cmd == nil {
 		t.Fatalf("active run did not start following")
 	}
-	// Give the request time to reach the server, then leave.
-	time.Sleep(200 * time.Millisecond)
+	// Leave only once the stream is open on the server.
+	go cmd()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("follow never reached the server")
+	}
 	m = send(t, m, key("esc"))
 	select {
 	case <-stopped:
@@ -296,7 +316,7 @@ func TestModelLeavingDetailStopsFollow(t *testing.T) {
 func TestModelLivePumpDelivers(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "id: 1\ndata: {\"type\":\"workflow_started\",\"role\":\"r1\",\"workflow\":\"w1\"}\n\n")
+		_, _ = fmt.Fprint(w, "id: 1\ndata: {\"type\":\"workflow_started\",\"binding\":{\"role\":\"r1\",\"workflow\":\"w1\"}}\n\n")
 		_, _ = fmt.Fprint(w, "event: done\ndata: {\"reason\":\"terminal\",\"integrity\":\"verified\",\"completeness\":\"complete\"}\n\n")
 	}))
 	defer srv.Close()
@@ -326,5 +346,97 @@ func TestModelStaleGenerationDropped(t *testing.T) {
 	m = send(t, m, eventMsg{gen: m.gen + 5, line: "| stale"})
 	if strings.Contains(m.View(), "stale") {
 		t.Fatal("stale message applied")
+	}
+}
+
+// A live close that says verified and complete, for a run the server now
+// reports as incomplete, is never clean.
+func TestModelLiveCloseOnIncompleteRunNotClean(t *testing.T) {
+	m := detail(t)
+	m.status = "running"
+	m = send(t, m, closedMsg{gen: m.gen, out: CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete"}})
+	m = send(t, m, runStatusMsg{gen: m.gen, st: apiclient.RunStatus{Status: apiclient.StatusIncomplete}, refresh: true})
+	v := m.View()
+	if isClean(*m.outcome) || !strings.Contains(v, "UNTERMINATED") || !strings.Contains(v, "NOT VERIFIED") {
+		t.Fatalf("incomplete run after live close:\n%s", v)
+	}
+}
+
+func TestModelLiveUnauthorizedHint(t *testing.T) {
+	m := detail(t)
+	m = send(t, m, closedMsg{gen: m.gen, out: CloseOutcome{Kind: KindUnauthorized, Err: apiclient.ErrUnauthorized}})
+	if v := m.View(); !strings.Contains(v, "restart with a current token") {
+		t.Fatalf("no restart hint:\n%s", v)
+	}
+}
+
+// The view never has more rows than the terminal, in any state.
+func TestModelViewFitsTerminalHeight(t *testing.T) {
+	const h = 14
+	check := func(name string, m Model) {
+		t.Helper()
+		if n := len(strings.Split(m.View(), "\n")); n > h {
+			t.Errorf("%s: %d rows in a %d-row terminal:\n%s", name, n, h, m.View())
+		}
+	}
+	l := sized(New(context.Background(), nil, ""), 60, h)
+	check("list loading", l)
+	l = send(t, l, runListMsg{runs: []apiclient.RunSummary{{RunID: "a", Status: "completed"}}})
+	check("list", l)
+	l = send(t, l, runListMsg{})
+	check("list empty", l)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	m := sized(New(context.Background(), apiclient.New(srv.URL, "t", nil), "run-1"), 60, h)
+	check("detail loading", m)
+	m = send(t, m, runStatusMsg{gen: m.gen, st: apiclient.RunStatus{Status: apiclient.StatusRunning}})
+	defer m.stopFollow()
+	check("detail active", m)
+	if !strings.Contains(m.View(), "run run-1") {
+		t.Errorf("title clipped in the live view:\n%s", m.View())
+	}
+	for i := 0; i < 30; i++ {
+		m = send(t, m, eventMsg{gen: m.gen, line: fmt.Sprintf("| e%d", i)})
+	}
+	check("detail events", m)
+	m = send(t, m, retryMsg{gen: m.gen, err: fmt.Errorf("x")})
+	check("detail reconnecting", m)
+	m = send(t, m, closedMsg{gen: m.gen, out: CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete"}})
+	check("detail closed", m)
+	m = send(t, m, subViewMsg{gen: m.gen, mode: modeEvents})
+	m.mode = modeAnswer
+	m = send(t, m, subViewMsg{gen: m.gen, mode: modeAnswer, text: strings.Repeat("word ", 200)})
+	check("sub-view", m)
+}
+
+// Prose in the answer view wraps, with the gutter on every row.
+func TestModelSubViewWrapsWithGutter(t *testing.T) {
+	m := sized(detail(t), 40, 30)
+	m.mode = modeAnswer
+	words := strings.Repeat("alpha ", 40) + "TAILWORD"
+	m = send(t, m, subViewMsg{gen: m.gen, mode: modeAnswer, text: words + "\n== closed: integrity verified, completeness complete and then some more text"})
+	v := m.View()
+	if !strings.Contains(v, "TAILWORD") {
+		t.Fatalf("long line truncated, tail unreachable:\n%s", v)
+	}
+	rows := 0
+	for _, l := range strings.Split(v, "\n") {
+		if w := lipgloss.Width(l); w > 40 {
+			t.Errorf("row wider than terminal (%d): %q", w, l)
+		}
+		if strings.Contains(l, "alpha") || strings.Contains(l, "TAILWORD") || strings.Contains(l, "closed") || strings.Contains(l, "then some") {
+			rows++
+			if !strings.HasPrefix(l, "| ") {
+				t.Errorf("wrapped row without gutter: %q", l)
+			}
+		}
+	}
+	if rows < 6 {
+		t.Errorf("only %d body rows; text did not wrap", rows)
 	}
 }

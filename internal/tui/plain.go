@@ -92,7 +92,7 @@ func plainVerdict(errw io.Writer, runID string, o CloseOutcome) int {
 		} else {
 			_, _ = fmt.Fprintln(errw, "verdict: unverified")
 		}
-		if o.Kind == KindClosed && o.Integrity == apiclient.IntegrityVerified && o.Completeness == apiclient.CompletenessComplete {
+		if isClean(o) {
 			return ExitVerified
 		}
 		return ExitNotVerified

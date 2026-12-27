@@ -557,6 +557,13 @@ func (e *RetryableError) Error() string {
 // the client's http.Client with the overall Timeout cleared (keeping its
 // Transport), which would otherwise kill every stream.
 func (c *Client) FollowEvents(ctx context.Context, runID string, fromID uint64, onEvent func(id uint64, raw []byte) error) (FollowClose, error) {
+	return c.FollowEventsOpen(ctx, runID, fromID, nil, onEvent)
+}
+
+// FollowEventsOpen is FollowEvents with onOpen, if non-nil, called once the
+// server has accepted the stream (a 200), before any event, so a viewer can
+// tell a live connection from one that is still being attempted.
+func (c *Client) FollowEventsOpen(ctx context.Context, runID string, fromID uint64, onOpen func(), onEvent func(id uint64, raw []byte) error) (FollowClose, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/v1/runs/"+runID+"/events?follow=1", nil)
 	if err != nil {
 		return FollowClose{}, fmt.Errorf("server: bad request: %w", err)
@@ -587,6 +594,9 @@ func (c *Client) FollowEvents(ctx context.Context, runID string, fromID uint64, 
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 		return FollowClose{}, statusError(resp, body)
+	}
+	if onOpen != nil {
+		onOpen()
 	}
 	return parseFollow(ctx, resp.Body, onEvent)
 }

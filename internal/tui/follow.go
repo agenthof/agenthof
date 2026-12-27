@@ -142,7 +142,7 @@ func closingLine(o CloseOutcome) string {
 	case KindNoVerdict:
 		return "== closed: no integrity verdict was given; this run is not verified"
 	case KindUnauthorized:
-		return "== stopped: the server rejected the token"
+		return "== stopped: the server rejected the token - restart with a current token"
 	case KindNotFound:
 		return "== stopped: run not found"
 	case KindCancelled:
@@ -210,18 +210,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // cancelling it stops following at the next wait without abandoning a
 // request in flight. The returned outcome is never a reconnect kind.
 func follow(reqCtx, waitCtx context.Context, client *apiclient.Client, runID string, fromID uint64, emit func(line string)) CloseOutcome {
-	return followRaw(reqCtx, waitCtx, client, runID, fromID, func(raw []byte) { emit(renderEvent(raw)) }, nil)
+	return followRaw(reqCtx, waitCtx, client, runID, fromID, func(raw []byte) { emit(renderEvent(raw)) }, nil, nil)
 }
 
 // followRaw is follow with the event delivered as received, and an optional
 // onRetry called with the reason each time it is about to wait and reconnect,
-// so a front end can show that it is not hung.
-func followRaw(reqCtx, waitCtx context.Context, client *apiclient.Client, runID string, fromID uint64, emit func(raw []byte), onRetry func(error)) CloseOutcome {
+// so a front end can show that it is not hung, and an optional onOpen called
+// each time the server accepts the stream.
+func followRaw(reqCtx, waitCtx context.Context, client *apiclient.Client, runID string, fromID uint64, emit func(raw []byte), onRetry func(error), onOpen func()) CloseOutcome {
 	last := fromID
 	backoff := followBackoff
 	for {
 		progressed := false
-		fc, err := client.FollowEvents(reqCtx, runID, last, func(id uint64, raw []byte) error {
+		fc, err := client.FollowEventsOpen(reqCtx, runID, last, onOpen, func(id uint64, raw []byte) error {
 			if id <= last {
 				return nil // a server that ignored the cursor must not duplicate lines
 			}
@@ -254,4 +255,27 @@ func followRaw(reqCtx, waitCtx context.Context, client *apiclient.Client, runID 
 		}
 		backoff = min(backoff*2, followBackoffMax)
 	}
+}
+
+// snapshotOutcome is the verdict of a read-back run, built from the server's
+// answer only. An unterminated run is never clean whatever completeness the
+// server reported.
+func snapshotOutcome(re apiclient.RunEvents, status string) CloseOutcome {
+	o := CloseOutcome{
+		Kind: KindClosed, Integrity: re.Integrity, Completeness: re.Completeness,
+		Head: re.Head, BrokenLine: re.BrokenLine,
+	}
+	if re.Integrity == "" {
+		o.Kind = KindNoVerdict
+	}
+	if status == apiclient.StatusIncomplete {
+		o.Completeness = apiclient.CompletenessUnterminated
+	}
+	return o
+}
+
+// isClean reports whether an outcome is the one clean verdict: a closing
+// frame saying integrity verified and completeness complete.
+func isClean(o CloseOutcome) bool {
+	return o.Kind == KindClosed && o.Integrity == apiclient.IntegrityVerified && o.Completeness == apiclient.CompletenessComplete
 }
