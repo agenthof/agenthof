@@ -512,6 +512,36 @@ func TestModelEventRowForgeByClusterWidth(t *testing.T) {
 	}
 }
 
+// A rune that a terminal or the viewport's own re-wrap may draw wider than a
+// plain width table says must still never let a wrapped continuation row begin
+// with the closing line's marker. Sweep the run length so every alignment
+// against the viewport width is tried.
+func TestModelForgeByRuneWidthSweep(t *testing.T) {
+	for name, unit := range map[string]string{
+		"regional-indicator": "\U0001F1E6x",
+		"yijing-hexagram":    "\u4DC0x",
+		"tetragram":          "\U0001D300x",
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k := 1; k < 66; k++ {
+				pad := strings.Repeat(unit, k) + " "
+				m := sized(detail(t), 66, 20)
+				m.status = "running"
+				m = send(t, m, eventMsg{gen: m.gen, line: renderEvent([]byte(`{"type":"` + pad + forgedTail + `"}`))})
+				forgeRows(t, m, 66)
+				m = sized(detail(t), 66, 20)
+				m.status = "running"
+				m = send(t, m, eventMsg{gen: m.gen, line: renderEvent([]byte(`{"type":"x","reason":"` + pad + forgedTail + `"}`))})
+				forgeRows(t, m, 66)
+				m = sized(detail(t), 66, 30)
+				m.mode = modeAnswer
+				m = send(t, m, subViewMsg{gen: m.gen, mode: modeAnswer, text: pad + forgedTail})
+				forgeRows(t, m, 66)
+			}
+		})
+	}
+}
+
 func TestModelSubViewForgeByClusterWidth(t *testing.T) {
 	m := sized(detail(t), 66, 30)
 	m.mode = modeAnswer

@@ -19,10 +19,12 @@ var plainMaxFollow = 30 * time.Minute
 
 // Exit codes of RunPlain.
 const (
-	// ExitVerified: the run's ledger read back verified and complete.
+	// ExitVerified: the run's ledger read back verified and complete, with no
+	// anchor problem.
 	ExitVerified = 0
 	// ExitNotVerified: the run was read but is not verified and complete
-	// (torn, in flight, broken, unterminated, no verdict, or a gap).
+	// (torn, in flight, broken, unterminated, no verdict, a gap, or an anchor
+	// that mismatches or could not be decided).
 	ExitNotVerified = 1
 	// ExitFailed: the run could not be read (unreachable, rejected, not found,
 	// or an error while following).
@@ -34,9 +36,12 @@ const (
 // followed, anything else is read as a snapshot. The last line written to out
 // is the closing line, built only from the server's verdict. Because out may
 // be wrapped by whatever reads it, the verdict is also written to errw as one
-// short line, "verdict: <integrity> <completeness>" or "verdict: unverified".
-// The exit code is ExitVerified only when the server reported integrity
-// "verified" and completeness "complete"; every other outcome is non-zero.
+// short line, "verdict: <integrity> <completeness>" or "verdict: unverified"
+// (or "verdict: unverified anchor <state>" when the run's anchor did not
+// check out). The exit code is ExitVerified only when the server reported
+// integrity "verified" and completeness "complete" and, where the anchor was
+// read, did not report it mismatching or undecidable; every other outcome is
+// non-zero, and the verdict line always agrees with it.
 func RunPlain(ctx context.Context, client *apiclient.Client, runID string, out, errw io.Writer) int {
 	st, err := client.GetRun(ctx, runID)
 	if err != nil {
@@ -83,11 +88,13 @@ func plainSnapshot(ctx context.Context, client *apiclient.Client, runID, status 
 }
 
 // plainVerdict writes the machine verdict line and maps the outcome to an exit
-// code. Only a closed outcome with integrity "verified" and completeness
-// "complete" is clean.
+// code. Only a closed outcome with integrity "verified", completeness
+// "complete" and no anchor problem is clean.
 func plainVerdict(errw io.Writer, runID string, o CloseOutcome) int {
 	if o.Kind == KindClosed || o.Kind == KindNoVerdict {
-		if o.Kind == KindClosed {
+		if o.Kind == KindClosed && !isClean(o) && anchorProblem(o) {
+			_, _ = fmt.Fprintf(errw, "verdict: unverified anchor %s\n", oneLine(o.Anchor))
+		} else if o.Kind == KindClosed {
 			_, _ = fmt.Fprintf(errw, "verdict: %s %s\n", oneLine(o.Integrity), oneLine(o.Completeness))
 		} else {
 			_, _ = fmt.Fprintln(errw, "verdict: unverified")

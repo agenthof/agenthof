@@ -212,5 +212,18 @@ func TestRunPlainSnapshotAnchor(t *testing.T) {
 		if !strings.Contains(out.String(), "this run's ledger") {
 			t.Errorf("anchor %q: closing line does not name its scope: %q", anchor, out.String())
 		}
+		line := ""
+		for _, l := range strings.Split(errw.String(), "\n") {
+			if strings.HasPrefix(l, "verdict:") {
+				line = l
+			}
+		}
+		if want == ExitNotVerified {
+			if line == "" || strings.Contains(line, "verified complete") && !strings.Contains(line, "unverified") || !strings.Contains(line, "anchor "+anchor) {
+				t.Errorf("anchor %q: machine verdict %q contradicts the exit code", anchor, line)
+			}
+		} else if line != "verdict: verified complete" {
+			t.Errorf("anchor %q: machine verdict %q, want clean", anchor, line)
+		}
 	}
 }

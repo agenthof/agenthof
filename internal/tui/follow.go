@@ -280,13 +280,19 @@ func snapshotOutcome(re apiclient.RunEvents, status string) CloseOutcome {
 	return o
 }
 
+// anchorProblem reports an anchor that mismatches or that the server could not
+// decide.
+func anchorProblem(o CloseOutcome) bool {
+	return o.Anchor == apiclient.AnchorMismatch || o.Anchor == apiclient.AnchorUnverifiable
+}
+
 // isClean reports whether an outcome is the one clean verdict: a closing
 // frame saying integrity verified and completeness complete, with no anchor
 // problem where the anchor was read. A run that is not anchored, or whose
 // anchor state was not sent, is not penalised; a mismatch or an anchor the
 // server could not decide is not clean.
 func isClean(o CloseOutcome) bool {
-	if o.Anchor == apiclient.AnchorMismatch || o.Anchor == apiclient.AnchorUnverifiable {
+	if anchorProblem(o) {
 		return false
 	}
 	return o.Kind == KindClosed && o.Integrity == apiclient.IntegrityVerified && o.Completeness == apiclient.CompletenessComplete
