@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/identity"
 	"github.com/agenthof/agenthof/internal/identity/oidctest"
 )
@@ -130,13 +131,13 @@ func TestPointBearerFailsClosedOnANonRespondingTokenEndpoint(t *testing.T) {
 // A plain-HTTP control plane at a non-loopback host warns on stderr.
 func TestControlPlaneStartupWarnsOnCleartextNonLoopback(t *testing.T) {
 	var buf bytes.Buffer
-	warnInsecureServer("http://cp.example.org", &buf)
+	clientenv.WarnInsecureServer("http://cp.example.org", &buf)
 	if !strings.Contains(buf.String(), "control-plane") {
 		t.Fatalf("no warning: %q", buf.String())
 	}
 	buf.Reset()
-	warnInsecureServer("http://127.0.0.1:1", &buf)
-	warnInsecureServer("https://cp.example.org", &buf)
+	clientenv.WarnInsecureServer("http://127.0.0.1:1", &buf)
+	clientenv.WarnInsecureServer("https://cp.example.org", &buf)
 	if buf.Len() != 0 {
 		t.Fatalf("unexpected warning: %q", buf.String())
 	}

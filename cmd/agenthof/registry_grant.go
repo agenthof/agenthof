@@ -18,6 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/agenthof/agenthof/internal/authz"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/ledger"
@@ -391,8 +392,8 @@ func cmdRegistryGrant(verb string, argv []string, out io.Writer) int {
 	if req.kind == "exec" && strings.ContainsFunc(req.execExe, unicode.IsSpace) {
 		_, _ = fmt.Fprintf(out, "warning: the executable %q contains whitespace; it is matched as one executable name, not split into arguments (use --exec-arg for arguments)\n", req.execExe)
 	}
-	if base := serverBase(*server); base != "" {
-		tok := serverToken(*token)
+	if base := clientenv.ServerBase(*server); base != "" {
+		tok := clientenv.ServerToken(*token)
 		if tok == "" {
 			return usage("a server target (--server or AGENTHOF_SERVER) needs --token or AGENTHOF_TOKEN")
 		}

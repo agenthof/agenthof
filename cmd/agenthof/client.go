@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/config"
 	"github.com/agenthof/agenthof/internal/control"
 	"github.com/agenthof/agenthof/internal/investigate"
@@ -30,38 +30,6 @@ func loopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-// warnInsecureServer warns when the bearer would travel in cleartext — a
-// plain http:// base to a non-loopback host. The token is sent as a Bearer
-// header, so that is a credential-in-the-clear risk; loopback and https are
-// fine. It covers --server and --control-plane alike.
-func warnInsecureServer(base string, w io.Writer) {
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme != "http" {
-		return
-	}
-	if host := u.Hostname(); host != "" && !loopbackHost(host) {
-		_, _ = fmt.Fprintln(w, "warning: --server/--control-plane uses plain HTTP to a non-loopback host; your token is sent in cleartext — use https")
-	}
-}
-
-// serverBase resolves --server: the flag, else AGENTHOF_SERVER, else ""
-// (the local path).
-func serverBase(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
-	}
-	return os.Getenv("AGENTHOF_SERVER")
-}
-
-// serverToken resolves the bearer for --server: --token, else
-// AGENTHOF_TOKEN. The server verifies it; nothing is verified here.
-func serverToken(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
-	}
-	return os.Getenv("AGENTHOF_TOKEN")
 }
 
 // controlPlaneBase resolves --control-plane: the flag, else
@@ -156,7 +124,7 @@ func reportAdmission(w io.Writer, cmd string, res apiclient.AdmitResponse) {
 // 422's per-config-error lines are not echoed, because the server does not
 // expose its own filesystem paths to a client.
 func runViaServer(base, token, role, workflow, input string, out io.Writer) int {
-	warnInsecureServer(base, os.Stderr)
+	clientenv.WarnInsecureServer(base, os.Stderr)
 	c := apiclient.New(base, token, nil)
 	ctx := context.Background()
 	acc, err := c.StartRun(ctx, apiclient.RunRequest{Role: role, Workflow: workflow, Input: input})
@@ -191,7 +159,7 @@ var askPollInterval = 200 * time.Millisecond
 // non-active status or when ctx is cancelled; a pause nobody resolves is
 // ended by the server's own timeout, never by an unbounded client loop.
 func askViaServer(ctx context.Context, base, token, prompt string, approve map[string]bool, in io.Reader, out, msg io.Writer, interactive, outTerminal bool) int {
-	warnInsecureServer(base, msg)
+	clientenv.WarnInsecureServer(base, msg)
 	c := apiclient.New(base, token, nil)
 	acc, err := c.Ask(ctx, apiclient.AskRequest{Prompt: prompt})
 	if err != nil {
@@ -277,7 +245,7 @@ func finishAskViaServer(ctx context.Context, c *apiclient.Client, st apiclient.R
 		return 1
 	}
 	if outTerminal {
-		ans = sanitizeForTerminal(ans)
+		ans = clientenv.SanitizeForTerminal(ans)
 	}
 	_, _ = fmt.Fprintln(out, ans)
 	printAskReceipt(ctx, c, st.RunID, msg)
@@ -311,7 +279,7 @@ func printAskAudit(ctx context.Context, c *apiclient.Client, runID string, msg i
 // receiptViaServer prints the server-rendered ask receipt — the same text the
 // local command renders — from GET /v1/runs/{id}/receipt.
 func receiptViaServer(base, token, runID string, out io.Writer) int {
-	warnInsecureServer(base, os.Stderr)
+	clientenv.WarnInsecureServer(base, os.Stderr)
 	res, err := apiclient.New(base, token, nil).Receipt(context.Background(), runID)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "receipt: %v\n", err)
@@ -358,7 +326,7 @@ func auditPlainViaServer(base, token, runID string, out io.Writer) int {
 // <hash>", which the operator needs for the next --if-installed. Exit 0
 // only on installed; 1 for every other answer and every transport error.
 func applyViaServer(base, token, cfgDir, bundlePath string, pre apiclient.Precondition, out io.Writer) int {
-	warnInsecureServer(base, os.Stderr)
+	clientenv.WarnInsecureServer(base, os.Stderr)
 	files, err := loadBundle(cfgDir, bundlePath, os.Stdin)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "apply: %v\n", err)
@@ -563,7 +531,7 @@ func printApplyResult(res apiclient.ApplyResult, pre apiclient.Precondition, loc
 // (--json) or rendered as text, with the same exit code the local path
 // derives.
 func investigateViaServer(base, token string, q apiclient.InvestigateQuery, jsonOut bool, out io.Writer) int {
-	warnInsecureServer(base, os.Stderr)
+	clientenv.WarnInsecureServer(base, os.Stderr)
 	doc, err := apiclient.New(base, token, nil).Investigate(context.Background(), q)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "investigate: %v\n", err)

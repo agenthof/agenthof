@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
+	"github.com/agenthof/agenthof/internal/clientenv"
 	"github.com/agenthof/agenthof/internal/config"
 )
 
@@ -76,13 +77,13 @@ func cmdConfigPull(args []string, out io.Writer) int {
 	}
 
 	var snap apiclient.ConfigSnapshot
-	if base := serverBase(*server); base != "" {
-		tok := serverToken(*token)
+	if base := clientenv.ServerBase(*server); base != "" {
+		tok := clientenv.ServerToken(*token)
 		if tok == "" {
 			_, _ = fmt.Fprintln(out, "config pull: --server needs --token or AGENTHOF_TOKEN")
 			return 2
 		}
-		warnInsecureServer(base, os.Stderr)
+		clientenv.WarnInsecureServer(base, os.Stderr)
 		s, err := apiclient.New(base, tok, nil).PullConfig(context.Background())
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "config pull: %v\n", err)
