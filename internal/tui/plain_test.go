@@ -53,14 +53,16 @@ func TestRunPlainPrintsEventsThenVerdict(t *testing.T) {
 func TestRunPlainNonVerifiedNonZero(t *testing.T) {
 	for _, closing := range []string{
 		"event: done\ndata: {\"reason\":\"terminal\",\"integrity\":\"torn\",\"completeness\":\"complete\"}\n\n",
+		"event: done\ndata: {\"reason\":\"terminal\",\"integrity\":\"in_flight\",\"completeness\":\"complete\"}\n\n",
+		"event: done\ndata: {\"reason\":\"terminal\",\"integrity\":\"broken\",\"completeness\":\"complete\"}\n\n",
 		"event: done\ndata: {\"reason\":\"terminal\",\"integrity\":\"verified\",\"completeness\":\"gap\"}\n\n",
 		"event: done\ndata: {\"reason\":\"terminal\"}\n\n",
 	} {
 		c, _ := plainServe(t, closing)
 		var out, errw bytes.Buffer
 		code := RunPlain(context.Background(), c, "run1", &out, &errw)
-		if code == 0 {
-			t.Fatalf("exit 0 for %q: out=%q", closing, out.String())
+		if code != ExitNotVerified {
+			t.Fatalf("exit %d for %q: out=%q", code, closing, out.String())
 		}
 		last := out.String()[strings.LastIndex(strings.TrimSuffix(out.String(), "\n"), "\n")+1:]
 		if !strings.HasPrefix(last, "== ") || strings.Contains(last, "integrity verified, completeness complete") {
@@ -83,7 +85,7 @@ func TestRunPlainUnauthorizedExitsClean(t *testing.T) {
 	defer srv.Close()
 	var out, errw bytes.Buffer
 	code := RunPlain(context.Background(), apiclient.New(srv.URL, "bad", nil), "run1", &out, &errw)
-	if code == 0 || follows.Load() != 0 || out.Len() != 0 {
+	if code != ExitFailed || follows.Load() != 0 || out.Len() != 0 {
 		t.Fatalf("code=%d follows=%d out=%q", code, follows.Load(), out.String())
 	}
 	if !strings.Contains(errw.String(), "rejected the token") {
@@ -103,7 +105,7 @@ func TestRunPlainSnapshotIncompleteLabelled(t *testing.T) {
 	defer srv.Close()
 	var out, errw bytes.Buffer
 	code := RunPlain(context.Background(), apiclient.New(srv.URL, "t", nil), "run1", &out, &errw)
-	if code == 0 || !strings.Contains(out.String(), "== unterminated") || !strings.Contains(out.String(), "| 0001-01-01T00:00:00Z run_started") {
+	if code != ExitNotVerified || !strings.Contains(out.String(), "== unterminated") || !strings.Contains(out.String(), "| 0001-01-01T00:00:00Z run_started") {
 		t.Fatalf("code=%d out=%q", code, out.String())
 	}
 	if errw.String() != "verdict: verified unterminated\n" {
@@ -130,10 +132,27 @@ func TestRunPlainBoundsReconnect(t *testing.T) {
 	var out, errw bytes.Buffer
 	start := time.Now()
 	code := RunPlain(context.Background(), apiclient.New(srv.URL, "t", nil), "run1", &out, &errw)
-	if code == 0 || time.Since(start) > 5*time.Second {
+	if code != ExitFailed || time.Since(start) > 5*time.Second {
 		t.Fatalf("code=%d after %s", code, time.Since(start))
 	}
 	if !strings.Contains(errw.String(), "gave up following") || !strings.HasPrefix(out.String()[strings.LastIndex(strings.TrimSuffix(out.String(), "\n"), "\n")+1:], "== ") {
 		t.Fatalf("out=%q errw=%q", out.String(), errw.String())
+	}
+}
+
+func TestRunPlainIncompleteNeverClean(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/runs/run1", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"run_id":"run1","status":"incomplete"}`)
+	})
+	mux.HandleFunc("/v1/runs/run1/events", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"events":[{"type":"run_started"}],"head":{"hash":"h","count":1},"integrity":"verified","completeness":"complete"}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var out, errw bytes.Buffer
+	code := RunPlain(context.Background(), apiclient.New(srv.URL, "t", nil), "run1", &out, &errw)
+	if code != ExitNotVerified || !strings.Contains(out.String(), "== unterminated") || strings.Contains(errw.String(), "verified complete") {
+		t.Fatalf("code=%d out=%q errw=%q", code, out.String(), errw.String())
 	}
 }

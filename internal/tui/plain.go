@@ -52,7 +52,7 @@ func RunPlain(ctx context.Context, client *apiclient.Client, runID string, out, 
 		_, _ = fmt.Fprintln(out, line)
 	})
 	if o.Kind == KindCancelled && ctx.Err() == nil {
-		o.Err = fmt.Errorf("gave up following after %s", plainMaxFollow)
+		o.Err = fmt.Errorf("gave up following after %s; the run may still be active, re-run --plain to resume", plainMaxFollow)
 		o.Kind = KindError
 	}
 	_, _ = fmt.Fprintln(out, closingLine(o))
@@ -69,6 +69,7 @@ func plainSnapshot(ctx context.Context, client *apiclient.Client, runID, status 
 	for _, ev := range re.Events {
 		raw, err := json.Marshal(ev)
 		if err != nil {
+			_, _ = fmt.Fprintln(out, eventGutter+"? (event could not be rendered)")
 			continue
 		}
 		_, _ = fmt.Fprintln(out, renderEvent(raw))
@@ -82,6 +83,11 @@ func plainSnapshot(ctx context.Context, client *apiclient.Client, runID, status 
 	}
 	if re.Integrity == "" {
 		o.Kind = KindNoVerdict
+	}
+	if status == apiclient.StatusIncomplete {
+		// An unterminated run is never clean, whatever completeness the
+		// server reported.
+		o.Completeness = apiclient.CompletenessUnterminated
 	}
 	_, _ = fmt.Fprintln(out, closingLine(o))
 	return plainVerdict(errw, runID, o)
