@@ -156,3 +156,27 @@ func TestRunPlainIncompleteNeverClean(t *testing.T) {
 		t.Fatalf("code=%d out=%q errw=%q", code, out.String(), errw.String())
 	}
 }
+
+// A 401 during a live follow, after the status read succeeded, still ends
+// with the closing line on stdout, carrying the restart hint, and exits
+// ExitFailed.
+func TestRunPlainLiveUnauthorizedClosingLine(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/runs/run1", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"run_id":"run1","status":"running"}`)
+	})
+	mux.HandleFunc("/v1/runs/run1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var out, errw bytes.Buffer
+	code := RunPlain(context.Background(), apiclient.New(srv.URL, "t", nil), "run1", &out, &errw)
+	if code != ExitFailed {
+		t.Fatalf("code = %d", code)
+	}
+	want := "== stopped: the server rejected the token - restart with a current token"
+	if got := strings.TrimSpace(out.String()); got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+}

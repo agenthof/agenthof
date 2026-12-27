@@ -116,24 +116,27 @@ type Model struct {
 	listEmpty bool
 
 	// Detail state.
-	gen        int
-	runID      string
-	status     string
-	role, wf   string
-	mode       viewMode
-	vp         viewport.Model
-	lines      []string // rendered event lines, gutter-led
-	sub        []string // body of the audit/receipt/answer view
-	subNote    string   // mapped not-available state for that view
-	outcome    *CloseOutcome
-	unterm     bool
-	live       bool
-	retryErr   error
-	retrying   bool
-	loadErr    string
-	loading    bool
-	cancel     context.CancelFunc
-	liveEvents <-chan tea.Msg
+	gen      int
+	runID    string
+	status   string
+	role, wf string
+	mode     viewMode
+	vp       viewport.Model
+	lines    []string // rendered event lines, gutter-led
+	sub      []string // body of the audit/receipt/answer view
+	subNote  string   // mapped not-available state for that view
+	outcome  *CloseOutcome
+	unterm   bool
+	// statusOK: the run's status was read after its verdict and is not
+	// incomplete. statusBad: that read failed. Green needs statusOK.
+	statusOK, statusBad bool
+	live                bool
+	retryErr            error
+	retrying            bool
+	loadErr             string
+	loading             bool
+	cancel              context.CancelFunc
+	liveEvents          <-chan tea.Msg
 }
 
 // New returns the viewer. With a runID it opens that run's detail view first;
@@ -215,6 +218,7 @@ func (m *Model) beginDetail(runID string) {
 	m.mode = modeEvents
 	m.lines, m.sub, m.subNote = nil, nil, ""
 	m.outcome, m.unterm = nil, false
+	m.statusOK, m.statusBad = false, false
 	m.live, m.retrying, m.retryErr = false, false, nil
 	m.loadErr, m.loading = "", true
 	m.vp.SetContent("")
@@ -322,15 +326,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.err != nil {
-			if !msg.refresh {
+			if msg.refresh {
+				// The verdict stands, but the run's status was not confirmed.
+				m.statusBad = true
+			} else {
 				m.loading = false
 				m.loadErr = describeLoadError(msg.err)
-				m.relayout()
 			}
+			m.relayout()
 			return m, nil
 		}
 		m.status = msg.st.Status
 		if msg.refresh {
+			m.statusOK, m.statusBad = true, false
 			// A run whose ledger has no terminal event is never clean,
 			// whatever the closing frame said.
 			if m.status == apiclient.StatusIncomplete {
@@ -372,6 +380,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		o := snapshotOutcome(msg.re, m.status)
 		m.outcome = &o
+		m.statusOK = true // the status was read before the snapshot
 		m.unterm = m.status == apiclient.StatusIncomplete
 		m.relayout()
 		return m, nil
@@ -410,6 +419,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.retrying, m.loading = false, false
 		o := msg.out
 		m.outcome = &o
+		m.statusOK, m.statusBad = false, false
 		m.relayout()
 		if o.Kind == KindClosed || o.Kind == KindNoVerdict {
 			return m, m.loadStatus(true)
@@ -632,9 +642,14 @@ func (m Model) statusLines() []string {
 		add(pendingStyle, "loading…")
 	case m.outcome != nil:
 		o := *m.outcome
-		if isClean(o) {
+		switch {
+		case isClean(o) && m.statusOK:
 			add(cleanStyle, "VERIFIED")
-		} else {
+		case isClean(o) && m.statusBad:
+			add(notCleanStyle, "NOT VERIFIED - the run's status could not be confirmed")
+		case isClean(o):
+			add(pendingStyle, "confirming run status… not yet verified")
+		default:
 			add(notCleanStyle, "NOT VERIFIED")
 		}
 		if m.unterm {

@@ -48,6 +48,13 @@ func detail(t *testing.T) Model {
 	return m
 }
 
+// closeAndConfirm delivers a close, then the status read that follows it.
+func closeAndConfirm(t *testing.T, m Model, o CloseOutcome) Model {
+	t.Helper()
+	m = send(t, m, closedMsg{gen: m.gen, out: o})
+	return send(t, m, runStatusMsg{gen: m.gen, st: apiclient.RunStatus{Status: "completed"}, refresh: true})
+}
+
 func TestModelListShowsRunsAndEmpty(t *testing.T) {
 	m := New(context.Background(), nil, "")
 	m = sized(m, 80, 24)
@@ -140,7 +147,7 @@ func TestModelVerifiedOnlyClean(t *testing.T) {
 		if got := isClean(c.o); got != c.clean {
 			t.Errorf("%s: isClean = %v, want %v", c.name, got, c.clean)
 		}
-		m := send(t, detail(t), closedMsg{gen: 1, out: c.o})
+		m := closeAndConfirm(t, detail(t), c.o)
 		v := m.View()
 		if c.clean && (strings.Contains(v, "NOT VERIFIED") || !strings.Contains(v, "VERIFIED")) {
 			t.Errorf("%s: clean run not marked verified:\n%s", c.name, v)
@@ -160,7 +167,7 @@ func TestModelCleanColourOnlyForClean(t *testing.T) {
 	if green == "" {
 		t.Fatal("clean style renders no escape; test is vacuous")
 	}
-	clean := send(t, detail(t), closedMsg{gen: 1, out: CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete"}})
+	clean := closeAndConfirm(t, detail(t), CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete"})
 	if !strings.Contains(clean.View(), green) {
 		t.Errorf("clean verdict not green")
 	}
@@ -169,7 +176,7 @@ func TestModelCleanColourOnlyForClean(t *testing.T) {
 		{Kind: KindClosed, Integrity: "torn", Completeness: "complete"},
 		{Kind: KindNoVerdict},
 	} {
-		if strings.Contains(send(t, detail(t), closedMsg{gen: 1, out: o}).View(), green) {
+		if strings.Contains(closeAndConfirm(t, detail(t), o).View(), green) {
 			t.Errorf("%+v styled green", o)
 		}
 	}
@@ -438,5 +445,28 @@ func TestModelSubViewWrapsWithGutter(t *testing.T) {
 	}
 	if rows < 6 {
 		t.Errorf("only %d body rows; text did not wrap", rows)
+	}
+}
+
+// Green needs the run's status confirmed: neither the wait for that read nor
+// a failed read may show a clean verdict.
+func TestModelCleanNeedsConfirmedStatus(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+	green := strings.SplitN(cleanStyle.Render("x"), "x", 2)[0]
+	clean := CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete"}
+
+	m := send(t, detail(t), closedMsg{gen: 1, out: clean})
+	if v := m.View(); strings.Contains(v, green) || !strings.Contains(v, "confirming") {
+		t.Errorf("pending status shown clean:\n%s", v)
+	}
+	m = send(t, m, runStatusMsg{gen: m.gen, err: fmt.Errorf("connection reset"), refresh: true})
+	if v := m.View(); strings.Contains(v, green) || !strings.Contains(v, "NOT VERIFIED") || !strings.Contains(v, "could not be confirmed") {
+		t.Errorf("failed status read shown clean:\n%s", v)
+	}
+	m = send(t, m, runStatusMsg{gen: m.gen, st: apiclient.RunStatus{Status: "completed"}, refresh: true})
+	if v := m.View(); !strings.Contains(v, green) || strings.Contains(v, "NOT VERIFIED") {
+		t.Errorf("confirmed status not clean:\n%s", v)
 	}
 }
