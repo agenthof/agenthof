@@ -12,8 +12,10 @@ on:
       - '.github/workflows/e2e.yml'
       - 'deploy/**'
       - 'cmd/agenthof/**'      # a CLI change (e.g. a removed flag) can break the e2e
+      - 'cmd/agenthof-tui/**'  # the terminal viewer's real-binary follow
       - 'examples/**'          # the e2e runs the example config + fronted agent
       - 'internal/**'          # the gateway/adapter/engine the e2e drives
+      - 'internal/tui/**'
 
 permissions:
   contents: read
