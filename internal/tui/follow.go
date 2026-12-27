@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"time"
 
@@ -81,7 +83,7 @@ func classifyClose(fc apiclient.FollowClose, err error) CloseOutcome {
 	var re *apiclient.RetryableError
 	var se *apiclient.StatusError
 	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.Canceled):
 		return CloseOutcome{Kind: KindCancelled, Err: err}
 	case errors.Is(err, apiclient.ErrStreamClosedWithoutClose):
 		return CloseOutcome{Kind: KindReconnect, Err: err}
@@ -91,8 +93,22 @@ func classifyClose(fc apiclient.FollowClose, err error) CloseOutcome {
 		return CloseOutcome{Kind: KindRetryAfter, RetryAfter: re.RetryAfter, Err: err}
 	case errors.As(err, &se) && se.Code == 404:
 		return CloseOutcome{Kind: KindNotFound, Err: err}
+	case errors.As(err, &se):
+		return CloseOutcome{Kind: KindError, Err: err}
+	case isTransport(err):
+		// A dial failure, reset or timeout: the server may be restarting, so
+		// the live view reconnects. A user quit is told apart by the caller,
+		// which checks its own context first.
+		return CloseOutcome{Kind: KindReconnect, Err: err}
 	}
 	return CloseOutcome{Kind: KindError, Err: err}
+}
+
+// isTransport reports a network-level failure: the connection could not be
+// made, broke, or timed out, as opposed to a definite answer from the server.
+func isTransport(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
 
 // oneLine sanitizes s for a terminal and folds it onto a single line.
@@ -101,9 +117,14 @@ func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// eventGutter leads every event line. It is a constant added by the viewer,
+// never taken from the event, so an event line cannot begin with the "== "
+// that marks the closing frame, whatever the event says.
+const eventGutter = "| "
+
 // closingLine is the closing frame the viewer shows. It is built only from
 // the outcome, so nothing an event says can stand in for it; every event line
-// is single-line and never starts with the "== " that marks this one.
+// is single-line and starts with eventGutter, never "== ".
 func closingLine(o CloseOutcome) string {
 	switch o.Kind {
 	case KindClosed:
@@ -148,19 +169,23 @@ type eventView struct {
 func renderEvent(raw []byte) string {
 	var ev eventView
 	if err := json.Unmarshal(raw, &ev); err != nil {
-		return "? " + oneLine(string(raw))
+		return eventGutter + "? " + oneLine(string(raw))
 	}
 	parts := make([]string, 0, 6)
 	if ev.Time != "" {
 		parts = append(parts, oneLine(ev.Time))
 	}
-	parts = append(parts, oneLine(ev.Type))
+	typ := oneLine(ev.Type)
+	if typ == "" {
+		typ = "(untyped)"
+	}
+	parts = append(parts, typ)
 	for _, kv := range [][2]string{{"step", ev.Step}, {"agent", ev.Agent}, {"status", ev.Status}, {"reason", ev.Reason}} {
 		if v := oneLine(kv[1]); v != "" {
 			parts = append(parts, kv[0]+"="+v)
 		}
 	}
-	return strings.Join(parts, " ")
+	return eventGutter + strings.Join(parts, " ")
 }
 
 const (
@@ -190,13 +215,17 @@ func follow(reqCtx, waitCtx context.Context, client *apiclient.Client, runID str
 	for {
 		progressed := false
 		fc, err := client.FollowEvents(reqCtx, runID, last, func(id uint64, raw []byte) error {
-			emit(renderEvent(raw))
-			if id > last {
-				last = id
+			if id <= last {
+				return nil // a server that ignored the cursor must not duplicate lines
 			}
+			emit(renderEvent(raw))
+			last = id
 			progressed = true
 			return nil
 		})
+		if err != nil && reqCtx.Err() != nil {
+			return CloseOutcome{Kind: KindCancelled, Err: reqCtx.Err()}
+		}
 		out := classifyClose(fc, err)
 		if out.Terminal() {
 			return out
@@ -208,6 +237,7 @@ func follow(reqCtx, waitCtx context.Context, client *apiclient.Client, runID str
 		if out.Kind == KindRetryAfter && out.RetryAfter > wait {
 			wait = out.RetryAfter
 		}
+		// Deliberate: a long Retry-After is clipped so a live view keeps probing.
 		wait = min(wait, followBackoffMax)
 		if err := sleepCtx(waitCtx, wait); err != nil {
 			return CloseOutcome{Kind: KindCancelled, Err: err}
