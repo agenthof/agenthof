@@ -210,6 +210,13 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // cancelling it stops following at the next wait without abandoning a
 // request in flight. The returned outcome is never a reconnect kind.
 func follow(reqCtx, waitCtx context.Context, client *apiclient.Client, runID string, fromID uint64, emit func(line string)) CloseOutcome {
+	return followRaw(reqCtx, waitCtx, client, runID, fromID, func(raw []byte) { emit(renderEvent(raw)) }, nil)
+}
+
+// followRaw is follow with the event delivered as received, and an optional
+// onRetry called with the reason each time it is about to wait and reconnect,
+// so a front end can show that it is not hung.
+func followRaw(reqCtx, waitCtx context.Context, client *apiclient.Client, runID string, fromID uint64, emit func(raw []byte), onRetry func(error)) CloseOutcome {
 	last := fromID
 	backoff := followBackoff
 	for {
@@ -218,7 +225,7 @@ func follow(reqCtx, waitCtx context.Context, client *apiclient.Client, runID str
 			if id <= last {
 				return nil // a server that ignored the cursor must not duplicate lines
 			}
-			emit(renderEvent(raw))
+			emit(raw)
 			last = id
 			progressed = true
 			return nil
@@ -239,6 +246,9 @@ func follow(reqCtx, waitCtx context.Context, client *apiclient.Client, runID str
 		}
 		// Deliberate: a long Retry-After is clipped so a live view keeps probing.
 		wait = min(wait, followBackoffMax)
+		if onRetry != nil {
+			onRetry(out.Err)
+		}
 		if err := sleepCtx(waitCtx, wait); err != nil {
 			return CloseOutcome{Kind: KindCancelled, Err: err}
 		}

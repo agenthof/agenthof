@@ -77,18 +77,7 @@ func plainSnapshot(ctx context.Context, client *apiclient.Client, runID, status 
 	if status == apiclient.StatusIncomplete {
 		_, _ = fmt.Fprintln(out, "== unterminated: the run's ledger has no terminal event")
 	}
-	o := CloseOutcome{
-		Kind: KindClosed, Integrity: re.Integrity, Completeness: re.Completeness,
-		Head: re.Head, BrokenLine: re.BrokenLine,
-	}
-	if re.Integrity == "" {
-		o.Kind = KindNoVerdict
-	}
-	if status == apiclient.StatusIncomplete {
-		// An unterminated run is never clean, whatever completeness the
-		// server reported.
-		o.Completeness = apiclient.CompletenessUnterminated
-	}
+	o := snapshotOutcome(re, status)
 	_, _ = fmt.Fprintln(out, closingLine(o))
 	return plainVerdict(errw, runID, o)
 }
