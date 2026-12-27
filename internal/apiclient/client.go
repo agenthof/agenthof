@@ -373,6 +373,28 @@ func (c *Client) ListRuns(ctx context.Context) (RunList, error) {
 	return rl, nil
 }
 
+// Events fetches a run's ledger as a one-shot snapshot: the verified
+// prefix, its head, and the verdicts. It does not follow; FollowEvents is
+// the streaming read.
+func (c *Client) Events(ctx context.Context, runID string) (RunEvents, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/v1/runs/"+runID+"/events", nil)
+	if err != nil {
+		return RunEvents{}, err
+	}
+	body, err := readBody(resp)
+	if err != nil {
+		return RunEvents{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return RunEvents{}, statusError(resp, body)
+	}
+	var re RunEvents
+	if err := json.Unmarshal(body, &re); err != nil {
+		return RunEvents{}, fmt.Errorf("server: malformed answer: %w", err)
+	}
+	return re, nil
+}
+
 // WaitRun polls GetRun every interval until the run is no longer active (running or awaiting approval).
 func (c *Client) WaitRun(ctx context.Context, id string, every time.Duration) (RunStatus, error) {
 	for {

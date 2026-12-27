@@ -471,3 +471,36 @@ func TestListRunsDecodesRunList(t *testing.T) {
 		t.Fatalf("401 → ErrUnauthorized: %v", err)
 	}
 }
+
+func TestEventsSnapshotDecodesRunEvents(t *testing.T) {
+	var sawFollow string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/runs/r-aa/events" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		sawFollow = r.URL.Query().Get("follow")
+		_, _ = w.Write([]byte(`{"events":[{"time":"2026-12-27T00:00:00Z","type":"run_started"},{"time":"2026-12-27T00:00:01Z","type":"run_finished","status":"succeeded"}],"head":{"hash":"abc","count":2},"integrity":"ok"}`))
+	}))
+	t.Cleanup(srv.Close)
+	got, err := New(srv.URL, "tok", srv.Client()).Events(context.Background(), "r-aa")
+	if err != nil {
+		t.Fatalf("Events: %v", err)
+	}
+	if len(got.Events) != 2 || got.Events[0].Type != "run_started" || got.Events[1].Status != "succeeded" {
+		t.Fatalf("events = %+v", got.Events)
+	}
+	if got.Integrity != "ok" || got.Head != (Head{Hash: "abc", Count: 2}) {
+		t.Fatalf("integrity=%q head=%+v", got.Integrity, got.Head)
+	}
+	if sawFollow != "" {
+		t.Fatalf("snapshot read sent follow=%q", sawFollow)
+	}
+	if _, err := New(srv.URL, "wrong", srv.Client()).Events(context.Background(), "r-aa"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("401 → ErrUnauthorized: %v", err)
+	}
+}
