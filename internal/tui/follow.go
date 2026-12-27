@@ -52,8 +52,11 @@ type CloseOutcome struct {
 	Completeness string
 	Head         apiclient.Head
 	BrokenLine   int
-	RetryAfter   time.Duration
-	Err          error
+	// Anchor is the run's anchor state when the outcome came from a snapshot
+	// read; a live closing frame carries none, so it is "" there.
+	Anchor     string
+	RetryAfter time.Duration
+	Err        error
 }
 
 // Terminal reports whether following should stop for this outcome.
@@ -138,7 +141,10 @@ func closingLine(o CloseOutcome) string {
 		if o.BrokenLine > 0 {
 			s += fmt.Sprintf(", broken at line %d", o.BrokenLine)
 		}
-		return s
+		if o.Anchor == apiclient.AnchorMismatch || o.Anchor == apiclient.AnchorUnverifiable {
+			s += ", anchor " + oneLine(o.Anchor)
+		}
+		return s + " [" + verdictScope + "]"
 	case KindNoVerdict:
 		return "== closed: no integrity verdict was given; this run is not verified"
 	case KindUnauthorized:
@@ -263,7 +269,7 @@ func followRaw(reqCtx, waitCtx context.Context, client *apiclient.Client, runID 
 func snapshotOutcome(re apiclient.RunEvents, status string) CloseOutcome {
 	o := CloseOutcome{
 		Kind: KindClosed, Integrity: re.Integrity, Completeness: re.Completeness,
-		Head: re.Head, BrokenLine: re.BrokenLine,
+		Head: re.Head, BrokenLine: re.BrokenLine, Anchor: re.Anchor,
 	}
 	if re.Integrity == "" {
 		o.Kind = KindNoVerdict
@@ -275,7 +281,17 @@ func snapshotOutcome(re apiclient.RunEvents, status string) CloseOutcome {
 }
 
 // isClean reports whether an outcome is the one clean verdict: a closing
-// frame saying integrity verified and completeness complete.
+// frame saying integrity verified and completeness complete, with no anchor
+// problem where the anchor was read. A run that is not anchored, or whose
+// anchor state was not sent, is not penalised; a mismatch or an anchor the
+// server could not decide is not clean.
 func isClean(o CloseOutcome) bool {
+	if o.Anchor == apiclient.AnchorMismatch || o.Anchor == apiclient.AnchorUnverifiable {
+		return false
+	}
 	return o.Kind == KindClosed && o.Integrity == apiclient.IntegrityVerified && o.Completeness == apiclient.CompletenessComplete
 }
+
+// verdictScope says what a verdict covers: this run's own ledger, not its
+// delegation tree. The anchor is read only on a snapshot.
+const verdictScope = "this run's ledger only - run audit for descendants and anchor"

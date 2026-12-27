@@ -180,3 +180,37 @@ func TestRunPlainLiveUnauthorizedClosingLine(t *testing.T) {
 		t.Fatalf("stdout = %q, want %q", got, want)
 	}
 }
+
+func snapshotClient(t *testing.T, anchor string) *apiclient.Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/runs/run1", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"run_id":"run1","status":"completed"}`)
+	})
+	mux.HandleFunc("/v1/runs/run1/events", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"events":[{"type":"run_started"}],"head":{"hash":"h","count":1},"integrity":"verified","completeness":"complete","anchor":%q}`, anchor)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return apiclient.New(srv.URL, "tok", nil)
+}
+
+// A snapshot whose anchor is a mismatch, or cannot be decided, is not clean,
+// as audit --server reads it; a verified or absent anchor is.
+func TestRunPlainSnapshotAnchor(t *testing.T) {
+	for anchor, want := range map[string]int{
+		apiclient.AnchorMismatch:     ExitNotVerified,
+		apiclient.AnchorUnverifiable: ExitNotVerified,
+		apiclient.AnchorVerified:     ExitVerified,
+		apiclient.AnchorNotAnchored:  ExitVerified,
+		"":                           ExitVerified,
+	} {
+		var out, errw bytes.Buffer
+		if code := RunPlain(context.Background(), snapshotClient(t, anchor), "run1", &out, &errw); code != want {
+			t.Errorf("anchor %q: exit %d, want %d; out=%q", anchor, code, want, out.String())
+		}
+		if !strings.Contains(out.String(), "this run's ledger") {
+			t.Errorf("anchor %q: closing line does not name its scope: %q", anchor, out.String())
+		}
+	}
+}

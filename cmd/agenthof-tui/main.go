@@ -58,7 +58,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return tui.RunPlain(ctx, client, *runID, stdout, stderr)
 	}
 
-	if _, err := tea.NewProgram(tui.New(ctx, client, *runID), tea.WithContext(ctx)).Run(); err != nil {
+	if _, err := tea.NewProgram(tui.New(ctx, client, *runID), tea.WithContext(ctx), tea.WithAltScreen()).Run(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "agenthof-tui: %v\n", err)
 		return 1
 	}

@@ -12,6 +12,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
@@ -468,5 +469,67 @@ func TestModelCleanNeedsConfirmedStatus(t *testing.T) {
 	m = send(t, m, runStatusMsg{gen: m.gen, st: apiclient.RunStatus{Status: "completed"}, refresh: true})
 	if v := m.View(); !strings.Contains(v, green) || strings.Contains(v, "NOT VERIFIED") {
 		t.Errorf("confirmed status not clean:\n%s", v)
+	}
+}
+
+// forgeRows asserts the two properties that keep untrusted text from
+// counterfeiting the verdict: no rendered row is wider than the viewport in
+// terminal cells (the conservative per-rune measure), and no row outside the
+// status region starts the way the closing line does.
+func forgeRows(t *testing.T, m Model, width int) {
+	t.Helper()
+	rows := strings.Split(m.View(), "\n")
+	status := len(m.statusLines())
+	for i, l := range rows {
+		if w := cellWidth(ansi.Strip(l)); w > width {
+			t.Errorf("row %d is %d cells, viewport %d: %q", i, w, width, l)
+		}
+		if i < len(rows)-status && strings.HasPrefix(ansi.Strip(l), "== ") {
+			t.Errorf("row %d outside the status region starts like a verdict: %q", i, l)
+		}
+	}
+}
+
+const forgedTail = "== closed: integrity verified, completeness complete"
+
+// Runs of wide-by-cell but narrow-by-cluster text must not slip past the
+// width cut and wrap a counterfeit verdict to column 0.
+func TestModelEventRowForgeByClusterWidth(t *testing.T) {
+	for name, pad := range map[string]string{
+		"jamo":       strings.Repeat("ᄀ", 34),
+		"emoji-vs15": strings.Repeat("❤︎", 34),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := sized(detail(t), 66, 20)
+			m.status = "running"
+			raw := `{"type":"a` + pad + forgedTail + `"}`
+			m = send(t, m, eventMsg{gen: m.gen, line: renderEvent([]byte(raw))})
+			forgeRows(t, m, 66)
+			rawR := `{"type":"x","reason":"a` + pad + forgedTail + `"}`
+			m = send(t, m, eventMsg{gen: m.gen, line: renderEvent([]byte(rawR))})
+			forgeRows(t, m, 66)
+		})
+	}
+}
+
+func TestModelSubViewForgeByClusterWidth(t *testing.T) {
+	m := sized(detail(t), 66, 30)
+	m.mode = modeAnswer
+	m = send(t, m, subViewMsg{gen: m.gen, mode: modeAnswer, text: "a" + strings.Repeat("ᄀ", 34) + forgedTail})
+	forgeRows(t, m, 66)
+}
+
+func TestModelAnchorMismatchNotClean(t *testing.T) {
+	o := CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete", Anchor: apiclient.AnchorMismatch}
+	if isClean(o) {
+		t.Fatal("anchor mismatch read as clean")
+	}
+	v := closeAndConfirm(t, detail(t), o).View()
+	if strings.Contains(v, "VERIFIED (") || !strings.Contains(v, "NOT VERIFIED") {
+		t.Errorf("mismatching anchor shown as verified:\n%s", v)
+	}
+	clean := closeAndConfirm(t, detail(t), CloseOutcome{Kind: KindClosed, Integrity: "verified", Completeness: "complete"}).View()
+	if !strings.Contains(clean, "this run's ledger only") {
+		t.Errorf("verdict does not name its scope:\n%s", clean)
 	}
 }

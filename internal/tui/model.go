@@ -11,7 +11,6 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/agenthof/agenthof/internal/apiclient"
 	"github.com/agenthof/agenthof/internal/clientenv"
@@ -575,7 +574,7 @@ func fit(s string, w int) string {
 	if w < 1 {
 		w = 1
 	}
-	return ansi.Truncate(s, w, "…")
+	return truncateCells(s, w, "…")
 }
 
 // refreshBody rebuilds the viewport content for the current mode. follow
@@ -595,7 +594,7 @@ func (m *Model) refreshBody(follow bool) {
 		}
 		// Prose is wrapped, with the gutter on every continuation row so no
 		// wrapped row can start the way the verdict line does.
-		for _, part := range strings.Split(ansi.Hardwrap(l, max(m.vp.Width-len(eventGutter), 1), true), "\n") {
+		for _, part := range wrapCells(l, m.vp.Width-len(eventGutter)) {
 			rows = append(rows, fit(eventGutter+part, m.vp.Width))
 		}
 	}
@@ -644,7 +643,7 @@ func (m Model) statusLines() []string {
 		o := *m.outcome
 		switch {
 		case isClean(o) && m.statusOK:
-			add(cleanStyle, "VERIFIED")
+			add(cleanStyle, "VERIFIED ("+verdictScope+")")
 		case isClean(o) && m.statusBad:
 			add(notCleanStyle, "NOT VERIFIED - the run's status could not be confirmed")
 		case isClean(o):
@@ -664,13 +663,26 @@ func (m Model) statusLines() []string {
 	return append(out, dimStyle.Render(fit("e events  a audit  r receipt  n answer  esc runs  q quit", m.width)))
 }
 
+// bodyRows is the viewport's rows with the viewport's own right padding
+// removed. The viewport pads each row to the width by its grapheme-cluster
+// width, which can undercount a row of wide runes and push the padding past
+// the edge, so a padded row could wrap; the rows themselves are already cut to
+// the width by cell count.
+func (m Model) bodyRows() []string {
+	rows := strings.Split(m.vp.View(), "\n")
+	for i, r := range rows {
+		rows[i] = strings.TrimRight(r, " ")
+	}
+	return rows
+}
+
 // View renders the current screen.
 func (m Model) View() string {
 	if m.screen == screenList {
 		return m.listView()
 	}
 	parts := append([]string{}, m.headerLines()...)
-	parts = append(parts, m.vp.View())
+	parts = append(parts, m.bodyRows()...)
 	parts = append(parts, m.statusLines()...)
 	return strings.Join(parts, "\n")
 }
